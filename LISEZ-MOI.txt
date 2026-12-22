@@ -1,19 +1,15 @@
-DICTATEUR PRONOS - fichiers modifiés
+DICTATEUR PRONOS — VERSION MENU + MATCHS ÉTENDUS
 
 Contenu :
-- index.html : interface futuriste responsive, signature FI / Feumi Ivant, centre des matchs du jour actualisé automatiquement, publication simplifiée, onglet Montantes VIP, contact WhatsApp.
-- server.js : routes et contrôle d'accès VIP, migration additive de la colonne is_montante, endpoint de calendrier football du jour.
+- index.html : interface futuriste, menu latéral à trois traits, navigation et espace Mon compte.
+- server.js : flux mondial ESPN en priorité, puis repli sur plusieurs championnats si le flux mondial ne renvoie rien.
 
-IMPORTANT AVANT DÉPLOIEMENT :
+Installation :
 1. Faites une copie de vos fichiers actuels index.html et server.js.
-2. Remplacez uniquement ces deux fichiers par ceux de cette archive.
-3. Ne supprimez jamais le dossier data ni le fichier data/dictateur.db.
-4. Déployez ensuite sur Render et testez d'abord connexion, comptes, pronostics, crédits et Premium.
+2. Remplacez index.html et server.js par ceux de cette archive.
+3. Ne remplacez, ne supprimez et ne déplacez PAS le dossier data/ ni le fichier data/dictateur.db.
+4. Conservez les variables d'environnement Render existantes (ADMIN_EMAIL, ADMIN_PASSWORD, SESSION_SECRET, etc.).
+5. Déployez ensuite sur Render.
 
-Les montantes VIP sont visibles uniquement par l'administrateur et les utilisateurs dont l'abonnement Premium est actif. Elles ne peuvent pas être débloquées avec un crédit.
-Les crédits et abonnements restent attribués manuellement par l'administrateur après vérification sur WhatsApp.
-
-LIMITE IMPORTANTE : cette modification du code ne rend pas la base SQLite persistante sur Render gratuit. Les données peuvent toujours disparaître si Render détruit le système de fichiers éphémère. Une migration vers une base de données hébergée et persistante reste nécessaire pour garantir leur conservation. Ne considérez donc pas le problème de stockage comme réglé par cette archive.
-
-MATCHS DU JOUR : la rubrique interroge le scoreboard public ESPN pour plusieurs compétitions et actualise l'affichage toutes les 5 minutes. Le service ESPN utilisé est public mais non contractuel : la couverture des ligues et la disponibilité peuvent varier. Les scores ne sont affichés que si la source les renvoie.
-
+Les matchs sont actualisés automatiquement toutes les 5 minutes. La liste dépend de la couverture et de la disponibilité des flux ESPN ; aucun match fictif n'est ajouté.
+Cette modification ne migre pas le stockage SQLite éphémère de Render Free vers une base persistante.

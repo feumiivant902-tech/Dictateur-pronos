@@ -50,9 +50,16 @@ const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 500));
 const WA = process.env.WHATSAPP_NUMBER || '237687433745';
 
 const FOOTBALL_LEAGUES = [
-  ['eng.1','Premier League'],['esp.1','La Liga'],['ger.1','Bundesliga'],['ita.1','Serie A'],
-  ['fra.1','Ligue 1'],['uefa.champions','Ligue des champions'],['uefa.europa','Ligue Europa'],
-  ['por.1','Liga Portugal'],['ned.1','Eredivisie'],['usa.1','MLS'],['bra.1','Brasileirão']
+  // Europe: premières et deuxièmes divisions + coupes continentales
+  ['eng.1','Premier League'],['eng.2','Championship'],['esp.1','La Liga'],['esp.2','La Liga 2'],
+  ['ger.1','Bundesliga'],['ger.2','2. Bundesliga'],['ita.1','Serie A'],['ita.2','Serie B'],
+  ['fra.1','Ligue 1'],['fra.2','Ligue 2'],['por.1','Liga Portugal'],['ned.1','Eredivisie'],
+  ['bel.1','Belgian Pro League'],['sco.1','Scottish Premiership'],['tur.1','Süper Lig'],
+  ['uefa.champions','Ligue des champions'],['uefa.europa','Ligue Europa'],['uefa.europa.conf','Conference League'],['uefa.nations','Ligue des nations'],
+  // Amériques, Afrique, Asie et Océanie
+  ['usa.1','MLS'],['mex.1','Liga MX'],['bra.1','Brasileirão'],['arg.1','Liga Profesional Argentine'],
+  ['col.1','Liga Colombienne'],['chi.1','Primera División Chili'],['aus.1','A-League'],['jpn.1','J-League'],
+  ['kor.1','K League'],['ksa.1','Saudi Pro League'],['egy.1','Premier League Égypte'],['rsa.1','Premier Soccer League'],['uefa.euro','Euro']
 ];
 let fixturesCache = { expires: 0, data: [] };
 
@@ -68,36 +75,54 @@ app.use(express.static(__dirname));
 const user = (req,res,next) => req.session.user ? next() : res.status(401).json({error:'Connectez-vous.'});
 const admin = (req,res,next) => req.session.user?.is_admin ? next() : res.status(403).json({error:'Accès administrateur refusé.'});
 
-// Programme des matchs du jour : source ESPN publique, cache serveur de 5 minutes.
+// Programme des matchs du jour : flux mondial ESPN + repli sur les championnats ciblés.
+// Cache serveur de 5 minutes pour limiter les appels à la source externe.
+function parseEspnEvents(json, fallbackLeague='Football') {
+  return (json.events||[]).map(event => {
+    const comp = event.competitions?.[0];
+    const teams = comp?.competitors||[];
+    const home = teams.find(t=>t.homeAway==='home')||teams[0];
+    const away = teams.find(t=>t.homeAway==='away')||teams[1];
+    if(!home||!away) return null;
+    const status = comp?.status?.type?.shortDetail || event.status?.type?.shortDetail || 'À venir';
+    const d = event.date || comp?.date || null;
+    let time='';
+    if(d){try{time=new Intl.DateTimeFormat('fr-FR',{timeZone:'Africa/Douala',hour:'2-digit',minute:'2-digit'}).format(new Date(d));}catch{}}
+    const notes=comp?.notes||[];
+    const league=event.league?.name || notes[0]?.headline || event.season?.name || json.leagues?.[0]?.name || fallbackLeague;
+    return {id:String(event.id||`${league}-${d}-${home.team?.id}-${away.team?.id}`),league,home:home.team?.displayName||home.team?.name||'Équipe',away:away.team?.displayName||away.team?.name||'Équipe',date:d,time,status,dateLabel:d?new Intl.DateTimeFormat('fr-FR',{timeZone:'Africa/Douala',day:'2-digit',month:'short'}).format(new Date(d)):'',homeScore:home.score??null,awayScore:away.score??null};
+  }).filter(Boolean);
+}
 app.get('/api/matches/today', async (req,res) => {
   if (Date.now() < fixturesCache.expires) return res.json({matches:fixturesCache.data,updatedAt:new Date().toISOString(),source:'ESPN'});
   try {
     const parts = new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Douala',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
     const date = parts.find(p=>p.type==='year').value + parts.find(p=>p.type==='month').value + parts.find(p=>p.type==='day').value;
-    const responses = await Promise.allSettled(FOOTBALL_LEAGUES.map(async ([code,label]) => {
-      const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${code}/scoreboard?dates=${date}`;
-      const response = await fetch(url,{headers:{'User-Agent':'DictateurPronos/1.0','Accept':'application/json'},signal:AbortSignal.timeout(9000)});
-      if(!response.ok) throw new Error(`ESPN ${response.status}`);
-      const json = await response.json();
-      return (json.events||[]).map(event => {
-        const comp = event.competitions?.[0];
-        const teams = comp?.competitors||[];
-        const home = teams.find(t=>t.homeAway==='home')||teams[0];
-        const away = teams.find(t=>t.homeAway==='away')||teams[1];
-        if(!home||!away) return null;
-        const status = comp?.status?.type?.shortDetail || event.status?.type?.shortDetail || 'À venir';
-        const d = event.date || comp?.date || null;
-        let time='';
-        if(d){try{time=new Intl.DateTimeFormat('fr-FR',{timeZone:'Africa/Douala',hour:'2-digit',minute:'2-digit'}).format(new Date(d));}catch{}}
-        return {id:String(event.id||`${code}-${d}-${home.team?.id}-${away.team?.id}`),league:json.leagues?.[0]?.name||label,home:home.team?.displayName||home.team?.name||'Équipe',away:away.team?.displayName||away.team?.name||'Équipe',date:d,time,status,dateLabel:d?new Intl.DateTimeFormat('fr-FR',{timeZone:'Africa/Douala',day:'2-digit',month:'short'}).format(new Date(d)):'',homeScore:home.score??null,awayScore:away.score??null};
-      }).filter(Boolean);
-    }));
-    const successfulSources = responses.filter(r=>r.status==='fulfilled').length;
-    if (!successfulSources) throw new Error('Toutes les sources de calendrier sont indisponibles.');
-    const matches = responses.flatMap(r=>r.status==='fulfilled'?r.value:[]).sort((a,b)=>new Date(a.date)-new Date(b.date));
-    fixturesCache = {expires:Date.now()+5*60*1000,data:matches};
+    let matches=[];
+    // Le flux mondial est interrogé en premier : il couvre plus de compétitions qu'une seule ligue.
+    try {
+      const response=await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${date}`,{headers:{'User-Agent':'DictateurPronos/1.0','Accept':'application/json'},signal:AbortSignal.timeout(12000)});
+      if(response.ok){const json=await response.json();matches=parseEspnEvents(json,'Football international');}
+    } catch(error) { console.warn('Flux mondial ESPN indisponible :',error.message); }
+    // Repli si le flux mondial ne répond pas ou ne renvoie aucune rencontre.
+    if(!matches.length){
+      const responses=await Promise.allSettled(FOOTBALL_LEAGUES.map(async ([code,label])=>{
+        const url=`https://site.api.espn.com/apis/site/v2/sports/soccer/${code}/scoreboard?dates=${date}`;
+        const response=await fetch(url,{headers:{'User-Agent':'DictateurPronos/1.0','Accept':'application/json'},signal:AbortSignal.timeout(9000)});
+        if(!response.ok) throw new Error(`ESPN ${response.status}`);
+        const json=await response.json();
+        return parseEspnEvents(json,label);
+      }));
+      const successfulSources=responses.filter(r=>r.status==='fulfilled').length;
+      if(!successfulSources) throw new Error('Toutes les sources de calendrier sont indisponibles.');
+      matches=responses.flatMap(r=>r.status==='fulfilled'?r.value:[]);
+    }
+    const uniqueMatches=new Map();
+    for(const match of matches) uniqueMatches.set(match.id,match);
+    matches=[...uniqueMatches.values()].sort((a,b)=>new Date(a.date)-new Date(b.date));
+    fixturesCache={expires:Date.now()+5*60*1000,data:matches};
     res.json({matches,updatedAt:new Date().toISOString(),source:'ESPN'});
-  } catch (error) {
+  } catch(error) {
     console.error('Erreur récupération matchs du jour:',error.message);
     res.status(502).json({error:'Programme momentanément indisponible.'});
   }
@@ -121,7 +146,7 @@ app.post('/api/login', (req,res) => {
 app.post('/api/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
 app.get('/api/me',(req,res)=>{
   if(!req.session.user) return res.json({user:null});
-  const u=db.prepare('SELECT id,name,email,credits,is_admin,premium_until FROM users WHERE id=?').get(req.session.user.id);
+  const u=db.prepare('SELECT id,name,email,credits,is_admin,premium_until,created_at FROM users WHERE id=?').get(req.session.user.id);
   res.json({user:u});
 });
 app.get('/api/tickets',(req,res)=>{
