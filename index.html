@@ -25,6 +25,38 @@ body.menu-open .side-menu{transform:translateX(0)}body.menu-open .menu-shade{opa
 .drawer-head,.drawer-brand,.drawer-user{display:flex;align-items:center}.drawer-head{justify-content:space-between;padding-bottom:22px;border-bottom:1px solid #ffffff12}.drawer-brand{gap:11px}.drawer-mark{width:43px;height:43px;display:grid;place-items:center;border-radius:13px;background:linear-gradient(135deg,#62f3ff,#8e83ff 58%,#e8c66b);color:#06101e;font-weight:1000;box-shadow:0 0 20px #55dfff55}.drawer-brand b{display:block;font-size:12px;letter-spacing:1px}.drawer-brand small,.drawer-user small{display:block;color:#8298b8;font-size:9px;letter-spacing:1px;margin-top:5px}.drawer-close{font-size:25px!important;width:38px;height:38px;padding:0!important}.drawer-user{gap:12px;padding:18px 12px;margin:17px 0;background:#ffffff08;border:1px solid #ffffff10;border-radius:15px}.drawer-user b{font-size:13px}.drawer-user small{letter-spacing:0;font-size:10px;line-height:1.5}.avatar{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,#49e5ff,#9b7bff);color:#06101e;font-weight:950}.drawer-label{font-size:9px;color:#6f88aa;letter-spacing:2px;font-weight:900;margin:8px 8px 10px}.drawer-nav{display:grid;gap:6px}.drawer-nav button{width:100%;display:flex;align-items:center;gap:13px;text-align:left;background:transparent;color:#d9e8ff;border:1px solid transparent;box-shadow:none;padding:13px 12px;border-radius:12px;font-size:13px}.drawer-nav button:hover{background:#1b3555;border-color:#5ceaff35;transform:translateX(3px);box-shadow:none}.drawer-nav button span{width:23px;color:#6deaff;font-size:17px;text-align:center}.drawer-nav button i{margin-left:auto;color:#7189a8;font-size:20px;font-style:normal}.drawer-bottom{margin-top:auto;padding-top:20px;border-top:1px solid #ffffff12;display:grid;gap:10px}.drawer-status{font-size:10px;color:#8da5c2;display:flex;align-items:center;gap:8px}.drawer-status i{width:7px;height:7px;border-radius:50%;background:#4fffb0;box-shadow:0 0 10px #4fffb0}.drawer-bottom small{font-size:9px;color:#617795;line-height:1.7}.drawer-bottom button{width:100%}
 .match-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:0 0 15px}.match-filters{display:flex;gap:7px;flex-wrap:wrap}.filter-chip{background:#0d1b30;color:#91a9c8;border:1px solid #37557966;box-shadow:none;padding:9px 13px;font-size:11px;border-radius:30px}.filter-chip.active{background:linear-gradient(110deg,#5ceaff,#9a86ff);color:#07101e;border-color:transparent}.filter-chip b{margin-left:4px}.refresh-match{font-size:10px;padding:9px 12px}.match-card{min-height:154px}.match-league span:first-child{max-width:75%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.match-state.live{animation:pulse 1.4s infinite}.account-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:13px}.account-tile{background:linear-gradient(145deg,#122641,#0a1426);border:1px solid #4b709755;border-radius:16px;padding:18px;min-width:0}.account-tile small{display:block;color:#829bbd;font-size:10px;letter-spacing:1px;text-transform:uppercase;margin-bottom:9px}.account-tile strong{font-size:16px;overflow-wrap:anywhere}.account-tile.highlight{border-color:#59e8ff66;box-shadow:0 0 25px #49dfff12}.match-count-label{color:#8ba3c1;font-size:10px}
 @media(max-width:700px){.menu-trigger{width:37px;height:37px}.brand-wrap{gap:8px}.match-toolbar{align-items:flex-start}.match-filters{gap:5px}.filter-chip{padding:8px 10px;font-size:10px}.refresh-match{padding:8px 10px}.side-menu{padding:18px 15px}}
+
+/* DICTATEUR PRONOS — finition premium / administration */
+:root{--gold:#f3d37a;--cyan:#62eaff;--violet:#a88cff;--green:#55e6a5}
+.brand-wrap .fi-mark,.drawer-mark{background:linear-gradient(145deg,#fff1b7 0%,#d8a83d 28%,#fff0a6 48%,#8d5c16 72%,#f8d77d 100%);color:#17111f;border:1px solid #fff0b0;box-shadow:0 0 0 3px #d5aa4a20,0 8px 28px #d7a63d44,inset 0 2px 3px #fff9}
+.brand-wrap .fi-mark{font-size:0}.brand-wrap .fi-mark:before{content:'♛';font-size:28px;line-height:1;text-shadow:0 1px #fff8}
+.drawer-mark{font-size:0}.drawer-mark:before{content:'♛';font-size:25px}
+.hero{border-color:#d6b45c55;background:radial-gradient(ellipse at 86% 22%,#b48cff25,transparent 35%),linear-gradient(112deg,#0d1d35f5,#141a36ed 58%,#2a2045d9);box-shadow:0 28px 80px #0009,inset 0 1px #fff2}
+.hero:after{content:'♛';font-size:clamp(150px,27vw,310px);color:#f0d17a0b;text-shadow:0 0 75px #eacb6b18;right:9%}
+.hero h1 span{background:linear-gradient(90deg,#fff0ad,#e7bd56 42%,#9befff 78%,#b8a3ff);background-clip:text;color:transparent!important}
+section#admin{padding:24px;border:1px solid #d5b35b55;border-radius:24px;background:linear-gradient(145deg,#111d32eF,#0a1223f5);box-shadow:0 25px 75px #0007}
+#admin>h2{font-size:clamp(27px,4vw,39px);letter-spacing:-1px;background:linear-gradient(90deg,#fff0b4,#e7c56e,#77eaff);background-clip:text;color:transparent}
+#admin .panel{border:1px solid #627da34d;background:linear-gradient(145deg,#142640eF,#0a1426f7);border-radius:18px;padding:22px;box-shadow:0 12px 35px #0005}
+#admin .panel h3{display:flex;align-items:center;gap:10px;color:#f2d783;font-size:16px;letter-spacing:.2px}
+#admin .panel h3:before{content:'';width:4px;height:20px;border-radius:8px;background:linear-gradient(#64eaff,#b18cff,#f0cf75);box-shadow:0 0 12px #63eaff66}
+#admin .ticket{background:#07132388;border:1px solid #45618455;border-radius:12px;padding:13px;margin:9px 0;align-items:center}
+#admin .ticket button{white-space:nowrap}#admin .ticket select{max-width:145px}
+#admin .field label{font-size:11px;letter-spacing:.5px;color:#a8bdd9;font-weight:750}
+#admin input,#admin select,#admin textarea{min-height:43px}
+#admin button{min-height:40px}
+.card{border-color:#55749b55}#offres .card{min-height:250px;display:flex;flex-direction:column;align-items:flex-start}#offres .card button{margin-top:auto}
+#offres .card:first-child{border-color:#d5b45d66;background:radial-gradient(circle at 100% 0,#e7c66b18,transparent 48%),linear-gradient(145deg,#1d2b42,#0b1425)}
+#offres .card:first-child .badge{color:#f2d783;background:#493b1e88}
+#offres .card button{padding:13px 19px}
+.purchase-dialog{width:min(490px,93vw);padding:0;overflow:hidden;border:1px solid #e3c36a88;border-radius:24px;background:#0b1528;box-shadow:0 30px 100px #000c;color:#f5f7ff}
+.purchase-dialog::backdrop{background:#020611d9;backdrop-filter:blur(7px)}
+.purchase-top{padding:24px 24px 18px;background:radial-gradient(circle at 90% 0,#9c7aff35,transparent 45%),linear-gradient(125deg,#182c49,#11182d);border-bottom:1px solid #ffffff16}
+.purchase-crown{width:48px;height:48px;border-radius:15px;display:grid;place-items:center;font-size:25px;color:#20170a;background:linear-gradient(145deg,#fff0b0,#d7a63d,#fff0a6);box-shadow:0 8px 24px #d9b04c44;margin-bottom:15px}
+.purchase-top h2{margin:0 35px 7px 0;font-size:23px}.purchase-top p{margin:0;color:#aebfd8;font-size:12px;line-height:1.6}
+.purchase-body{padding:22px 24px 24px}.purchase-total{display:flex;justify-content:space-between;align-items:center;padding:15px;border:1px solid #d7b75d55;background:#d7b75d12;border-radius:14px;margin-bottom:18px}.purchase-total small{display:block;color:#a9bad3;font-size:10px;letter-spacing:1px}.purchase-total strong{font-size:24px;color:#f4d781}.pay-choice{width:100%;display:flex;align-items:center;gap:13px;text-align:left;margin:9px 0;padding:13px 15px;border:1px solid #49648688;background:#10213a;color:#edf5ff;box-shadow:none}.pay-choice .pay-icon{width:38px;height:38px;display:grid;place-items:center;border-radius:11px;background:#ffffff12;font-size:17px}.pay-choice small{display:block;color:#93a9c7;font-size:10px;font-weight:500;margin-top:3px}.pay-choice.selected{border-color:#64eaff;background:#14324a;box-shadow:0 0 0 2px #64eaff20}.purchase-actions{display:flex;gap:10px;margin-top:18px}.purchase-actions button{flex:1}.purchase-note{font-size:10px;line-height:1.6;color:#91a5c2;margin:14px 0 0}
+.toast-zone{position:fixed;right:18px;bottom:18px;z-index:1000;display:grid;gap:9px;width:min(360px,calc(100vw - 36px));pointer-events:none}.toast{padding:14px 16px;border:1px solid #5ceaff66;border-radius:14px;background:#10243bed;color:#eff8ff;box-shadow:0 15px 40px #0009;animation:toastIn .25s ease;font-size:13px}.toast.error{border-color:#ff777788}.toast b{display:block;color:#75eaff;margin-bottom:3px}@keyframes toastIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+@media(max-width:600px){section#admin{padding:14px;margin-left:-4px;margin-right:-4px}#admin .panel{padding:16px}.purchase-actions{flex-direction:column}.purchase-top{padding:20px}.purchase-body{padding:18px}}
+
 </style>
 </head><body>
 <header><div class="brand-wrap"><button class="menu-trigger alt" aria-label="Ouvrir le menu" onclick="toggleMenu(true)"><span></span><span></span><span></span></button><div class="fi-mark" aria-label="Feumi Ivant">FI</div><div><div class="brand">DICTATEUR <span>PRONOS</span></div><div class="brand-author">FEUMI IVANT <b>•</b> AUTEUR DU SITE</div></div></div><div class="row"><span id="userLabel" class="muted"></span><button class="alt" id="loginBtn" onclick="openAuth('login')">Connexion</button><button id="registerBtn" onclick="openAuth('register')">Inscription</button><button class="alt hidden" id="logoutBtn" onclick="logout()">Déconnexion</button></div></header>
@@ -60,6 +92,7 @@ body.menu-open .side-menu{transform:translateX(0)}body.menu-open .menu-shade{opa
 <div class="notice">Les pronostics sont des estimations et ne garantissent aucun résultat. Les paris comportent un risque de perte financière. Réservé aux personnes majeures.</div></main>
 <footer>© DICTATEUR PRONOS • Créé par Feumi Ivant • Cameroun • Assistance WhatsApp : +237 687 433 745</footer>
 <dialog id="auth"><button class="close" onclick="document.getElementById('auth').close()">×</button><h2 id="authTitle">Connexion</h2><div id="authFields"></div></dialog>
+<dialog id="purchaseModal" class="purchase-dialog" aria-labelledby="purchaseTitle"><div class="purchase-top"><button class="close" style="float:right" onclick="closePurchase()" aria-label="Fermer">×</button><div class="purchase-crown">♛</div><h2 id="purchaseTitle">Finaliser votre demande</h2><p id="purchaseSubtitle">Choisissez votre moyen de paiement préféré.</p></div><div class="purchase-body"><div class="purchase-total"><div><small> MONTANT À RÉGLER </small><span id="purchaseDescription">Achat de crédits</span></div><strong id="purchaseAmount">500 FCFA</strong></div><button type="button" class="pay-choice" data-method="Orange Money" onclick="choosePayment('Orange Money',this)"><span class="pay-icon">🟠</span><span><b>Orange Money</b><small>Paiement mobile</small></span></button><button type="button" class="pay-choice" data-method="MTN Mobile Money" onclick="choosePayment('MTN Mobile Money',this)"><span class="pay-icon">🟡</span><span><b>MTN Mobile Money</b><small>Paiement mobile</small></span></button><div class="purchase-actions"><button type="button" class="alt" onclick="closePurchase()">Annuler</button><button type="button" id="confirmPurchase" onclick="confirmPayment()" disabled style="opacity:.45">Continuer sur WhatsApp</button></div><p class="purchase-note">Votre demande sera enregistrée. L’accès sera activé manuellement par l’administrateur après vérification du paiement. Ne communiquez jamais votre mot de passe.</p></div></dialog><div id="toastZone" class="toast-zone" aria-live="polite"></div>
 <script>
 let me=null;
 async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let d=await r.json();if(!r.ok)throw Error(d.error||'Une erreur est survenue');return d}
@@ -96,20 +129,37 @@ async function loadAdminResults(){try{let d=await api('/api/admin/tickets');let 
 async function setResult(id){try{await api('/api/admin/tickets/'+id+'/result',{method:'POST',body:JSON.stringify({result_status:document.getElementById('result'+id).value})});await loadAdminResults();await loadTickets();alert('Résultat enregistré.')}catch(e){alert(e.message)}}
 async function grantUser(){const email=document.getElementById('grantEmail');const credits=document.getElementById('grantCredits');const days=document.getElementById('grantDays');try{await api('/api/admin/users/grant',{method:'POST',body:JSON.stringify({email:email.value,credits:Number(credits.value),subscription_days:Number(days.value)})});alert('Crédits / abonnement attribués.');email.value='';credits.value='0';days.value='0';await loadAdminUsers();await loadAdminStats()}catch(e){alert(e.message)}}
 async function unlock(id){try{await api('/api/tickets/'+id+'/unlock',{method:'POST'});await refresh()}catch(e){alert(e.message)}}
-async function payment(kind){
-  if(!me){openAuth('login');return}
-  const quantity=kind==='credits'?Math.max(1,Number(document.getElementById('quantity').value)||1):1;
-  const method=prompt('Choisissez le moyen de paiement : tapez exactement Orange Money ou MTN Mobile Money');
-  if(!['Orange Money','MTN Mobile Money'].includes(method))return alert('Moyen de paiement non reconnu.');
-  const amount=kind==='credits'?quantity*500:1000;
+let pendingPurchase=null,selectedPaymentMethod='';
+function showToast(message,type='success',title='DICTATEUR PRONOS'){
+ const zone=document.getElementById('toastZone');if(!zone){alert(message);return}
+ const node=document.createElement('div');node.className='toast'+(type==='error'?' error':'');node.innerHTML=`<b>${esc(title)}</b>${esc(message)}`;zone.appendChild(node);setTimeout(()=>node.remove(),4800);
+}
+function payment(kind){
+ if(!me){openAuth('login');showToast('Connectez-vous pour continuer votre demande.','error');return}
+ const quantity=kind==='credits'?Math.max(1,Number(document.getElementById('quantity').value)||1):1;
+ pendingPurchase={kind,quantity};selectedPaymentMethod='';
+ const amount=kind==='credits'?quantity*500:1000;
+ document.getElementById('purchaseTitle').textContent=kind==='credits'?'Acheter des crédits':'Activer Premium';
+ document.getElementById('purchaseSubtitle').textContent=kind==='credits'?'Un crédit vous donne accès à un ticket Premium.':'Abonnement Premium valable 7 jours après activation.';
+ document.getElementById('purchaseDescription').textContent=kind==='credits'?`${quantity} crédit(s) • ${quantity} ticket(s)`:'Abonnement hebdomadaire';
+ document.getElementById('purchaseAmount').textContent=amount.toLocaleString('fr-FR')+' FCFA';
+ document.querySelectorAll('.pay-choice').forEach(b=>b.classList.remove('selected'));
+ const confirm=document.getElementById('confirmPurchase');confirm.disabled=true;confirm.style.opacity='.45';
+ document.getElementById('purchaseModal').showModal();
+}
+function choosePayment(method,button){selectedPaymentMethod=method;document.querySelectorAll('.pay-choice').forEach(b=>b.classList.toggle('selected',b===button));const confirm=document.getElementById('confirmPurchase');confirm.disabled=false;confirm.style.opacity='1'}
+function closePurchase(){document.getElementById('purchaseModal').close();pendingPurchase=null;selectedPaymentMethod=''}
+async function confirmPayment(){
+ if(!pendingPurchase||!selectedPaymentMethod)return;
+ const {kind,quantity}=pendingPurchase,method=selectedPaymentMethod,amount=kind==='credits'?quantity*500:1000;
+ const button=document.getElementById('confirmPurchase');button.disabled=true;button.textContent='Enregistrement…';
+ try{
+  await api('/api/payments',{method:'POST',body:JSON.stringify({kind,quantity,method,reference:''})});
   const message=`Bonjour, je souhaite effectuer un paiement DICTATEUR PRONOS. Nom: ${me.name}. E-mail du compte: ${me.email}. Type: ${kind==='credits'?'Achat de crédits':'Abonnement Premium'}. Quantité: ${quantity}. Montant: ${amount} FCFA. Moyen: ${method}. Merci de m'indiquer les instructions de paiement.`;
-  try{
-    // Enregistre uniquement la demande pour le suivi administratif ; aucune attribution automatique.
-    await api('/api/payments',{method:'POST',body:JSON.stringify({kind,quantity,method,reference:''})});
-  }catch(e){return alert(e.message)}
-  const whatsapp='237687433745';
-  const waUrl='https://wa.me/'+whatsapp+'?text='+encodeURIComponent(message);const waWindow=window.open(waUrl,'_blank');if(!waWindow)location.href=waUrl;
-  alert('Votre demande est enregistrée. Contactez-nous sur WhatsApp. Les crédits ou l’abonnement seront attribués manuellement après vérification du paiement.');
+  const waUrl='https://wa.me/237687433745?text='+encodeURIComponent(message);
+  closePurchase();showToast('Demande enregistrée. WhatsApp va s’ouvrir pour finaliser le paiement.');
+  const waWindow=window.open(waUrl,'_blank');if(!waWindow)location.href=waUrl;
+ }catch(e){showToast(e.message,'error','Demande non enregistrée');button.disabled=false;button.textContent='Continuer sur WhatsApp'}
 }
 async function publish(){const val=id=>document.getElementById(id).value;let type=val('premium');let body={home:val('home'),away:val('away'),league:val('league'),kickoff:val('kickoff'),prediction:val('prediction'),analysis:val('analysis'),is_premium:type==='1',is_montante:type==='montante'};try{await api('/api/admin/tickets',{method:'POST',body:JSON.stringify(body)});alert('Ticket publié.');['home','away','league','kickoff','prediction','analysis'].forEach(id=>document.getElementById(id).value='');await loadTickets()}catch(e){alert(e.message)}}
 async function loadPayments(){
