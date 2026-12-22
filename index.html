@@ -1,11 +1,109 @@
 <!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DICTATEUR PRONOS</title><style>
 :root{--bg:#081321;--card:#112238;--line:#2a4058;--gold:#f0c45d;--muted:#a8b6c8}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f6f8fb;font:15px system-ui,Arial}header{padding:17px 5%;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);position:sticky;top:0;background:#081321ed}h1,h2,h3,p{margin-top:0}.brand{font-weight:900;letter-spacing:1px}.brand span{color:var(--gold)}button{background:var(--gold);color:#17202c;border:0;border-radius:9px;padding:11px 15px;font-weight:800;cursor:pointer}button.alt{background:#20364e;color:white;border:1px solid var(--line)}main{max-width:1100px;margin:auto;padding:35px 20px}.hero{padding:35px 0 48px;max-width:720px}.eyebrow{color:var(--gold);font-weight:800;letter-spacing:2px;font-size:11px}.hero h1{font-size:clamp(38px,7vw,66px);line-height:1.05;margin:13px 0}.muted{color:var(--muted)}section{margin:28px 0}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}.card h3{margin:10px 0}.badge{color:var(--gold);font-size:11px;font-weight:900}.field{margin:10px 0}.field label{display:block;color:var(--muted);font-size:12px;margin-bottom:5px}.field input,.field select,.field textarea{width:100%;padding:11px;border:1px solid var(--line);border-radius:8px;background:#081321;color:white}.hidden{display:none!important}.panel{border:1px solid var(--line);padding:18px;border-radius:13px;margin:14px 0}.ticket{display:flex;justify-content:space-between;gap:8px;align-items:center;border-bottom:1px solid var(--line);padding:10px 0;font-size:13px}.notice{background:#302b1c;padding:12px;border-radius:9px;color:#f4dda2;font-size:12px}footer{padding:25px 5%;border-top:1px solid var(--line);color:var(--muted);font-size:12px}dialog{background:#112238;color:white;border:1px solid var(--line);border-radius:15px;width:min(450px,92vw)}dialog::backdrop{background:#000b}.close{float:right;background:transparent;color:white;font-size:20px;padding:0}@media(max-width:600px){header{padding:14px 4%}main{padding:22px 15px}.hero{padding-top:20px}}
-</style></head><body>
+</style>
+<style id="dp-visual-refresh">
+:root{
+ --bg:#070b18;--card:#111a31;--line:#263657;--gold:#ffd166;--muted:#aab8d2;
+ --lime:#9ef01a;--cyan:#31d6e8;--violet:#9b7bff;--pink:#ff5ca8;
+}
+body{
+ background:
+  radial-gradient(ellipse at 12% 0%,rgba(34,211,238,.16),transparent 34%),
+  radial-gradient(ellipse at 90% 8%,rgba(155,123,255,.18),transparent 30%),
+  linear-gradient(180deg,#080d1d 0%,#0a1022 48%,#070b18 100%);
+ color:#f5f7ff;
+}
+header{
+ background:rgba(7,11,24,.92);backdrop-filter:blur(16px);
+ border-bottom:1px solid rgba(115,145,205,.24);box-shadow:0 8px 30px #0005;z-index:10;
+}
+.brand{font-size:17px;letter-spacing:1.4px}
+.brand span{color:var(--lime);text-shadow:0 0 18px #9ef01a66}
+button{
+ background:linear-gradient(135deg,#d9ff65,#9ef01a);color:#101827;
+ border-radius:11px;box-shadow:0 7px 22px #9ef01a20;transition:transform .18s,filter .18s;
+}
+button:hover{transform:translateY(-2px);filter:brightness(1.07)}
+button.alt{background:linear-gradient(135deg,#27395e,#182541);color:#f4f6ff;border:1px solid #40547e;box-shadow:none}
+main{max-width:1180px}
+.hero{
+ position:relative;overflow:hidden;max-width:none;padding:46px 34px 48px;margin:18px 0 34px;
+ border:1px solid #3b4e7a;border-radius:26px;
+ background:
+  radial-gradient(circle at 82% 25%,#31d6e833,transparent 25%),
+  radial-gradient(circle at 92% 90%,#9b7bff44,transparent 28%),
+  linear-gradient(115deg,#14294a 0%,#17264a 48%,#282052 100%);
+ box-shadow:0 22px 65px #0005,inset 0 1px #ffffff18;
+}
+.hero:after{content:"⚽";position:absolute;right:5%;top:3%;font-size:clamp(100px,19vw,220px);opacity:.09;transform:rotate(-18deg);pointer-events:none}
+.hero>*{position:relative;z-index:1}
+.hero h1{font-size:clamp(40px,7vw,72px);letter-spacing:-2px;text-shadow:0 8px 30px #0005}
+.eyebrow{color:var(--lime);letter-spacing:2.4px}
+section{margin:38px 0}
+section h2{font-size:clamp(25px,4vw,34px);letter-spacing:-.7px;margin:8px 0 18px}
+.grid{gap:18px}
+.card,.panel{
+ background:linear-gradient(150deg,rgba(24,38,70,.97),rgba(14,23,45,.98));
+ border:1px solid rgba(116,145,205,.28);border-radius:18px;padding:20px;
+ box-shadow:0 12px 32px #0003,inset 0 1px #ffffff08;
+}
+.card{position:relative;overflow:hidden}
+#tickets .card{
+ background:
+  radial-gradient(circle at 100% 0%,rgba(49,214,232,.13),transparent 42%),
+  linear-gradient(145deg,#172746,#101a32 70%);
+ border-color:#365078;
+}
+#tickets .card:nth-child(3n+2){
+ background:radial-gradient(circle at 100% 0%,rgba(155,123,255,.2),transparent 45%),linear-gradient(145deg,#28234b,#151b36 72%);
+ border-color:#62519a;
+}
+#tickets .card:nth-child(3n+3){
+ background:radial-gradient(circle at 100% 0%,rgba(255,92,168,.14),transparent 45%),linear-gradient(145deg,#35213f,#171b35 72%);
+ border-color:#704064;
+}
+#tickets .card h3{font-size:19px;color:#fff;line-height:1.35}
+#tickets .card p{line-height:1.55}
+#tickets .card .badge{display:inline-block;background:#9ef01a18;color:#c9ff70;padding:6px 9px;border-radius:7px;letter-spacing:.5px}
+#tickets .card button{margin-top:8px}
+#offres .card:first-child{background:radial-gradient(circle at 100% 0%,#9b7bff44,transparent 45%),linear-gradient(145deg,#292052,#151a35);border-color:#8065cf}
+#offres .card:last-child{background:radial-gradient(circle at 100% 0%,#31d6e833,transparent 45%),linear-gradient(145deg,#123b4c,#111d36);border-color:#278ba2}
+#offres .badge{display:inline-block;padding:6px 10px;border-radius:8px;background:#ffffff12;color:#d9ff65}
+.contact-box{
+ margin-top:17px;padding:15px;border-radius:13px;
+ background:linear-gradient(120deg,#102f42,#16274b);
+ border:1px solid #37b9c9;color:#effcff;
+}
+.contact-box strong{font-size:13px;line-height:1.5}
+.contact-box p{font-size:22px;font-weight:900;letter-spacing:1px;color:#9ef01a;margin:8px 0;text-shadow:0 0 18px #9ef01a33}
+.contact-box small{display:block;color:#c4d5ec;line-height:1.5}
+#history .card{background:linear-gradient(145deg,#211f43,#141b35);border-color:#4c477b}
+#history .card h3{color:#f5f1ff}
+#account .panel,#admin .panel{background:linear-gradient(145deg,#151f3a,#10182d)}
+.field input,.field select,.field textarea{
+ background:#091329;color:#f5f7ff;border:1px solid #35496f;border-radius:10px;
+}
+.field input:focus,.field select:focus,.field textarea:focus{outline:2px solid #31d6e866;border-color:#31d6e8}
+.ticket{border-bottom-color:#344464;padding:13px 4px}
+.notice{background:linear-gradient(100deg,#332b18,#30213b);border:1px solid #70572e;color:#ffe4a3;line-height:1.55}
+footer{background:#060a16;border-top:1px solid #293858;line-height:1.8}
+dialog{background:linear-gradient(145deg,#1b2b4d,#10182e);border:1px solid #52668f;box-shadow:0 25px 80px #0009}
+@media(max-width:600px){
+ header{gap:10px;align-items:flex-start;flex-wrap:wrap}
+ header .row{justify-content:flex-end}
+ .hero{padding:32px 22px;border-radius:20px}
+ .hero:after{right:-2%;top:15%;font-size:125px}
+ .card,.panel{padding:16px}
+ .contact-box p{font-size:20px}
+}
+</style>
+
+</head><body>
 <header><div class="brand">⚽ DICTATEUR <span>PRONOS</span></div><div class="row"><span id="userLabel" class="muted"></span><button class="alt" id="loginBtn" onclick="openAuth('login')">Connexion</button><button id="registerBtn" onclick="openAuth('register')">Inscription</button><button class="alt hidden" id="logoutBtn" onclick="logout()">Déconnexion</button></div></header>
 <main><div class="hero"><div class="eyebrow">FOOTBALL • ANALYSES • PRONOSTICS</div><h1>Visez juste.<br><span style="color:var(--gold)">Jouez informé.</span></h1><p class="muted">Pronostics gratuits, tickets Premium et crédits à l'unité. Des analyses à titre informatif, sans promesse de gain.</p><div class="row"><button onclick="document.getElementById('pronostics').scrollIntoView()">Voir les pronostics</button><button class="alt" onclick="document.getElementById('offres').scrollIntoView()">Offres Premium</button></div></div>
 <section id="pronostics"><div class="eyebrow">SÉLECTION</div><h2>Pronostics football</h2><div id="tickets" class="grid"><p class="muted">Chargement des tickets…</p></div></section>
-<section id="offres"><div class="eyebrow">ACCÈS EXCLUSIF</div><h2>Premium & crédits</h2><div class="grid"><div class="card"><span class="badge">ABONNEMENT</span><h3>1 000 FCFA / semaine</h3><p class="muted">Demande d'abonnement hebdomadaire, activation après contrôle du paiement.</p><button onclick="payment('subscription')">Demander Premium</button></div><div class="card"><span class="badge">TICKETS À L'UNITÉ</span><h3>1 crédit = 1 ticket</h3><p class="muted">Prix configuré actuellement : <b id="creditPrice">500</b> FCFA par crédit.</p><div class="field"><label>Quantité de crédits</label><select id="quantity"><option>1</option><option>2</option><option>5</option><option>10</option></select></div><button onclick="payment('credits')">Acheter des crédits</button><p id="balance" class="muted"></p></div></div></section>
+<section id="offres"><div class="eyebrow">ACCÈS EXCLUSIF</div><h2>Premium & crédits</h2><div class="grid"><div class="card"><span class="badge">ABONNEMENT</span><h3>1 000 FCFA / semaine</h3><p class="muted">Demande d'abonnement hebdomadaire, activation après contrôle du paiement.</p><div class="contact-box"><strong>📲 Pour tout abonnement, contactez-nous sur WhatsApp</strong><p>+237 687 433 745</p><small>Indiquez votre adresse e-mail DICTATEUR PRONOS et envoyez votre preuve de paiement. Activation après vérification.</small></div></div><div class="card"><span class="badge">TICKETS À L'UNITÉ</span><h3>1 crédit = 1 ticket</h3><p class="muted">Prix configuré actuellement : <b id="creditPrice">500</b> FCFA par crédit.</p><div class="field"><label>Quantité de crédits</label><select id="quantity"><option>1</option><option>2</option><option>5</option><option>10</option></select></div><div class="contact-box"><strong>📲 Pour acheter des crédits, contactez-nous sur WhatsApp</strong><p>+237 687 433 745</p><small>Précisez le nombre de crédits souhaité et votre adresse e-mail DICTATEUR PRONOS.</small></div><p id="balance" class="muted"></p></div></div></section>
 <section id="history"><div class="eyebrow">RÉSULTATS</div><h2>Historique des pronostics</h2><p class="muted">Tous les pronostics publiés et leurs résultats.</p><div id="historyTickets" class="grid"></div></section>
 <section id="account" class="hidden"><h2>Mon espace</h2><div class="panel" id="profile"></div></section>
 <section id="admin" class="hidden"><div class="eyebrow">GESTION SÉCURISÉE</div><h2>Administration</h2><div class="panel"><h3>Publier un pronostic</h3><div class="field"><label>Équipe à domicile</label><input id="home"></div><div class="field"><label>Équipe visiteuse</label><input id="away"></div><div class="field"><label>Championnat</label><input id="league"></div><div class="field"><label>Date / heure du match</label><input id="kickoff" type="datetime-local"></div><div class="field"><label>Pronostic</label><input id="prediction"></div><div class="field"><label>Analyse</label><textarea id="analysis" style="width:100%;min-height:75px;background:#081321;color:white"></textarea></div><div class="field"><label>Type</label><select id="premium"><option value="1">Premium (crédit requis)</option><option value="0">Gratuit</option></select></div><button onclick="publish()">Publier le ticket</button></div><div class="panel"><h3>Résultats des pronostics</h3><div id="adminResults"></div></div><div class="panel"><h3>Attribuer crédits / Premium par e-mail</h3><p class="muted">Après vérification du paiement sur WhatsApp, saisissez l’e-mail exact du compte et ajoutez les crédits ou les jours Premium. Cette attribution est toujours manuelle.</p><div class="field"><label>E-mail du compte utilisateur</label><input id="grantEmail" type="email"></div><div class="field"><label>Nombre de crédits à ajouter</label><input id="grantCredits" type="number" min="0" value="0"></div><div class="field"><label>Durée Premium en jours (7 = une semaine)</label><input id="grantDays" type="number" min="0" value="0"></div><button onclick="grantUser()">Attribuer</button></div><div class="panel"><h3>Demandes reçues via WhatsApp</h3><p class="muted">Vérifiez personnellement chaque paiement. Ensuite, attribuez les crédits ou le Premium dans le formulaire ci-dessus avec l’e-mail du compte. Le traitement d’une demande ne crédite jamais automatiquement le compte.</p><div id="payments"></div></div>
@@ -15,7 +113,7 @@
 <div class="panel"><h3>Historique des paiements</h3><p class="muted">Les 200 demandes les plus récentes, avec leur statut.</p><div id="paymentHistory"></div></div>
 </section>
 <div class="notice">Les pronostics sont des estimations et ne garantissent aucun résultat. Les paris comportent un risque de perte financière. Réservé aux personnes majeures.</div></main>
-<footer>© DICTATEUR PRONOS • Cameroun • Assistance WhatsApp : +237 687 433 745</footer>
+<footer><strong>DICTATEUR PRONOS</strong><br>© Cameroun • Pour les abonnements et achats de crédits, contactez-nous sur WhatsApp au <b>+237 687 433 745</b>.</footer>
 <dialog id="auth"><button class="close" onclick="document.getElementById('auth').close()">×</button><h2 id="authTitle">Connexion</h2><div id="authFields"></div></dialog>
 <script>
 let me=null;
@@ -32,21 +130,8 @@ async function loadAdminResults(){try{let d=await api('/api/admin/tickets');let 
 async function setResult(id){try{await api('/api/admin/tickets/'+id+'/result',{method:'POST',body:JSON.stringify({result_status:document.getElementById('result'+id).value})});await loadAdminResults();await loadTickets();alert('Résultat enregistré.')}catch(e){alert(e.message)}}
 async function grantUser(){const email=document.getElementById('grantEmail');const credits=document.getElementById('grantCredits');const days=document.getElementById('grantDays');try{await api('/api/admin/users/grant',{method:'POST',body:JSON.stringify({email:email.value,credits:Number(credits.value),subscription_days:Number(days.value)})});alert('Crédits / abonnement attribués.');email.value='';credits.value='0';days.value='0';await loadAdminUsers();await loadAdminStats()}catch(e){alert(e.message)}}
 async function unlock(id){try{await api('/api/tickets/'+id+'/unlock',{method:'POST'});await refresh()}catch(e){alert(e.message)}}
-async function payment(kind){
-  if(!me){openAuth('login');return}
-  const quantity=kind==='credits'?Math.max(1,Number(document.getElementById('quantity').value)||1):1;
-  const method=prompt('Choisissez le moyen de paiement : tapez exactement Orange Money ou MTN Mobile Money');
-  if(!['Orange Money','MTN Mobile Money'].includes(method))return alert('Moyen de paiement non reconnu.');
-  const amount=kind==='credits'?quantity*500:1000;
-  const message=`Bonjour, je souhaite effectuer un paiement DICTATEUR PRONOS. Nom: ${me.name}. E-mail du compte: ${me.email}. Type: ${kind==='credits'?'Achat de crédits':'Abonnement Premium'}. Quantité: ${quantity}. Montant: ${amount} FCFA. Moyen: ${method}. Merci de m'indiquer les instructions de paiement.`;
-  try{
-    // Enregistre uniquement la demande pour le suivi administratif ; aucune attribution automatique.
-    await api('/api/payments',{method:'POST',body:JSON.stringify({kind,quantity,method,reference:''})});
-  }catch(e){return alert(e.message)}
-  const whatsapp='237687433745';
-  window.open('https://wa.me/'+whatsapp+'?text='+encodeURIComponent(message),'_blank');
-  alert('Votre demande est enregistrée. Contactez-nous sur WhatsApp. Les crédits ou l’abonnement seront attribués manuellement après vérification du paiement.');
-}
+// Les demandes d'achat sont désormais initiées manuellement par WhatsApp.
+
 async function publish(){const val=id=>document.getElementById(id).value;let body={home:val('home'),away:val('away'),league:val('league'),kickoff:val('kickoff'),prediction:val('prediction'),analysis:val('analysis'),is_premium:val('premium')==='1'};try{await api('/api/admin/tickets',{method:'POST',body:JSON.stringify(body)});alert('Ticket publié.');['home','away','league','kickoff','prediction','analysis'].forEach(id=>document.getElementById(id).value='');await loadTickets()}catch(e){alert(e.message)}}
 async function loadPayments(){
   try{
