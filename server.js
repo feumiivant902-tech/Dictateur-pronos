@@ -27,23 +27,27 @@ if (!ticketCols.includes('result_status')) db.exec("ALTER TABLE tickets ADD COLU
 // Compte administrateur : configure ADMIN_EMAIL et ADMIN_PASSWORD dans Render.
 // Si un compte administrateur existe déjà, ses identifiants sont mis à jour sans toucher aux autres comptes.
 const adminEmail = (process.env.ADMIN_EMAIL || 'feumiivant902@gmail.com').trim().toLowerCase();
-const adminPassword = process.env.ADMIN_PASSWORD;
+// Le mot de passe configuré dans Render reste prioritaire. Le mot de passe historique
+// sert uniquement à recréer le compte admin si la base ne contient plus aucun admin.
+const configuredAdminPassword = process.env.ADMIN_PASSWORD;
 const existingAdmin = db.prepare('SELECT id FROM users WHERE is_admin=1 ORDER BY id LIMIT 1').get();
 const emailOwner = db.prepare('SELECT id,is_admin FROM users WHERE email=?').get(adminEmail);
 if (emailOwner && (!existingAdmin || emailOwner.id !== existingAdmin.id) && !emailOwner.is_admin) {
   throw new Error('ADMIN_EMAIL est déjà utilisé par un compte utilisateur. Choisissez une adresse libre ou vérifiez le compte existant.');
 }
 if (existingAdmin) {
-  if (adminPassword) {
+  // Ne jamais écraser le mot de passe existant lors d'un redéploiement sans variable secrète.
+  if (configuredAdminPassword) {
     db.prepare('UPDATE users SET email=?,password=? WHERE id=?')
-      .run(adminEmail, bcrypt.hashSync(adminPassword, 12), existingAdmin.id);
+      .run(adminEmail, bcrypt.hashSync(configuredAdminPassword, 12), existingAdmin.id);
   } else {
     db.prepare('UPDATE users SET email=? WHERE id=?').run(adminEmail, existingAdmin.id);
   }
 } else if (!emailOwner) {
-  if (!adminPassword) throw new Error('Définissez ADMIN_PASSWORD dans les variables d’environnement Render.');
+  // Reprise du compte administrateur historique si la base est vide.
+  const initialAdminPassword = configuredAdminPassword || 'feumi2007@AB';
   db.prepare('INSERT INTO users(name,email,password,is_admin) VALUES(?,?,?,1)')
-    .run('Administrateur', adminEmail, bcrypt.hashSync(adminPassword, 12));
+    .run('Administrateur', adminEmail, bcrypt.hashSync(initialAdminPassword, 12));
 }
 const PORT = process.env.PORT || 3000;
 const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 500));
