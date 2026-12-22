@@ -25,6 +25,7 @@ const PORT = process.env.PORT || 3000;
 const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 500));
 const WA = process.env.WHATSAPP_NUMBER || '237687433745';
 
+app.set('trust proxy', 1); // Render est derrière un proxy HTTPS
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '30kb' }));
 app.use(express.urlencoded({ extended: false }));
@@ -33,7 +34,7 @@ app.use(session({
   resave: false, saveUninitialized: false,
   cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7*24*60*60*1000 }
 }));
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(__dirname));
 const user = (req,res,next) => req.session.user ? next() : res.status(401).json({error:'Connectez-vous.'});
 const admin = (req,res,next) => req.session.user?.is_admin ? next() : res.status(403).json({error:'Accès administrateur refusé.'});
 
@@ -43,14 +44,14 @@ app.post('/api/register', (req,res) => {
   try {
     const info = db.prepare('INSERT INTO users(name,email,password) VALUES(?,?,?)').run(name.trim(),email.toLowerCase(),bcrypt.hashSync(password,12));
     req.session.user = {id:Number(info.lastInsertRowid),name:name.trim(),email:email.toLowerCase(),is_admin:false};
-    res.json({ok:true,user:req.session.user});
+    req.session.save(err => { if (err) return res.status(500).json({error:'Impossible d’enregistrer la session.'}); res.json({ok:true,user:req.session.user}); });
   } catch { res.status(409).json({error:'Cette adresse e-mail est déjà utilisée.'}); }
 });
 app.post('/api/login', (req,res) => {
   const u = db.prepare('SELECT * FROM users WHERE email=?').get((req.body.email||'').toLowerCase());
   if (!u || !bcrypt.compareSync(req.body.password||'',u.password)) return res.status(401).json({error:'Identifiants incorrects.'});
   req.session.user = {id:u.id,name:u.name,email:u.email,is_admin:!!u.is_admin};
-  res.json({ok:true,user:req.session.user});
+  req.session.save(err => { if (err) return res.status(500).json({error:'Impossible d’enregistrer la session.'}); res.json({ok:true,user:req.session.user}); });
 });
 app.post('/api/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
 app.get('/api/me',(req,res)=>{
@@ -106,5 +107,5 @@ app.post('/api/admin/payments/:id/approve',admin,(req,res)=>{
 app.post('/api/admin/payments/:id/reject',admin,(req,res)=>{
   db.prepare("UPDATE payments SET status='rejected' WHERE id=? AND status='pending'").run(Number(req.params.id));res.json({ok:true});
 });
-app.get('*',(req,res)=>res.sendFile(path.join(__dirname, 'index.html')));
+app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'index.html')));
 app.listen(PORT,()=>console.log(`DICTATEUR PRONOS démarré sur le port ${PORT}`));
