@@ -106,5 +106,5 @@ app.post('/api/admin/payments/:id/approve',admin,(req,res)=>{
 app.post('/api/admin/payments/:id/reject',admin,(req,res)=>{
   db.prepare("UPDATE payments SET status='rejected' WHERE id=? AND status='pending'").run(Number(req.params.id));res.json({ok:true});
 });
-app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
+app.get('*',(req,res)=>res.sendFile(path.join(__dirname, 'index.html')));
 app.listen(PORT,()=>console.log(`DICTATEUR PRONOS démarré sur le port ${PORT}`));
