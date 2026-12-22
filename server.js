@@ -1,0 +1,110 @@
+const express = require('express');
+const session = require('express-session');
+const helmet = require('helmet');
+const bcrypt = require('bcryptjs');
+const Database = require('better-sqlite3');
+const path = require('path');
+require('fs').mkdirSync(path.join(__dirname, 'data'), { recursive: true });
+
+const app = express();
+const db = new Database(path.join(__dirname, 'data', 'dictateur.db'));
+db.pragma('journal_mode = WAL');
+db.exec(`
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, credits INTEGER NOT NULL DEFAULT 0, is_admin INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, home TEXT NOT NULL, away TEXT NOT NULL, league TEXT NOT NULL, kickoff TEXT, prediction TEXT NOT NULL, analysis TEXT DEFAULT '', is_premium INTEGER DEFAULT 1, status TEXT DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, quantity INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, reference TEXT, status TEXT DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(user_id) REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS unlocks(user_id INTEGER NOT NULL, ticket_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,ticket_id));
+`);
+const adminEmail = (process.env.ADMIN_EMAIL || 'admin@dictateurpronos.cm').toLowerCase();
+const adminPassword = process.env.ADMIN_PASSWORD || 'ChangeThisAdminPassword123!';
+if (!db.prepare('SELECT id FROM users WHERE email=?').get(adminEmail)) {
+  db.prepare('INSERT INTO users(name,email,password,is_admin) VALUES(?,?,?,1)')
+    .run('Administrateur', adminEmail, bcrypt.hashSync(adminPassword, 12));
+}
+const PORT = process.env.PORT || 3000;
+const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 500));
+const WA = process.env.WHATSAPP_NUMBER || '237687433745';
+
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: '30kb' }));
+app.use(express.urlencoded({ extended: false }));
+app.use(session({
+  secret: process.env.SESSION_SECRET || 'development-only-change-this-secret',
+  resave: false, saveUninitialized: false,
+  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7*24*60*60*1000 }
+}));
+app.use(express.static(path.join(__dirname, 'public')));
+const user = (req,res,next) => req.session.user ? next() : res.status(401).json({error:'Connectez-vous.'});
+const admin = (req,res,next) => req.session.user?.is_admin ? next() : res.status(403).json({error:'Accès administrateur refusé.'});
+
+app.post('/api/register', (req,res) => {
+  const {name,email,password} = req.body;
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email||'') || (password||'').length < 8) return res.status(400).json({error:'Nom, e-mail valide et mot de passe de 8 caractères minimum requis.'});
+  try {
+    const info = db.prepare('INSERT INTO users(name,email,password) VALUES(?,?,?)').run(name.trim(),email.toLowerCase(),bcrypt.hashSync(password,12));
+    req.session.user = {id:Number(info.lastInsertRowid),name:name.trim(),email:email.toLowerCase(),is_admin:false};
+    res.json({ok:true,user:req.session.user});
+  } catch { res.status(409).json({error:'Cette adresse e-mail est déjà utilisée.'}); }
+});
+app.post('/api/login', (req,res) => {
+  const u = db.prepare('SELECT * FROM users WHERE email=?').get((req.body.email||'').toLowerCase());
+  if (!u || !bcrypt.compareSync(req.body.password||'',u.password)) return res.status(401).json({error:'Identifiants incorrects.'});
+  req.session.user = {id:u.id,name:u.name,email:u.email,is_admin:!!u.is_admin};
+  res.json({ok:true,user:req.session.user});
+});
+app.post('/api/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
+app.get('/api/me',(req,res)=>{
+  if(!req.session.user) return res.json({user:null});
+  const u=db.prepare('SELECT id,name,email,credits,is_admin FROM users WHERE id=?').get(req.session.user.id);
+  res.json({user:u});
+});
+app.get('/api/tickets',(req,res)=>{
+  const u=req.session.user;
+  const rows=db.prepare(`SELECT t.*, CASE WHEN t.is_premium=0 OR ?=1 OR EXISTS(SELECT 1 FROM unlocks x WHERE x.user_id=? AND x.ticket_id=t.id) THEN 1 ELSE 0 END AS unlocked FROM tickets t WHERE t.status='published' ORDER BY t.id DESC`).all(u?.is_admin?1:0,u?.id||0);
+  res.json({tickets:rows.map(t=>({...t, prediction:t.unlocked?t.prediction:null,analysis:t.unlocked?t.analysis:null}))});
+});
+app.post('/api/payments',user,(req,res)=>{
+  const {kind,quantity,method,reference}=req.body;
+  const q=Math.max(1,Math.min(100,Number(quantity)||1));
+  if(!['credits','subscription'].includes(kind)||!['Orange Money','MTN Mobile Money'].includes(method)) return res.status(400).json({error:'Demande de paiement invalide.'});
+  const amount=kind==='credits'?q*CREDIT_PRICE:1000;
+  const info=db.prepare('INSERT INTO payments(user_id,kind,quantity,amount,method,reference) VALUES(?,?,?,?,?,?)').run(req.session.user.id,kind,q,amount,method,(reference||'').slice(0,100));
+  res.json({ok:true,paymentId:Number(info.lastInsertRowid),amount,whatsapp:WA});
+});
+app.post('/api/tickets/:id/unlock',user,(req,res)=>{
+  const id=Number(req.params.id), t=db.prepare("SELECT * FROM tickets WHERE id=? AND status='published' AND is_premium=1").get(id);
+  if(!t)return res.status(404).json({error:'Ticket introuvable.'});
+  const already=db.prepare('SELECT 1 FROM unlocks WHERE user_id=? AND ticket_id=?').get(req.session.user.id,id);
+  if(already)return res.json({ok:true});
+  const result=db.prepare('UPDATE users SET credits=credits-1 WHERE id=? AND credits>=1').run(req.session.user.id);
+  if(!result.changes)return res.status(400).json({error:'Crédit insuffisant.'});
+  db.prepare('INSERT INTO unlocks(user_id,ticket_id) VALUES(?,?)').run(req.session.user.id,id);
+  res.json({ok:true});
+});
+app.get('/api/admin/summary',admin,(req,res)=>res.json({
+  users:db.prepare('SELECT COUNT(*) n FROM users WHERE is_admin=0').get().n,
+  pending:db.prepare("SELECT COUNT(*) n FROM payments WHERE status='pending'").get().n,
+  tickets:db.prepare('SELECT COUNT(*) n FROM tickets').get().n,
+  payments:db.prepare('SELECT * FROM payments ORDER BY id DESC LIMIT 30').all()
+}));
+app.post('/api/admin/tickets',admin,(req,res)=>{
+  const {home,away,league,kickoff,prediction,analysis,is_premium}=req.body;
+  if(!home||!away||!league||!prediction)return res.status(400).json({error:'Tous les champs obligatoires doivent être remplis.'});
+  const info=db.prepare('INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,status) VALUES(?,?,?,?,?,?,?,?)')
+    .run(home,away,league,kickoff||null,prediction,analysis||'',is_premium?1:0,'published');
+  res.json({ok:true,id:Number(info.lastInsertRowid)});
+});
+app.delete('/api/admin/tickets/:id',admin,(req,res)=>{db.prepare('DELETE FROM tickets WHERE id=?').run(Number(req.params.id));res.json({ok:true});});
+app.post('/api/admin/payments/:id/approve',admin,(req,res)=>{
+  const p=db.prepare("SELECT * FROM payments WHERE id=? AND status='pending'").get(Number(req.params.id));
+  if(!p)return res.status(404).json({error:'Paiement en attente introuvable.'});
+  const apply=db.transaction(()=>{
+    if(p.kind==='credits') db.prepare('UPDATE users SET credits=credits+? WHERE id=?').run(p.quantity,p.user_id);
+    db.prepare("UPDATE payments SET status='approved' WHERE id=?").run(p.id);
+  }); apply(); res.json({ok:true});
+});
+app.post('/api/admin/payments/:id/reject',admin,(req,res)=>{
+  db.prepare("UPDATE payments SET status='rejected' WHERE id=? AND status='pending'").run(Number(req.params.id));res.json({ok:true});
+});
+app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
+app.listen(PORT,()=>console.log(`DICTATEUR PRONOS démarré sur le port ${PORT}`));
