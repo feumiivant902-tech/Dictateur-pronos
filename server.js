@@ -7,6 +7,8 @@ const path = require('path');
 require('fs').mkdirSync(path.join(__dirname, 'data'), { recursive: true });
 
 const app = express();
+// Render fonctionne derrière un proxy HTTPS : nécessaire pour les cookies de session.
+app.set('trust proxy', 1);
 const db = new Database(path.join(__dirname, 'data', 'dictateur.db'));
 db.pragma('journal_mode = WAL');
 db.exec(`
@@ -21,9 +23,24 @@ if (!userCols.includes('premium_until')) db.exec('ALTER TABLE users ADD COLUMN p
 const ticketCols = db.prepare('PRAGMA table_info(tickets)').all().map(c=>c.name);
 if (!ticketCols.includes('result_status')) db.exec("ALTER TABLE tickets ADD COLUMN result_status TEXT DEFAULT 'pending'");
 
-const adminEmail = (process.env.ADMIN_EMAIL || 'admin@dictateurpronos.cm').toLowerCase();
-const adminPassword = process.env.ADMIN_PASSWORD || 'ChangeThisAdminPassword123!';
-if (!db.prepare('SELECT id FROM users WHERE email=?').get(adminEmail)) {
+// Compte administrateur : configure ADMIN_EMAIL et ADMIN_PASSWORD dans Render.
+// Si un compte administrateur existe déjà, ses identifiants sont mis à jour sans toucher aux autres comptes.
+const adminEmail = (process.env.ADMIN_EMAIL || 'feumiivant902@gmail.com').trim().toLowerCase();
+const adminPassword = process.env.ADMIN_PASSWORD;
+const existingAdmin = db.prepare('SELECT id FROM users WHERE is_admin=1 ORDER BY id LIMIT 1').get();
+const emailOwner = db.prepare('SELECT id,is_admin FROM users WHERE email=?').get(adminEmail);
+if (emailOwner && (!existingAdmin || emailOwner.id !== existingAdmin.id) && !emailOwner.is_admin) {
+  throw new Error('ADMIN_EMAIL est déjà utilisé par un compte utilisateur. Choisissez une adresse libre ou vérifiez le compte existant.');
+}
+if (existingAdmin) {
+  if (adminPassword) {
+    db.prepare('UPDATE users SET email=?,password=? WHERE id=?')
+      .run(adminEmail, bcrypt.hashSync(adminPassword, 12), existingAdmin.id);
+  } else {
+    db.prepare('UPDATE users SET email=? WHERE id=?').run(adminEmail, existingAdmin.id);
+  }
+} else if (!emailOwner) {
+  if (!adminPassword) throw new Error('Définissez ADMIN_PASSWORD dans les variables d’environnement Render.');
   db.prepare('INSERT INTO users(name,email,password,is_admin) VALUES(?,?,?,1)')
     .run('Administrateur', adminEmail, bcrypt.hashSync(adminPassword, 12));
 }
@@ -37,7 +54,7 @@ app.use(express.urlencoded({ extended: false }));
 app.use(session({
   secret: process.env.SESSION_SECRET || 'development-only-change-this-secret',
   resave: false, saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7*24*60*60*1000 }
+  cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 7*24*60*60*1000 }
 }));
 app.use(express.static(__dirname));
 const user = (req,res,next) => req.session.user ? next() : res.status(401).json({error:'Connectez-vous.'});
@@ -47,21 +64,21 @@ app.post('/api/register', (req,res) => {
   const {name,email,password} = req.body;
   if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email||'') || (password||'').length < 8) return res.status(400).json({error:'Nom, e-mail valide et mot de passe de 8 caractères minimum requis.'});
   try {
-    const info = db.prepare('INSERT INTO users(name,email,password,credits) VALUES(?,?,?,3)').run(name.trim(),email.toLowerCase(),bcrypt.hashSync(password,12));
-    req.session.user = {id:Number(info.lastInsertRowid),name:name.trim(),email:email.toLowerCase(),is_admin:false};
-    res.json({ok:true,user:req.session.user});
+    const info = db.prepare('INSERT INTO users(name,email,password,credits) VALUES(?,?,?,3)').run(name.trim(),email.trim().toLowerCase(),bcrypt.hashSync(password,12));
+    req.session.user = {id:Number(info.lastInsertRowid),name:name.trim(),email:email.trim().toLowerCase(),is_admin:false};
+    req.session.save(err => { if (err) return res.status(500).json({error:'Impossible d’ouvrir la session. Réessayez.'}); res.json({ok:true,user:req.session.user}); });
   } catch { res.status(409).json({error:'Cette adresse e-mail est déjà utilisée.'}); }
 });
 app.post('/api/login', (req,res) => {
-  const u = db.prepare('SELECT * FROM users WHERE email=?').get((req.body.email||'').toLowerCase());
+  const u = db.prepare('SELECT * FROM users WHERE email=?').get(String(req.body.email||'').trim().toLowerCase());
   if (!u || !bcrypt.compareSync(req.body.password||'',u.password)) return res.status(401).json({error:'Identifiants incorrects.'});
   req.session.user = {id:u.id,name:u.name,email:u.email,is_admin:!!u.is_admin};
-  res.json({ok:true,user:req.session.user});
+  req.session.save(err => { if (err) return res.status(500).json({error:'Impossible d’ouvrir la session. Réessayez.'}); res.json({ok:true,user:req.session.user}); });
 });
 app.post('/api/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
 app.get('/api/me',(req,res)=>{
   if(!req.session.user) return res.json({user:null});
-  const u=db.prepare('SELECT id,name,email,credits,is_admin FROM users WHERE id=?').get(req.session.user.id);
+  const u=db.prepare('SELECT id,name,email,credits,is_admin,premium_until FROM users WHERE id=?').get(req.session.user.id);
   res.json({user:u});
 });
 app.get('/api/tickets',(req,res)=>{
