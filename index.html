@@ -15,7 +15,37 @@
 let me=null;
 async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let d=await r.json();if(!r.ok)throw Error(d.error||'Une erreur est survenue');return d}
 function openAuth(mode){document.getElementById('authTitle').textContent=mode==='login'?'Connexion':'Créer un compte';document.getElementById('authFields').innerHTML=`${mode==='register'?'<div class="field"><label>Nom</label><input id="authName"></div>':''}<div class="field"><label>E-mail</label><input id="authEmail" type="email"></div><div class="field"><label>Mot de passe (8 caractères minimum)</label><input id="authPassword" type="password"></div><button onclick="authSubmit('${mode}')">${mode==='login'?'Se connecter':'Créer mon compte'}</button><p class="muted">Votre mot de passe est stocké sous forme chiffrée (hachage).</p>`;document.getElementById('auth').showModal()}
-async function authSubmit(mode){try{let body={email:authEmail.value,password:authPassword.value};if(mode==='register')body.name=authName.value;await api('/api/'+(mode==='login'?'login':'register'),{method:'POST',body:JSON.stringify(body)});document.getElementById('auth').close();await refresh()}catch(e){alert(e.message)}}
+ async function authSubmit(mode){
+  try {
+    let body = {
+      email: document.getElementById('authEmail').value,
+      password: document.getElementById('authPassword').value
+    };
+
+    if(mode === 'register'){
+      body.name = document.getElementById('authName').value;
+    }
+
+    await api('/api/' + (mode === 'login' ? 'login' : 'register'), {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+
+    document.getElementById('auth').close();
+
+    await refresh();
+
+    if(me){
+      document.getElementById('account').scrollIntoView({
+        behavior: 'smooth',
+        block: 'start'
+      });
+    }
+
+  } catch(e) {
+    alert(e.message);
+  }
+ }}
 async function logout(){await api('/api/logout',{method:'POST'});await refresh()}
 async function refresh(){let d=await api('/api/me');me=d.user;document.getElementById('userLabel').textContent=me?me.name:'';['loginBtn','registerBtn'].forEach(id=>document.getElementById(id).classList.toggle('hidden',!!me));document.getElementById('logoutBtn').classList.toggle('hidden',!me);document.getElementById('account').classList.toggle('hidden',!me);document.getElementById('admin').classList.toggle('hidden',!me?.is_admin);if(me){document.getElementById('profile').innerHTML=`<b>${esc(me.name)}</b> • ${esc(me.email)}<p>Solde : <b style="color:var(--gold)">${me.credits} crédit(s)</b></p>`;document.getElementById('balance').textContent='Votre solde : '+me.credits+' crédit(s)';if(me.is_admin)loadPayments()}await loadTickets()}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
