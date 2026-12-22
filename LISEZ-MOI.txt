@@ -1,8 +1,8 @@
 DICTATEUR PRONOS - fichiers modifiés
 
 Contenu :
-- index.html : interface, publication simplifiée, onglet Montantes VIP, contact WhatsApp.
-- server.js : routes et contrôle d'accès VIP, migration additive de la colonne is_montante.
+- index.html : interface futuriste responsive, signature FI / Feumi Ivant, centre des matchs du jour actualisé automatiquement, publication simplifiée, onglet Montantes VIP, contact WhatsApp.
+- server.js : routes et contrôle d'accès VIP, migration additive de la colonne is_montante, endpoint de calendrier football du jour.
 
 IMPORTANT AVANT DÉPLOIEMENT :
 1. Faites une copie de vos fichiers actuels index.html et server.js.
@@ -14,3 +14,6 @@ Les montantes VIP sont visibles uniquement par l'administrateur et les utilisate
 Les crédits et abonnements restent attribués manuellement par l'administrateur après vérification sur WhatsApp.
 
 LIMITE IMPORTANTE : cette modification du code ne rend pas la base SQLite persistante sur Render gratuit. Les données peuvent toujours disparaître si Render détruit le système de fichiers éphémère. Une migration vers une base de données hébergée et persistante reste nécessaire pour garantir leur conservation. Ne considérez donc pas le problème de stockage comme réglé par cette archive.
+
+MATCHS DU JOUR : la rubrique interroge le scoreboard public ESPN pour plusieurs compétitions et actualise l'affichage toutes les 5 minutes. Le service ESPN utilisé est public mais non contractuel : la couverture des ligues et la disponibilité peuvent varier. Les scores ne sont affichés que si la source les renvoie.
+
