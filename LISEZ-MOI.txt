@@ -1,15 +1,23 @@
-DICTATEUR PRONOS — VERSION MENU + MATCHS ÉTENDUS
+DICTATEUR PRONOS — OUTILS GRATUITS (SANS CLÉ API)
 
 Contenu :
-- index.html : interface futuriste, menu latéral à trois traits, navigation et espace Mon compte.
-- server.js : flux mondial ESPN en priorité, puis repli sur plusieurs championnats si le flux mondial ne renvoie rien.
+- index.html : menu, matchs, rubrique de pronostics gratuits, analyseur de captures de coupons et assistant FAQ.
+- server.js : conserve les fonctions existantes et ajoute le quota serveur de 3 analyses de coupons par compte et par jour.
 
-Installation :
-1. Faites une copie de vos fichiers actuels index.html et server.js.
-2. Remplacez index.html et server.js par ceux de cette archive.
-3. Ne remplacez, ne supprimez et ne déplacez PAS le dossier data/ ni le fichier data/dictateur.db.
-4. Conservez les variables d'environnement Render existantes (ADMIN_EMAIL, ADMIN_PASSWORD, SESSION_SECRET, etc.).
-5. Déployez ensuite sur Render.
+Fonctions ajoutées :
+1. Assistant de questions fréquentes : réponses intégrées sur l'inscription, les crédits, Premium, les pronostics et l'historique. Ce n'est pas un modèle IA conversationnel.
+2. Pronostics gratuits : affiche les tickets gratuits publiés par l'administrateur. Aucun pronostic fictif ou généré sans statistiques n'est ajouté.
+3. Analyseur de coupon : le navigateur lit la capture avec Tesseract.js (chargé depuis un CDN), puis le serveur applique une évaluation heuristique aux cotes et au nombre de sélections reconnus. Ce n'est pas une analyse IA ni une analyse sportive approfondie.
+4. Limite de 3 analyses par jour et par compte, contrôlée côté serveur selon le jour du Cameroun (Africa/Douala).
 
-Les matchs sont actualisés automatiquement toutes les 5 minutes. La liste dépend de la couverture et de la disponibilité des flux ESPN ; aucun match fictif n'est ajouté.
-Cette modification ne migre pas le stockage SQLite éphémère de Render Free vers une base persistante.
+IMPORTANT :
+- Aucune clé API ni abonnement IA n'est nécessaire.
+- La lecture OCR nécessite une connexion internet pour charger Tesseract.js et ses données linguistiques.
+- Les analyses ne garantissent aucun résultat et ne connaissent pas la forme des équipes, blessures, compositions ou statistiques.
+- Les analyses OCR ne sont pas sauvegardées dans la base.
+- La table coupon_usage est créée automatiquement dans la base existante. Les comptes, pronostics, crédits et paiements ne sont pas supprimés.
+- Faire une sauvegarde avant le déploiement.
+- Remplacer uniquement index.html et server.js dans le dossier racine du projet.
+- NE PAS remplacer, supprimer ou déplacer data/ ni data/dictateur.db.
+- Conserver les variables d'environnement Render existantes.
+- Cette mise à jour ne règle pas la persistance du disque SQLite sur Render Free.

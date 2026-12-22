@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, ema
 CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, home TEXT NOT NULL, away TEXT NOT NULL, league TEXT NOT NULL, kickoff TEXT, prediction TEXT NOT NULL, analysis TEXT DEFAULT '', is_premium INTEGER DEFAULT 1, status TEXT DEFAULT 'pending', result_status TEXT DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, quantity INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, reference TEXT, status TEXT DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(user_id) REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS unlocks(user_id INTEGER NOT NULL, ticket_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,ticket_id));
+CREATE TABLE IF NOT EXISTS coupon_usage(user_id INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,day));
 `);
 // Migrations sans perte des comptes ni des pronostics existants.
 const userCols = db.prepare('PRAGMA table_info(users)').all().map(c=>c.name);
@@ -126,6 +127,54 @@ app.get('/api/matches/today', async (req,res) => {
     console.error('Erreur récupération matchs du jour:',error.message);
     res.status(502).json({error:'Programme momentanément indisponible.'});
   }
+});
+
+
+function doualaDay(){
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Douala',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+  return parts.find(p=>p.type==='year').value+'-'+parts.find(p=>p.type==='month').value+'-'+parts.find(p=>p.type==='day').value;
+}
+function couponCount(userId,day){
+  return db.prepare('SELECT count FROM coupon_usage WHERE user_id=? AND day=?').get(userId,day)?.count||0;
+}
+app.get('/api/coupon/quota',user,(req,res)=>{
+  const count=couponCount(req.session.user.id,doualaDay());
+  res.json({used:count,remaining:Math.max(0,3-count),limit:3});
+});
+app.post('/api/coupon/analyze',user,(req,res)=>{
+  const text=String(req.body.ocrText||'').trim().slice(0,8000);
+  if(text.length<10)return res.status(400).json({error:'Texte de coupon insuffisant. Envoyez une capture plus nette.'});
+  const day=doualaDay(),uid=req.session.user.id;
+  const tx=db.transaction(()=>{
+    const current=couponCount(uid,day);
+    if(current>=3)return {limited:true};
+    db.prepare(`INSERT INTO coupon_usage(user_id,day,count) VALUES(?,?,1)
+      ON CONFLICT(user_id,day) DO UPDATE SET count=count+1`).run(uid,day);
+    return {limited:false,used:current+1};
+  });
+  const usage=tx();
+  if(usage.limited)return res.status(429).json({error:'Tu as atteint la limite de 3 analyses gratuites aujourd’hui. Reviens demain.'});
+  const odds=[...text.matchAll(/(?:^|[\s:])(\d{1,2}[.,]\d{1,2})(?=$|[\s])/g)].map(m=>Number(m[1].replace(',','.'))).filter(n=>n>=1.01&&n<=100);
+  const lines=text.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  const selectionCount=odds.length;
+  let risk='INDÉTERMINÉ',reason='Les cotes n’ont pas été reconnues de façon fiable dans la capture. Vérifie le texte extrait et les sélections.';
+  if(selectionCount){
+    const product=odds.reduce((a,b)=>a*b,1);
+    const maxOdd=Math.max(...odds);
+    let score=0;
+    if(selectionCount>=2)score+=1;
+    if(selectionCount>=4)score+=2;
+    if(selectionCount>=6)score+=2;
+    if(product>=3)score+=1;
+    if(product>=8)score+=2;
+    if(maxOdd>=3)score+=1;
+    if(score>=5){risk='ÉLEVÉ';reason='Plusieurs sélections et/ou des cotes élevées augmentent le risque cumulé. Réduire le nombre de sélections peut diminuer l’exposition, sans rendre le pari sûr.'}
+    else if(score>=2){risk='MODÉRÉ';reason='Le coupon comporte un risque combiné. Chaque sélection supplémentaire peut faire échouer le ticket.'}
+    else {risk='À SURVEILLER';reason='Les cotes visibles semblent moins élevées, mais une cote faible ne garantit pas le résultat.'}
+    reason+=` Cotes repérées : ${odds.map(n=>n.toFixed(2)).join(', ')}. Produit indicatif des cotes reconnues : ${product.toFixed(2)}.`;
+  }
+  const analysis=`ANALYSE AUTOMATIQUE INDICATIVE\nRisque estimé : ${risk}\nSélections/cotes reconnues : ${selectionCount}\n${reason}\n\nLimite importante : cette version lit le texte de la capture et applique des règles simples. Elle ne consulte pas les statistiques, les compositions, les blessures ni la forme des équipes. Elle ne peut donc pas valider une sélection ni garantir un gain. Vérifie manuellement chaque match et chaque cote avant toute décision.\n\nExtrait OCR : ${lines.slice(0,12).join(' | ').slice(0,700)}`;
+  res.json({ok:true,analysis,used:usage.used,remaining:Math.max(0,3-usage.used),method:'heuristique-ocr'});
 });
 
 app.post('/api/register', (req,res) => {
