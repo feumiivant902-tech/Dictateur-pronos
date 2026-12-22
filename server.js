@@ -22,7 +22,7 @@ const pool = new Pool({
 const app = express();
 app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
-const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 500));
+const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 200));
 const WA = process.env.WHATSAPP_NUMBER || '237687433745';
 const adminEmail = (process.env.ADMIN_EMAIL || 'feumiivant902@gmail.com').trim().toLowerCase();
 const adminPassword = process.env.ADMIN_PASSWORD;

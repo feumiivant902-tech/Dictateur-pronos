@@ -23,6 +23,6 @@ IMPORTANT
 - Le serveur crée les tables nécessaires au premier démarrage.
 - La version actuelle garde les fonctionnalités existantes et n'importe pas automatiquement les données SQLite.
 - Le forfait gratuit Prisma Postgres ne doit pas être considéré comme une sauvegarde : exportez régulièrement les données et gardez une copie indépendante.
-- Le tarif de crédit affiché dans index.html est actuellement 500 FCFA ; CREDIT_PRICE_XAF doit rester cohérent avec cette valeur si vous souhaitez conserver ce tarif.
+- Le tarif de crédit affiché dans index.html est actuellement 200 FCFA ; Dans Render > Environment, réglez CREDIT_PRICE_XAF sur 200 pour que le montant enregistré corresponde au prix affiché.
 
 NE PAS DÉPLOYER AVANT D'AVOIR AJOUTÉ DATABASE_URL ET VÉRIFIÉ LES VARIABLES RENDER.

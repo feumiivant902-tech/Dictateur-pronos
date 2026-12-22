@@ -1,10 +1,9 @@
-DICTATEUR PRONOS — AMÉLIORATION VISUELLE (ÉTAPE 1)
+DICTATEUR PRONOS — AMÉLIORATION DES MESSAGES, DU TARIF ET DES CLUBS
 
-- Interface premium renforcée, logo typographique couronne dorée.
-- Espace administration mieux hiérarchisé visuellement, sans modifier ses routes API.
-- Achat de crédits / Premium : remplacement des prompt() par une fenêtre élégante avec choix Orange Money / MTN Mobile Money, total affiché et bouton WhatsApp.
-- Notifications visuelles pour les demandes de paiement.
+- Messages de connexion/inscription, erreurs et opérations admin affichés avec des notifications intégrées.
+- Confirmation de suppression dans une fenêtre stylisée.
+- Prix du crédit fixé à 200 FCFA dans l'interface et valeur par défaut serveur.
+- Écussons typographiques avec abréviations automatiques sur les cartes des rencontres.
+- PostgreSQL, authentification, routes API et autres variables conservés.
 
-IMPORTANT : server.js et package.json sont conservés sans modification. La base PostgreSQL, les comptes et les données ne sont pas touchés par ces fichiers.
-
-Avant remplacement : téléchargez une copie du dépôt GitHub actuel. Déployez les quatre fichiers ensemble uniquement après sauvegarde.
+IMPORTANT : dans Render > Environment, régler CREDIT_PRICE_XAF=200 puis sauvegarder et redéployer. Si la variable est absente, le serveur utilise désormais 200 FCFA.
