@@ -22,6 +22,7 @@ const userCols = db.prepare('PRAGMA table_info(users)').all().map(c=>c.name);
 if (!userCols.includes('premium_until')) db.exec('ALTER TABLE users ADD COLUMN premium_until TEXT');
 const ticketCols = db.prepare('PRAGMA table_info(tickets)').all().map(c=>c.name);
 if (!ticketCols.includes('result_status')) db.exec("ALTER TABLE tickets ADD COLUMN result_status TEXT DEFAULT 'pending'");
+if (!ticketCols.includes('is_montante')) db.exec('ALTER TABLE tickets ADD COLUMN is_montante INTEGER NOT NULL DEFAULT 0');
 
 // Compte administrateur : configure ADMIN_EMAIL et ADMIN_PASSWORD dans Render.
 // Si un compte administrateur existe déjà, ses identifiants sont mis à jour sans toucher aux autres comptes.
@@ -83,7 +84,7 @@ app.get('/api/me',(req,res)=>{
 });
 app.get('/api/tickets',(req,res)=>{
   const u=req.session.user;
-  const rows=db.prepare(`SELECT t.*, CASE WHEN t.is_premium=0 OR ?=1 OR EXISTS(SELECT 1 FROM unlocks x WHERE x.user_id=? AND x.ticket_id=t.id) OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=? AND pu.premium_until>datetime('now')) THEN 1 ELSE 0 END AS unlocked FROM tickets t WHERE t.status='published' ORDER BY t.id DESC`).all(u?.is_admin?1:0,u?.id||0,u?.id||0);
+  const rows=db.prepare(`SELECT t.*, CASE WHEN t.is_montante=1 THEN CASE WHEN ?=1 OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=? AND pu.premium_until>datetime('now')) THEN 1 ELSE 0 END WHEN t.is_premium=0 OR ?=1 OR EXISTS(SELECT 1 FROM unlocks x WHERE x.user_id=? AND x.ticket_id=t.id) OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=? AND pu.premium_until>datetime('now')) THEN 1 ELSE 0 END AS unlocked FROM tickets t WHERE t.status='published' AND (t.is_montante=0 OR ?=1 OR EXISTS(SELECT 1 FROM users mu WHERE mu.id=? AND mu.premium_until>datetime('now'))) ORDER BY t.id DESC`).all(u?.is_admin?1:0,u?.id||0,u?.is_admin?1:0,u?.id||0,u?.id||0,u?.is_admin?1:0,u?.id||0);
   res.json({tickets:rows.map(t=>({...t, prediction:t.unlocked?t.prediction:null,analysis:t.unlocked?t.analysis:null}))});
 });
 app.post('/api/payments',user,(req,res)=>{
@@ -95,7 +96,7 @@ app.post('/api/payments',user,(req,res)=>{
   res.json({ok:true,paymentId:Number(info.lastInsertRowid),amount,whatsapp:WA,email:req.session.user.email,name:req.session.user.name});
 });
 app.post('/api/tickets/:id/unlock',user,(req,res)=>{
-  const id=Number(req.params.id), t=db.prepare("SELECT * FROM tickets WHERE id=? AND status='published' AND is_premium=1").get(id);
+  const id=Number(req.params.id), t=db.prepare("SELECT * FROM tickets WHERE id=? AND status='published' AND is_premium=1 AND is_montante=0").get(id);
   if(!t)return res.status(404).json({error:'Ticket introuvable.'});
   const already=db.prepare('SELECT 1 FROM unlocks WHERE user_id=? AND ticket_id=?').get(req.session.user.id,id);
   if(already)return res.json({ok:true});
@@ -112,13 +113,14 @@ app.get('/api/admin/summary',admin,(req,res)=>res.json({
   payments:db.prepare('SELECT * FROM payments ORDER BY id DESC LIMIT 30').all()
 }));
 app.post('/api/admin/tickets',admin,(req,res)=>{
-  const {home,away,league,kickoff,prediction,analysis,is_premium}=req.body;
+  const {home,away,league,kickoff,prediction,analysis,is_premium,is_montante}=req.body;
   if(!home||!away||!league||!prediction)return res.status(400).json({error:'Tous les champs obligatoires doivent être remplis.'});
-  const info=db.prepare('INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,status) VALUES(?,?,?,?,?,?,?,?)')
-    .run(home,away,league,kickoff||null,prediction,analysis||'',is_premium?1:0,'published');
+  const montante=!!is_montante;
+  const info=db.prepare('INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(String(home).trim(),String(away).trim(),String(league).trim(),kickoff||null,String(prediction).trim(),analysis||'',montante?1:(is_premium?1:0),montante?1:0,'published');
   res.json({ok:true,id:Number(info.lastInsertRowid)});
 });
-app.get('/api/admin/tickets',admin,(req,res)=>res.json({tickets:db.prepare("SELECT id,home,away,league,kickoff,is_premium,result_status FROM tickets WHERE status='published' ORDER BY id DESC").all()}));
+app.get('/api/admin/tickets',admin,(req,res)=>res.json({tickets:db.prepare("SELECT id,home,away,league,kickoff,is_premium,is_montante,result_status FROM tickets WHERE status='published' ORDER BY id DESC").all()}));
 app.post('/api/admin/tickets/:id/result',admin,(req,res)=>{
   const result=req.body.result_status;
   if(!['pending','won','lost'].includes(result)) return res.status(400).json({error:'Résultat invalide.'});
