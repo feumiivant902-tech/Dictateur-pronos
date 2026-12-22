@@ -13,7 +13,24 @@
 <dialog id="auth"><button class="close" onclick="document.getElementById('auth').close()">×</button><h2 id="authTitle">Connexion</h2><div id="authFields"></div></dialog>
 <script>
 let me=null;
-async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let d=await r.json();if(!r.ok)throw Error(d.error||'Une erreur est survenue');return d}
+ async function api(url,opts={}){
+  let r = await fetch(url,{
+    credentials:'include',
+    headers:{
+      'Content-Type':'application/json',
+      ...(opts.headers || {})
+    },
+    ...opts
+  });
+
+  let d = await r.json();
+
+  if(!r.ok){
+    throw Error(d.error || 'Une erreur est survenue');
+  }
+
+  return d;
+ }
 function openAuth(mode){document.getElementById('authTitle').textContent=mode==='login'?'Connexion':'Créer un compte';document.getElementById('authFields').innerHTML=`${mode==='register'?'<div class="field"><label>Nom</label><input id="authName"></div>':''}<div class="field"><label>E-mail</label><input id="authEmail" type="email"></div><div class="field"><label>Mot de passe (8 caractères minimum)</label><input id="authPassword" type="password"></div><button onclick="authSubmit('${mode}')">${mode==='login'?'Se connecter':'Créer mon compte'}</button><p class="muted">Votre mot de passe est stocké sous forme chiffrée (hachage).</p>`;document.getElementById('auth').showModal()}
  async function authSubmit(mode){
   try {
