@@ -155,6 +155,11 @@ async function initDatabase() {
       messages INTEGER NOT NULL DEFAULT 0 CHECK (messages >= 0),
       PRIMARY KEY (user_id, usage_day)
     );
+    CREATE TABLE IF NOT EXISTS odds_api_monthly_budget (
+      month_key TEXT PRIMARY KEY,
+      credits_reserved INTEGER NOT NULL DEFAULT 0 CHECK (credits_reserved >= 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -281,7 +286,7 @@ function summarizeRecentForm(rows, teamId) {
     .sort((a, b) => new Date(b.fixture?.date || 0) - new Date(a.fixture?.date || 0))
     .slice(0, 5);
   let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
-  let cleanSheets = 0, failedToScore = 0, over15 = 0, bothScored = 0, homePlayed = 0, awayPlayed = 0;
+  let cleanSheets = 0, failedToScore = 0, over15 = 0, over25 = 0, over35 = 0, bothScored = 0, homePlayed = 0, awayPlayed = 0;
   const sequence = [];
   for (const game of games) {
     const isHome = String(game.teams?.home?.id) === String(teamId);
@@ -293,6 +298,8 @@ function summarizeRecentForm(rows, teamId) {
     if (opp === 0) cleanSheets++;
     if (own === 0) failedToScore++;
     if (own + opp >= 2) over15++;
+    if (own + opp >= 3) over25++;
+    if (own + opp >= 4) over35++;
     if (own > 0 && opp > 0) bothScored++;
     if (own > opp) { wins++; sequence.push('V'); }
     else if (own === opp) { draws++; sequence.push('N'); }
@@ -301,7 +308,7 @@ function summarizeRecentForm(rows, teamId) {
   const n = wins + draws + losses;
   return { played:n, wins, draws, losses, sequence, goalsFor, goalsAgainst,
     avgFor:n ? +(goalsFor/n).toFixed(2) : null, avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null,
-    points:n ? wins*3+draws : 0, cleanSheets, failedToScore, over15, bothScored, homePlayed, awayPlayed };
+    points:n ? wins*3+draws : 0, cleanSheets, failedToScore, over15, over25, over35, bothScored, homePlayed, awayPlayed };
 }
 function doualaDateOffset(days) {
   const date = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
@@ -347,12 +354,219 @@ function buildMarketCandidates(forecast, homeForm, awayForm, homeName, awayName)
   if (draw !== null && away !== null) add('X2', 'Double chance X2', draw + away, 'Calcul à partir des probabilités fournisseur', 'Somme des probabilités match nul et victoire extérieur.');
   if (home !== null && away !== null) add('12', 'Double chance 12 (pas de nul)', home + away, 'Calcul à partir des probabilités fournisseur', 'Somme des probabilités des deux victoires possibles.');
   if (homeForm?.played && awayForm?.played) {
-    const over15 = ((homeForm.over15 / homeForm.played) + (awayForm.over15 / awayForm.played)) * 50;
-    const btts = ((homeForm.bothScored / homeForm.played) + (awayForm.bothScored / awayForm.played)) * 50;
-    add('OVER_1_5', 'Plus de 1,5 but', over15, 'Fréquence observée sur les 5 derniers matchs', `Moyenne des fréquences de matchs à au moins 2 buts : ${homeName} ${homeForm.over15}/${homeForm.played}, ${awayName} ${awayForm.over15}/${awayForm.played}.`);
-    add('BTTS_YES', 'Les deux équipes marquent — Oui', btts, 'Fréquence observée sur les 5 derniers matchs', `Moyenne des fréquences où les deux équipes ont marqué : ${homeName} ${homeForm.bothScored}/${homeForm.played}, ${awayName} ${awayForm.bothScored}/${awayForm.played}.`);
+    const freq = key => ((homeForm[key] / homeForm.played) + (awayForm[key] / awayForm.played)) * 50;
+    const addGoalLine = (line, overKey) => {
+      const over = freq(overKey);
+      add(`OVER_${String(line/10).replace('.', '_')}`, `Plus de ${line/10} buts`, over, 'Fréquence observée sur les 5 derniers matchs', `Fréquence historique de matchs avec au moins ${line/10 + 1} buts.`);
+      add(`UNDER_${String(line/10).replace('.', '_')}`, `Moins de ${line/10} buts`, 100-over, 'Fréquence observée sur les 5 derniers matchs', `Complément de la fréquence historique des matchs avec au moins ${line/10 + 1} buts.`);
+    };
+    addGoalLine(15, 'over15');
+    addGoalLine(25, 'over25');
+    addGoalLine(35, 'over35');
+    const btts = freq('bothScored');
+    add('BTTS_YES', 'Les deux équipes marquent — Oui', btts, 'Fréquence observée sur les 5 derniers matchs', `Fréquence où les deux équipes ont marqué : ${homeName} ${homeForm.bothScored}/${homeForm.played}, ${awayName} ${awayForm.bothScored}/${awayForm.played}.`);
+    add('BTTS_NO', 'Les deux équipes marquent — Non', 100-btts, 'Fréquence observée sur les 5 derniers matchs', 'Complément de la fréquence où les deux équipes ont marqué.');
   }
   return markets.sort((a, b) => b.probability - a.probability);
+}
+// The Odds API : recherche des événements gratuite, puis récupération des cotes
+// chez plusieurs bookmakers. Le budget mensuel est plafonné à 450 crédits
+// (marge de sécurité sur l'offre gratuite de 500 crédits).
+const THE_ODDS_API_MONTHLY_BUDGET = 450;
+const THE_ODDS_API_REGION = process.env.THE_ODDS_API_REGION || 'eu';
+let oddsApiSportsCache = { expiresAt: 0, data: [] };
+const oddsApiEventsCache = new Map();
+const oddsApiEventOddsCache = new Map();
+
+function oddsApiMonthKey() {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}`;
+}
+async function reserveOddsApiCredits(estimatedCredits = 3) {
+  const month = oddsApiMonthKey();
+  await pool.query(`INSERT INTO odds_api_monthly_budget(month_key,credits_reserved) VALUES($1,0) ON CONFLICT(month_key) DO NOTHING`, [month]);
+  const r = await pool.query(`UPDATE odds_api_monthly_budget SET credits_reserved=credits_reserved+$2,updated_at=NOW() WHERE month_key=$1 AND credits_reserved+$2 <= $3 RETURNING credits_reserved`, [month, estimatedCredits, THE_ODDS_API_MONTHLY_BUDGET]);
+  return r.rowCount > 0;
+}
+async function reconcileOddsApiCredits(estimatedCredits = 3, actualCredits = null) {
+  if (!Number.isFinite(Number(actualCredits)) || Number(actualCredits) < 0) return;
+  const month = oddsApiMonthKey();
+  const actual = Math.min(estimatedCredits, Math.max(0, Math.ceil(Number(actualCredits))));
+  await pool.query(`UPDATE odds_api_monthly_budget SET credits_reserved=GREATEST(0,credits_reserved-$2+$3),updated_at=NOW() WHERE month_key=$1`, [month, estimatedCredits, actual]);
+}
+async function releaseOddsApiCredits(estimatedCredits = 3) {
+  const month = oddsApiMonthKey();
+  await pool.query(`UPDATE odds_api_monthly_budget SET credits_reserved=GREATEST(0,credits_reserved-$2),updated_at=NOW() WHERE month_key=$1`, [month, estimatedCredits]);
+}
+async function oddsApiRequest(pathname, { reserveCredits = 0 } = {}) {
+  const key = process.env.THE_ODDS_API_KEY;
+  if (!key) throw new Error('THE_ODDS_API_KEY manquante');
+  let reserved = false;
+  if (reserveCredits > 0) {
+    reserved = await reserveOddsApiCredits(reserveCredits);
+    if (!reserved) throw new Error('Budget mensuel The Odds API protégé atteint (450 crédits réservés).');
+  }
+  try {
+    const response = await fetch(`https://api.the-odds-api.com/v4${pathname}`, {
+      headers: { 'x-api-key': key, 'Accept': 'application/json' },
+      signal: AbortSignal.timeout(12000)
+    });
+    const actual = Number(response.headers.get('x-requests-last'));
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      if (reserved) {
+        if (Number.isFinite(actual)) await reconcileOddsApiCredits(reserveCredits, actual);
+        else await releaseOddsApiCredits(reserveCredits);
+      }
+      throw new Error(`The Odds API HTTP ${response.status}${detail ? ` : ${detail.slice(0,160)}` : ''}`);
+    }
+    if (reserved) {
+      if (Number.isFinite(actual)) await reconcileOddsApiCredits(reserveCredits, actual);
+      else await reconcileOddsApiCredits(reserveCredits, reserveCredits);
+    }
+    return await response.json();
+  } catch (error) {
+    if (reserved && !String(error.message || '').startsWith('The Odds API HTTP')) {
+      await releaseOddsApiCredits(reserveCredits).catch(() => {});
+    }
+    throw error;
+  }
+}
+async function getOddsApiSports() {
+  if (oddsApiSportsCache.expiresAt > Date.now()) return oddsApiSportsCache.data;
+  const data = await oddsApiRequest('/sports');
+  oddsApiSportsCache = { data: Array.isArray(data) ? data : [], expiresAt: Date.now() + 24*60*60*1000 };
+  return oddsApiSportsCache.data;
+}
+function oddsLeagueHints(name) {
+  const n = normalizeOddsText(name);
+  const hints = [
+    [/premier league/, 'soccer_epl'], [/championship/, 'soccer_efl_champ'], [/ligue 1/, 'soccer_france_ligue_one'], [/ligue 2/, 'soccer_france_ligue_two'],
+    [/la liga 2|segunda division/, 'soccer_spain_segunda_division'], [/la liga|primera division/, 'soccer_spain_la_liga'],
+    [/bundesliga/, 'soccer_germany_bundesliga'], [/2 bundesliga/, 'soccer_germany_bundesliga2'],
+    [/serie a/, 'soccer_italy_serie_a'], [/serie b/, 'soccer_italy_serie_b'], [/eredivisie/, 'soccer_netherlands_eredivisie'],
+    [/primeira liga|liga portugal/, 'soccer_portugal_primeira_liga'], [/champions league|ligue des champions/, 'soccer_uefa_champs_league'],
+    [/europa league|ligue europa/, 'soccer_uefa_europa_league'], [/conference league/, 'soccer_uefa_europa_conference_league'],
+    [/major league soccer|\bmls\b/, 'soccer_usa_mls'], [/brasileirao|brazil serie a/, 'soccer_brazil_campeonato'],
+    [/a league/, 'soccer_australia_aleague'], [/j league/, 'soccer_japan_j_league'], [/saudi pro league/, 'soccer_saudi_professional_league'],
+    [/belgian pro league|first division a/, 'soccer_belgium_first_div'], [/super lig/, 'soccer_turkey_super_league'],
+    [/scottish premiership/, 'soccer_scotland_premiership'], [/egyptian premier league/, 'soccer_egyptian_premier_league']
+  ];
+  return hints.find(([re]) => re.test(n))?.[1] || null;
+}
+async function getOddsApiSportKey(leagueName) {
+  const sports = await getOddsApiSports();
+  const hint = oddsLeagueHints(leagueName);
+  if (hint && sports.some(x => x.key === hint && x.active)) return hint;
+  const target = normalizeOddsText(leagueName);
+  const candidates = sports.filter(x => x.active && String(x.key||'').startsWith('soccer_'));
+  const exact = candidates.find(x => normalizeOddsText(x.title) === target);
+  if (exact) return exact.key;
+  const match = candidates.find(x => {
+    const title = normalizeOddsText(x.title);
+    return title && (title.includes(target) || target.includes(title));
+  });
+  return match?.key || null;
+}
+function comparableTeamName(value) {
+  return normalizeOddsText(value).replace(/\b(fc|cf|afc|sc|club|football club)\b/g, ' ').replace(/\s+/g,' ').trim();
+}
+function teamNamesMatch(a,b) {
+  const x = comparableTeamName(a), y = comparableTeamName(b);
+  if (!x || !y) return false;
+  return x === y || (Math.min(x.length,y.length) >= 7 && (x.includes(y) || y.includes(x)));
+}
+async function getOddsApiRowsForFixture(fixture) {
+  if (!process.env.THE_ODDS_API_KEY) return [];
+  const sportKey = await getOddsApiSportKey(fixture.league?.name || '');
+  if (!sportKey) return [];
+  let events = oddsApiEventsCache.get(sportKey);
+  if (!events || events.expiresAt <= Date.now()) {
+    const from = new Date(Date.now()-2*60*60*1000).toISOString();
+    const to = new Date(Date.now()+8*24*60*60*1000).toISOString();
+    const qs = new URLSearchParams({ commenceTimeFrom: from, commenceTimeTo: to, dateFormat: 'iso' });
+    const data = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events?${qs}`);
+    events = { data: Array.isArray(data) ? data : [], expiresAt: Date.now()+20*60*1000 };
+    oddsApiEventsCache.set(sportKey, events);
+  }
+  const kickoff = new Date(fixture.fixture.date).getTime();
+  const event = events.data.find(e => teamNamesMatch(e.home_team, fixture.teams.home.name) && teamNamesMatch(e.away_team, fixture.teams.away.name) && Math.abs(new Date(e.commence_time).getTime()-kickoff) <= 18*60*60*1000);
+  if (!event) return [];
+  const cacheKey = `${sportKey}:${event.id}`;
+  const cached = oddsApiEventOddsCache.get(cacheKey);
+  let eventOdds;
+  if (cached && cached.expiresAt > Date.now()) eventOdds = cached.data;
+  else {
+    const qs = new URLSearchParams({ regions: THE_ODDS_API_REGION, markets: 'h2h,totals,btts', oddsFormat: 'decimal', dateFormat: 'iso' });
+    eventOdds = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events/${encodeURIComponent(event.id)}/odds?${qs}`, { reserveCredits: 3 });
+    oddsApiEventOddsCache.set(cacheKey, { data: eventOdds, expiresAt: Date.now()+20*60*1000 });
+  }
+  if (!eventOdds || !Array.isArray(eventOdds.bookmakers)) return [];
+  const bookmakers = eventOdds.bookmakers.map(book => ({
+    name: book.title || book.key || 'Bookmaker',
+    bets: (book.markets || []).map(market => ({
+      name: market.key === 'h2h' ? 'Match Winner' : market.key === 'totals' ? 'Over/Under Goals' : market.key === 'btts' ? 'Both Teams to Score' : market.key,
+      values: (market.outcomes || []).map(outcome => {
+        let value = outcome.name;
+        if (market.key === 'h2h') {
+          if (normalizeOddsText(outcome.name) === normalizeOddsText(event.home_team)) value = 'Home';
+          else if (normalizeOddsText(outcome.name) === normalizeOddsText(event.away_team)) value = 'Away';
+          else if (normalizeOddsText(outcome.name) === 'draw') value = 'Draw';
+        } else if (market.key === 'totals') {
+          value = `${outcome.name} ${outcome.point ?? ''}`.trim();
+        }
+        return { value, odd: outcome.price };
+      })
+    }))
+  }));
+  return [{ bookmakers, source: 'The Odds API' }];
+}
+
+function normalizeOddsText(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
+}
+function oddsMarketMatch(market, betName, valueName) {
+  const bet = normalizeOddsText(betName), value = normalizeOddsText(valueName);
+  if (['1','N','2'].includes(market)) {
+    if (!bet.includes('match winner') && !bet.includes('winner')) return false;
+    return market === '1' ? value === 'home' || value === '1' : market === 'N' ? value === 'draw' || value === 'x' : value === 'away' || value === '2';
+  }
+  if (['1X','X2','12'].includes(market)) {
+    if (!bet.includes('double chance')) return false;
+    return market === '1X' ? value.includes('home') && value.includes('draw') : market === 'X2' ? value.includes('draw') && value.includes('away') : value.includes('home') && value.includes('away');
+  }
+  if (market.startsWith('OVER_') || market.startsWith('UNDER_')) {
+    if (!bet.includes('over under') && !bet.includes('goals')) return false;
+    const side = market.startsWith('OVER_') ? 'over' : 'under';
+    const lineMatch = market.match(/_(\d)_(\d)$/);
+    if (!lineMatch) return false;
+    const line = `${lineMatch[1]}.${lineMatch[2]}`;
+    return value.startsWith(side) && value.includes(line);
+  }
+  if (market === 'BTTS_YES' || market === 'BTTS_NO') {
+    if (!bet.includes('both teams') && !bet.includes('both team')) return false;
+    return market === 'BTTS_YES' ? value === 'yes' : value === 'no';
+  }
+  return false;
+}
+function attachOddsAndFilterMarkets(markets, oddsRows) {
+  const choices = [];
+  for (const market of markets) {
+    let best = null;
+    for (const row of (oddsRows || [])) {
+      for (const bookmaker of (row.bookmakers || [])) {
+        for (const bet of (bookmaker.bets || [])) {
+          for (const option of (bet.values || [])) {
+            if (!oddsMarketMatch(market.market, bet.name, option.value)) continue;
+            const odd = Number(String(option.odd || '').replace(',', '.'));
+            if (Number.isFinite(odd) && (!best || odd > best.odds)) best = { odds: odd, bookmaker: bookmaker.name || 'Bookmaker non précisé', oddsSource: row.source || 'API-FOOTBALL' };
+          }
+        }
+      }
+    }
+    if (best) choices.push({ ...market, odds: Number(best.odds.toFixed(2)), bookmaker: best.bookmaker, oddsSource: best.oddsSource, eligible: best.odds >= 1.20 });
+  }
+  return choices.filter(m => m.eligible);
 }
 
 // Règle automatiquement les pronostics du moteur à partir des scores officiels.
@@ -368,7 +582,13 @@ function evaluateMarketResult(market, homeGoals, awayGoals) {
     case 'X2': return awayGoals >= homeGoals;
     case '12': return homeGoals !== awayGoals;
     case 'OVER_1_5': return total >= 2;
+    case 'UNDER_1_5': return total < 2;
+    case 'OVER_2_5': return total >= 3;
+    case 'UNDER_2_5': return total < 3;
+    case 'OVER_3_5': return total >= 4;
+    case 'UNDER_3_5': return total < 4;
     case 'BTTS_YES': return homeGoals > 0 && awayGoals > 0;
+    case 'BTTS_NO': return homeGoals === 0 || awayGoals === 0;
     default: return null;
   }
 }
@@ -481,15 +701,36 @@ async function runAutomaticPredictionEngine() {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
         formNote = 'Les statistiques de forme récente n’ont pas pu être récupérées pour ce match.';
       }
-      const markets = buildMarketCandidates(forecast, homeForm, awayForm, item.teams.home.name, item.teams.away.name);
+      const rawMarkets = buildMarketCandidates(forecast, homeForm, awayForm, item.teams.home.name, item.teams.away.name);
+      let oddsRows = [];
+      let oddsError = '';
+      if (process.env.THE_ODDS_API_KEY) {
+        try {
+          const externalRows = await getOddsApiRowsForFixture(item);
+          oddsRows = oddsRows.concat(externalRows);
+        } catch (oddsFetchError) {
+          oddsError = oddsFetchError.message;
+          console.warn(`The Odds API indisponible pour fixture ${fixtureId}:`, oddsError);
+        }
+      }
+      // API-FOOTBALL reste une source complémentaire, notamment pour les marchés
+      // que les bookmakers The Odds API ne proposent pas sur une rencontre donnée.
+      try {
+        const apiFootballRows = await apiFootball(`/odds?fixture=${encodeURIComponent(fixtureId)}`);
+        oddsRows = oddsRows.concat(apiFootballRows.map(row => ({ ...row, source: 'API-FOOTBALL' })));
+      } catch (oddsFetchError) {
+        oddsError = [oddsError, oddsFetchError.message].filter(Boolean).join(' • ');
+        console.warn(`Cotes API-FOOTBALL indisponibles pour fixture ${fixtureId}:`, oddsFetchError.message);
+      }
+      const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
       const hasProviderProbability = markets.some(m => ['1','N','2','1X','X2','12'].includes(m.market));
       const best = hasProviderProbability ? (markets[0] || null) : null;
       const confidence = best ? Number(best.probability.toFixed(1)) : null;
       const marketSummary = markets.length
-        ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% (${m.source})`).join(' • ')
+        ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% • cote ${m.odds.toFixed(2)} (${m.bookmaker})`).join(' • ')
         : 'Aucun marché ne dispose d’une probabilité exploitable.';
-      const reason = fetchReason || (!best ? 'Aucune probabilité exploitable reçue pour les marchés disponibles.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible après comparaison des probabilités disponibles.');
-      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Les probabilités 1/N/2 et doubles chances proviennent du modèle de prévision; Plus de 1,5 but et Les deux équipes marquent sont des fréquences descriptives des cinq derniers matchs, pas des probabilités garanties. Échantillon limité : interpréter avec prudence. Les cotes ne sont pas utilisées comme seule base de décision.`;
+      const reason = fetchReason || (!markets.length ? (oddsError ? `Cotes indisponibles : ${oddsError}. Aucun marché n’est retenu sans cote vérifiée d’au moins 1,20.` : 'Aucun marché ne possède une cote vérifiée d’au moins 1,20.') : (!best ? 'Aucune probabilité fournisseur exploitable parmi les marchés avec cote admissible.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible après comparaison des probabilités et vérification de la cote minimale de 1,20.'));
+      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Les probabilités 1/N/2 et doubles chances proviennent du modèle de prévision; les marchés de buts et les deux équipes marquent sont des fréquences descriptives des cinq derniers matchs, pas des probabilités garanties. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Échantillon limité : interpréter avec prudence.`;
       if (best && confidence >= 58) {
         const premium = confidence >= 70;
         const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
@@ -515,7 +756,7 @@ async function runAutomaticPredictionEngine() {
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
     const counts=await pool.query("SELECT COUNT(*) FILTER(WHERE status='pending')::int AS pending, COUNT(*) FILTER(WHERE status='approved')::int AS approved, COUNT(*) FILTER(WHERE status='rejected')::int AS rejected FROM auto_prediction_reviews");
-    res.json({...autoEngineState,enabled:!!process.env.API_FOOTBALL_KEY&&process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,sports:['football'],intervalHours:6,maxAnalysesPerRun:4,review:counts.rows[0]});
+    res.json({...autoEngineState,enabled:!!process.env.API_FOOTBALL_KEY&&process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API','API-FOOTBALL']:['API-FOOTBALL'],oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:4,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
 app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
@@ -531,10 +772,19 @@ app.post('/api/admin/auto-engine/review/:id/approve', admin, async (req,res)=>{
     const found=await client.query("SELECT * FROM auto_prediction_reviews WHERE id=$1 AND status='pending' FOR UPDATE",[id]);
     if(!found.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Ce pronostic est déjà traité ou introuvable.'});}
     const v=found.rows[0];
+    const selectedMarket=(Array.isArray(v.markets)?v.markets:[]).find(m=>{
+      const label=String(m.label||'').trim().toLocaleLowerCase('fr');
+      return label && (prediction.toLocaleLowerCase('fr')===label || prediction.toLocaleLowerCase('fr').startsWith(label+' ') || label.startsWith(prediction.toLocaleLowerCase('fr')));
+    });
+    if(!selectedMarket || Number(selectedMarket.odds)<1.20){
+      await client.query('ROLLBACK');
+      return res.status(400).json({error:'Choisissez un marché proposé avec une cote vérifiée d’au moins 1,20.'});
+    }
+    const selectedConfidence=Number(selectedMarket.probability||v.confidence||0);
     await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
       VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending',$8,$9,$10,$11::jsonb)
       ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
-      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,Number(v.confidence||0)>=70,v.sport,v.fixture_id,v.confidence,JSON.stringify(v.markets||[])]);
+      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify(v.markets||[])]);
     await client.query("UPDATE auto_prediction_reviews SET status='approved',reviewed_at=NOW() WHERE id=$1",[id]);
     await client.query('COMMIT');res.json({ok:true});
   }catch(e){await client.query('ROLLBACK');console.error(e);res.status(500).json({error:'Impossible de publier ce pronostic.'});}

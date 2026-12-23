@@ -1,33 +1,40 @@
-DICTATEUR PRONOS — MISE À JOUR MULTI-MARCHÉS + RÈGLEMENT AUTOMATIQUE
+DICTATEUR PRONOS — INTÉGRATION THE ODDS API + API-FOOTBALL
 
-Contenu :
-- server.js : compare plusieurs marchés de football, stocke les marchés et règle automatiquement les pronostics du moteur à partir des scores officiels API-FOOTBALL.
-- index.html : sépare visuellement les pronostics des explications détaillées (inchangé dans cette mise à jour).
+FICHIERS
+- server.js : connexion à The Odds API pour comparer les cotes de plusieurs bookmakers, avec API-FOOTBALL comme source complémentaire.
+- index.html : affichage de la cote et du bookmaker sur les marchés.
 
-RÈGLEMENT AUTOMATIQUE
-- Le serveur vérifie les tickets encore « En attente » qui ont un identifiant officiel API-FOOTBALL.
-- Il attend au moins 150 minutes après le coup d'envoi, puis vérifie le statut officiel du match.
-- Il ne règle le ticket que lorsque le match est indiqué terminé (FT, AET ou PEN) et que le marché sélectionné peut être identifié.
-- Les statuts existants sont utilisés : « Validé » (won), « Perdu » (lost), « En attente » (pending).
-- Les tickets réglés apparaissent dans l'historique déjà existant.
-- Vérification périodique environ toutes les 35 minutes. Le premier passage se fait environ une minute après le démarrage du serveur.
-- Le score de référence est celui à 90 minutes (score.fulltime), sans prolongation ni tirs au but, pour correspondre aux marchés classiques de résultat et de buts.
-- Les matchs reportés, annulés, suspendus, non terminés ou dont le score officiel est indisponible restent « En attente ».
-- Les tickets publiés manuellement sans identifiant de match source restent modifiables manuellement dans l'administration.
-- Si le marché sélectionné ne peut pas être reconnu ou n'est pas pris en charge, le ticket reste en attente : aucune décision n'est inventée.
+FONCTIONNEMENT
+- The Odds API est interrogée côté serveur uniquement. La clé secrète n'est jamais envoyée au navigateur.
+- Les événements sont recherchés par compétition, équipes et heure du match.
+- Les marchés demandés à The Odds API sont : h2h (1/N/2), totals (plus/moins de buts) et btts (les deux équipes marquent).
+- API-FOOTBALL reste une source complémentaire pour les marchés et rencontres non couverts par The Odds API.
+- Pour chaque marché, le moteur compare les cotes réellement disponibles et conserve la meilleure cote ainsi que le bookmaker et la source.
+- Toute cote inférieure à 1,20 est écartée. Aucune cote n'est inventée.
+- La probabilité du pronostic reste distincte de la cote. Les probabilités des marchés buts/BTTS issues de la forme récente sont des fréquences indicatives, pas des garanties.
 
-Marchés réglés automatiquement :
-- 1 (victoire domicile), N (nul), 2 (victoire extérieur)
-- 1X, X2, 12 (double chance)
-- OVER_1_5 (plus de 1,5 but)
-- BTTS_YES (les deux équipes marquent)
+PROTECTION DU QUOTA GRATUIT
+- The Odds API offre actuellement 500 crédits mensuels sur son plan Starter gratuit.
+- Les endpoints /sports et /events ne consomment pas de crédits.
+- Les demandes de cotes sont limitées par un budget local de sécurité de 450 crédits par mois, avec une réserve de 50 crédits.
+- Une demande de cotes événementielle peut consommer jusqu'à 3 crédits (h2h, totals, btts) pour une région. Le coût réel est réconcilié à partir de l'en-tête fourni par l'API.
+- Si le budget de sécurité est atteint, le système continue à utiliser API-FOOTBALL si ses cotes sont disponibles. Sinon, le marché est écarté.
+- La région par défaut est EU. Une autre région peut être définie avec THE_ODDS_API_REGION dans Render, mais ne la modifiez pas pour le moment.
 
-Installation :
+VARIABLES RENDER
+- THE_ODDS_API_KEY : la clé The Odds API déjà ajoutée par l'administrateur.
+- API_FOOTBALL_KEY : conserver la clé existante.
+- DATABASE_URL, SESSION_SECRET et les autres variables existantes : ne pas modifier.
+
+INSTALLATION
 1. Décompresser l'archive.
-2. Remplacer server.js et index.html dans le dépôt GitHub par ceux de l'archive.
+2. Remplacer server.js et index.html dans le dépôt GitHub par ceux de cette archive.
 3. Enregistrer/Commit les deux fichiers.
 4. Attendre la fin du déploiement Render.
-5. Vérifier les logs Render et tester le site.
+5. Vérifier les logs Render et tester le moteur.
 
-Ne modifiez pas les variables secrètes Render. API_FOOTBALL_KEY doit rester configurée pour le règlement automatique. Aucun nouveau package Node.js n'est requis.
-La mise à jour n'efface et ne réinitialise aucune donnée PostgreSQL.
+IMPORTANT
+- Ne publiez jamais THE_ODDS_API_KEY dans GitHub, dans index.html, ni dans un message public.
+- Ne modifiez pas package.json : aucun nouveau package n'est requis.
+- Cette mise à jour ajoute une table de suivi de quota sans supprimer ni réinitialiser les données utilisateurs.
+- La disponibilité des bookmakers et marchés dépend de la compétition et de la couverture de The Odds API.
