@@ -1,9 +1,8 @@
-DICTATEUR PRONOS — AMÉLIORATION DES MESSAGES, DU TARIF ET DES CLUBS
-
-- Messages de connexion/inscription, erreurs et opérations admin affichés avec des notifications intégrées.
-- Confirmation de suppression dans une fenêtre stylisée.
-- Prix du crédit fixé à 200 FCFA dans l'interface et valeur par défaut serveur.
-- Écussons typographiques avec abréviations automatiques sur les cartes des rencontres.
-- PostgreSQL, authentification, routes API et autres variables conservés.
-
-IMPORTANT : dans Render > Environment, régler CREDIT_PRICE_XAF=200 puis sauvegarder et redéployer. Si la variable est absente, le serveur utilise désormais 200 FCFA.
+MODIFICATIONS DE CETTE VERSION
+- Ajout de Nodemailer pour l'envoi SMTP via Brevo.
+- Ajout d'une inscription en deux étapes : demande de code puis validation.
+- Code à 6 chiffres, expiration 10 minutes, 5 essais maximum et délai anti-renvoi d'une minute.
+- Attribution des 3 crédits gratuits uniquement après validation de l'adresse.
+- Conservation de la connexion des comptes existants et des fonctionnalités PostgreSQL déjà présentes.
+- Correction des expressions régulières de validation de l'e-mail et du code.
+- Aucun secret SMTP n'est inclus dans l'archive.

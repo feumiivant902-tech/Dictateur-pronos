@@ -96,12 +96,45 @@ section#admin{padding:24px;border:1px solid #d5b35b55;border-radius:24px;backgro
 <script>
 let me=null;
 async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let d=await r.json();if(!r.ok)throw Error(d.error||'Une erreur est survenue');return d}
-function openAuth(mode){document.getElementById('authTitle').textContent=mode==='login'?'Connexion':'Créer un compte';document.getElementById('authFields').innerHTML=`${mode==='register'?'<div class="field"><label>Nom</label><input id="authName"></div>':''}<div class="field"><label>E-mail</label><input id="authEmail" type="email"></div><div class="field"><label>Mot de passe (8 caractères minimum)</label><input id="authPassword" type="password"></div><button onclick="authSubmit('${mode}')">${mode==='login'?'Se connecter':'Créer mon compte'}</button><p class="muted">Votre mot de passe est stocké sous forme chiffrée (hachage).</p>`;document.getElementById('auth').showModal()}
+let pendingVerificationEmail='';
+function openAuth(mode){
+ document.getElementById('authTitle').textContent=mode==='login'?'Connexion':'Créer un compte';
+ document.getElementById('authFields').innerHTML=`${mode==='register'?'<div class="field"><label>Nom</label><input id="authName" autocomplete="name" maxlength="80"></div>':''}<div class="field"><label>E-mail</label><input id="authEmail" type="email" autocomplete="email"></div><div class="field"><label>Mot de passe (8 caractères minimum)</label><input id="authPassword" type="password" autocomplete="${mode==='login'?'current-password':'new-password'}"></div><button onclick="authSubmit('${mode}')">${mode==='login'?'Se connecter':'Créer mon compte'}</button><p class="muted">${mode==='register'?'Un code à 6 chiffres sera envoyé à votre adresse e-mail.':'Connectez-vous à votre compte DICTATEUR PRONOS.'}</p>`;
+ document.getElementById('auth').showModal();
+}
 async function authSubmit(mode){
  const submit=document.querySelector('#authFields button');if(submit){submit.disabled=true;submit.textContent='Vérification…'}
- try{const email=document.getElementById('authEmail').value.trim().toLowerCase();const password=document.getElementById('authPassword').value;const body={email,password};if(mode==='register')body.name=document.getElementById('authName').value.trim();const result=await api('/api/'+(mode==='login'?'login':'register'),{method:'POST',body:JSON.stringify(body)});me=result.user||null;document.getElementById('auth').close();await refresh();const destination=me?.is_admin?'admin':'account';const section=document.getElementById(destination);section.classList.remove('hidden');location.hash=destination;section.scrollIntoView({behavior:'smooth',block:'start'});showToast(mode==='login'?'Vous êtes maintenant connecté à votre espace.':'Votre compte est créé. 3 crédits gratuits ont été ajoutés.','success',mode==='login'?'Connexion réussie':'Bienvenue sur DICTATEUR PRONOS');}
- catch(e){showToast(e.message,'error','Connexion impossible')}
- finally{if(submit){submit.disabled=false;submit.textContent=mode==='login'?'Se connecter':'Créer mon compte'}}
+ try{
+  const email=document.getElementById('authEmail').value.trim().toLowerCase();
+  const password=document.getElementById('authPassword').value;
+  const body={email,password};if(mode==='register')body.name=document.getElementById('authName').value.trim();
+  const result=await api('/api/'+(mode==='login'?'login':'register'),{method:'POST',body:JSON.stringify(body)});
+  if(mode==='register'&&result.verificationRequired){
+   pendingVerificationEmail=result.email||email;
+   document.getElementById('authTitle').textContent='Vérifiez votre adresse e-mail';
+   document.getElementById('authFields').innerHTML=`<div class="notice" style="margin:12px 0">Un code à 6 chiffres vient d’être envoyé à <b>${pendingVerificationEmail}</b>. Il est valable 10 minutes.</div><div class="field"><label>Code de vérification</label><input id="emailVerifyCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000"></div><button onclick="verifyEmailCode()">Vérifier et activer mon compte</button><p class="muted">Vérifiez aussi le dossier Courrier indésirable / Spam.</p>`;
+   showToast(result.message||'Code envoyé par e-mail.','success','Vérification nécessaire');
+   return;
+  }
+  await finishAuthentication(result,mode);
+ }catch(e){showToast(e.message,'error',mode==='login'?'Connexion impossible':'Inscription impossible')}
+ finally{const b=document.querySelector('#authFields button');if(b){b.disabled=false;if(b.textContent==='Vérification…')b.textContent=mode==='login'?'Se connecter':'Créer mon compte'}}
+}
+async function verifyEmailCode(){
+ const button=document.querySelector('#authFields button');if(button){button.disabled=true;button.textContent='Vérification…'}
+ try{
+  const code=document.getElementById('emailVerifyCode').value.trim();
+  const result=await api('/api/verify-email',{method:'POST',body:JSON.stringify({email:pendingVerificationEmail,code})});
+  await finishAuthentication(result,'register');
+ }catch(e){showToast(e.message,'error','Code non validé')}
+ finally{const b=document.querySelector('#authFields button');if(b){b.disabled=false;b.textContent='Vérifier et activer mon compte'}}
+}
+async function finishAuthentication(result,mode){
+ me=result.user||null;document.getElementById('auth').close();await refresh();
+ const destination=me?.is_admin?'admin':'account';const section=document.getElementById(destination);
+ section.classList.remove('hidden');location.hash=destination;section.scrollIntoView({behavior:'smooth',block:'start'});
+ showToast(mode==='login'?'Vous êtes maintenant connecté à votre espace.':'Votre adresse e-mail est vérifiée. Votre compte est créé et 3 crédits gratuits ont été ajoutés.','success',mode==='login'?'Connexion réussie':'Bienvenue sur DICTATEUR PRONOS');
+ pendingVerificationEmail='';
 }
 async function logout(){await api('/api/logout',{method:'POST'});await refresh()}
 

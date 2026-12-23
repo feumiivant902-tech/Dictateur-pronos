@@ -1,28 +1,32 @@
-DICTATEUR PRONOS — MIGRATION POSTGRESQL (PRISMA POSTGRES)
+DICTATEUR PRONOS — VÉRIFICATION E-MAIL PAR CODE
 
-FICHIERS
-- server.js : serveur migré vers PostgreSQL.
-- package.json : dépendances PostgreSQL et stockage des sessions.
-- index.html : interface conservée sans modification.
+CE QUE FAIT CETTE VERSION
+- Lors d'une nouvelle inscription, un code à 6 chiffres est envoyé par e-mail.
+- Le code expire après 10 minutes et autorise au maximum 5 essais.
+- Un délai d'une minute empêche de redemander immédiatement un code.
+- Le compte et les 3 crédits gratuits ne sont créés qu'après validation du code.
+- Les comptes déjà présents dans PostgreSQL sont conservés et peuvent continuer à se connecter.
+- Les tables de vérification sont créées automatiquement ; aucune suppression ni réinitialisation de la base n'est demandée.
 
-AVANT TOUT DÉPLOIEMENT
-1. Faire une copie de sécurité des fichiers actuellement déployés.
-2. Dans Render > votre service > Environment, ajouter DATABASE_URL avec la chaîne de connexion Prisma Postgres (ne jamais la publier).
-3. Ajouter/contrôler ADMIN_EMAIL, ADMIN_PASSWORD et SESSION_SECRET dans Render.
-   - ADMIN_EMAIL : adresse de l'administrateur.
-   - ADMIN_PASSWORD : mot de passe administrateur choisi par vous, conservé secret.
-   - SESSION_SECRET : longue valeur aléatoire secrète.
-4. Garder les autres variables utiles déjà configurées (WHATSAPP_NUMBER, CREDIT_PRICE_XAF, etc.).
-5. Déployer seulement après vérification des variables et du code.
+AVANT DE REMPLACER LES FICHIERS
+1. Faire une sauvegarde du dépôt GitHub ou télécharger les fichiers actuellement déployés.
+2. Ne supprimer aucune variable Render existante, notamment DATABASE_URL, SESSION_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD, CREDIT_PRICE_XAF et WHATSAPP_NUMBER.
+3. Ne supprimer, réinitialiser ou recréer aucune base PostgreSQL.
+
+VARIABLES À AJOUTER DANS RENDER > SERVICE > ENVIRONMENT
+SMTP_HOST = smtp-relay.brevo.com
+SMTP_PORT = 587
+SMTP_USER = ca467d001@smtp-brevo.com
+SMTP_PASS = coller ici la clé SMTP générée dans Brevo (ne jamais la mettre dans GitHub ni la partager)
+EMAIL_FROM = feumiivant902@gmail.com
 
 IMPORTANT
-- Ne mettez jamais DATABASE_URL ou les mots de passe dans index.html ni dans un dépôt public.
-- La nouvelle base démarre avec des tables vides. Les anciens comptes/pronostics disparus du stockage SQLite ne sont pas automatiquement restaurés.
-- Si une ancienne copie du fichier data/dictateur.db existe, ne la supprimez pas : une migration de données peut être étudiée séparément.
-- Les sessions de connexion sont désormais stockées dans PostgreSQL.
-- Le serveur crée les tables nécessaires au premier démarrage.
-- La version actuelle garde les fonctionnalités existantes et n'importe pas automatiquement les données SQLite.
-- Le forfait gratuit Prisma Postgres ne doit pas être considéré comme une sauvegarde : exportez régulièrement les données et gardez une copie indépendante.
-- Le tarif de crédit affiché dans index.html est actuellement 200 FCFA ; Dans Render > Environment, réglez CREDIT_PRICE_XAF sur 200 pour que le montant enregistré corresponde au prix affiché.
+- SMTP_PASS est la clé SMTP, pas une clé API Brevo.
+- L'adresse EMAIL_FROM doit être l'expéditeur vérifié dans Brevo.
+- Le code utilise le nom d'expéditeur DICTATEUR PRONOS.
+- Si Brevo n'autorise pas encore l'envoi transactionnel sur le compte, les inscriptions seront refusées avec un message explicite ; les connexions des comptes existants restent possibles.
+- Après avoir ajouté les variables, enregistrer les changements Render et déployer.
+- Tester d'abord une inscription avec une adresse e-mail à laquelle vous avez accès, vérifier le code reçu (y compris Spam), puis vérifier la connexion d'un compte existant.
 
-NE PAS DÉPLOYER AVANT D'AVOIR AJOUTÉ DATABASE_URL ET VÉRIFIÉ LES VARIABLES RENDER.
+TARIF
+Le prix de crédit reste à 200 FCFA. Conserver CREDIT_PRICE_XAF=200 dans Render.

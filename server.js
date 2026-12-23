@@ -3,6 +3,8 @@ const session = require('express-session');
 const helmet = require('helmet');
 const bcrypt = require('bcryptjs');
 const path = require('path');
+const crypto = require('crypto');
+const nodemailer = require('nodemailer');
 const { Pool } = require('pg');
 const PgSession = require('connect-pg-simple')(session);
 
@@ -26,6 +28,16 @@ const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 200));
 const WA = process.env.WHATSAPP_NUMBER || '237687433745';
 const adminEmail = (process.env.ADMIN_EMAIL || 'feumiivant902@gmail.com').trim().toLowerCase();
 const adminPassword = process.env.ADMIN_PASSWORD;
+const mailTransport = process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS
+  ? nodemailer.createTransport({
+      host: process.env.SMTP_HOST,
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: Number(process.env.SMTP_PORT || 587) === 465,
+      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+    })
+  : null;
+const mailFrom = process.env.EMAIL_FROM || process.env.SMTP_USER || '';
+
 
 const FOOTBALL_LEAGUES = [
   ['eng.1','Premier League'],['eng.2','Championship'],['esp.1','La Liga'],['esp.2','La Liga 2'],
@@ -64,6 +76,17 @@ async function initDatabase() {
       credits INTEGER NOT NULL DEFAULT 0,
       is_admin BOOLEAN NOT NULL DEFAULT FALSE,
       premium_until TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
+    CREATE TABLE IF NOT EXISTS pending_email_verifications (
+      email TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      last_sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      attempts INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS tickets (
@@ -168,18 +191,102 @@ app.get('/api/matches/today', async (req, res) => {
 
 app.post('/api/register', async (req, res) => {
   const { name, email, password } = req.body;
-  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email || '') || (password || '').length < 8) return res.status(400).json({ error: 'Nom, e-mail valide et mot de passe de 8 caractères minimum requis.' });
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email || '') || (password || '').length < 8) {
+    return res.status(400).json({ error: 'Nom, e-mail valide et mot de passe de 8 caractères minimum requis.' });
+  }
+  if (!mailTransport || !mailFrom) {
+    return res.status(503).json({ error: 'La vérification par e-mail n’est pas encore configurée. Réessayez plus tard.' });
+  }
+  const cleanName = String(name).trim().slice(0, 80);
+  const cleanEmail = String(email).trim().toLowerCase();
+  if (!cleanName) return res.status(400).json({ error: 'Veuillez saisir votre nom.' });
   try {
-    const cleanName = name.trim();
-    const cleanEmail = email.trim().toLowerCase();
-    const result = await pool.query('INSERT INTO users(name,email,password,credits) VALUES($1,$2,$3,3) RETURNING id,name,email,is_admin', [cleanName, cleanEmail, bcrypt.hashSync(password, 12)]);
-    const u = result.rows[0];
-    req.session.user = { id: Number(u.id), name: u.name, email: u.email, is_admin: u.is_admin };
-    req.session.save(err => err ? res.status(500).json({ error: 'Impossible d’ouvrir la session. Réessayez.' }) : res.json({ ok: true, user: req.session.user }));
+    const existing = await pool.query('SELECT id FROM users WHERE email=$1', [cleanEmail]);
+    if (existing.rowCount) return res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée.' });
+
+    const pending = await pool.query('SELECT last_sent_at FROM pending_email_verifications WHERE email=$1', [cleanEmail]);
+    if (pending.rowCount && Date.now() - new Date(pending.rows[0].last_sent_at).getTime() < 60000) {
+      return res.status(429).json({ error: 'Attendez une minute avant de demander un nouveau code.' });
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = await bcrypt.hash(code, 10);
+    const passwordHash = await bcrypt.hash(String(password), 12);
+    await pool.query(`
+      INSERT INTO pending_email_verifications(email,name,password_hash,code_hash,expires_at,last_sent_at,attempts)
+      VALUES($1,$2,$3,$4,NOW()+INTERVAL '10 minutes',NOW(),0)
+      ON CONFLICT(email) DO UPDATE SET name=EXCLUDED.name,password_hash=EXCLUDED.password_hash,
+        code_hash=EXCLUDED.code_hash,expires_at=EXCLUDED.expires_at,last_sent_at=NOW(),attempts=0
+    `, [cleanEmail, cleanName, passwordHash, codeHash]);
+
+    try {
+      await mailTransport.sendMail({
+        from: { name: 'DICTATEUR PRONOS', address: mailFrom },
+        to: cleanEmail,
+        subject: 'Votre code de vérification — DICTATEUR PRONOS',
+        text: `Bonjour ${cleanName},\n\nVotre code de vérification DICTATEUR PRONOS est : ${code}\n\nCe code expire dans 10 minutes. Ne le partagez avec personne.\n\nSi vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.`,
+        html: `<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:28px;background:#0b1527;color:#f4f7ff;border-radius:16px"><h2 style="color:#e8c66b">DICTATEUR PRONOS</h2><p>Bonjour ${cleanName.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))},</p><p>Voici votre code de vérification :</p><div style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#62eaff;padding:18px;text-align:center;background:#14243b;border-radius:12px">${code}</div><p>Ce code expire dans <b>10 minutes</b>. Ne le partagez avec personne.</p><p style="color:#9aabc4;font-size:12px">Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</p></div>`
+      });
+    } catch (mailError) {
+      console.error('Erreur envoi code e-mail:', mailError.message);
+      await pool.query('DELETE FROM pending_email_verifications WHERE email=$1', [cleanEmail]);
+      return res.status(502).json({ error: 'Impossible d’envoyer le code à cette adresse. Vérifiez l’adresse ou réessayez plus tard.' });
+    }
+    res.json({ ok: true, verificationRequired: true, email: cleanEmail, message: 'Un code de vérification a été envoyé à votre adresse e-mail.' });
   } catch (error) {
-    if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée.' });
     console.error('Erreur inscription:', error);
-    res.status(500).json({ error: 'Erreur lors de la création du compte.' });
+    res.status(500).json({ error: 'Erreur lors de la préparation de votre inscription.' });
+  }
+});
+
+app.post('/api/verify-email', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const code = String(req.body.code || '').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'Saisissez l’adresse e-mail et le code à 6 chiffres.' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const pending = await client.query('SELECT * FROM pending_email_verifications WHERE email=$1 FOR UPDATE', [email]);
+    if (!pending.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Aucune inscription en attente pour cette adresse. Recommencez l’inscription.' });
+    }
+    const p = pending.rows[0];
+    if (new Date(p.expires_at).getTime() < Date.now()) {
+      await client.query('DELETE FROM pending_email_verifications WHERE email=$1', [email]);
+      await client.query('COMMIT');
+      return res.status(410).json({ error: 'Le code a expiré. Recommencez l’inscription pour recevoir un nouveau code.' });
+    }
+    if (p.attempts >= 5) {
+      await client.query('DELETE FROM pending_email_verifications WHERE email=$1', [email]);
+      await client.query('COMMIT');
+      return res.status(429).json({ error: 'Trop de tentatives. Recommencez l’inscription pour recevoir un nouveau code.' });
+    }
+    if (!await bcrypt.compare(code, p.code_hash)) {
+      await client.query('UPDATE pending_email_verifications SET attempts=attempts+1 WHERE email=$1', [email]);
+      await client.query('COMMIT');
+      return res.status(400).json({ error: `Code incorrect. ${4 - Number(p.attempts)} tentative(s) restante(s).` });
+    }
+    const created = await client.query(
+      'INSERT INTO users(name,email,password,credits,email_verified) VALUES($1,$2,$3,3,TRUE) RETURNING id,name,email,is_admin',
+      [p.name, p.email, p.password_hash]
+    );
+    await client.query('DELETE FROM pending_email_verifications WHERE email=$1', [email]);
+    await client.query('COMMIT');
+    const u = created.rows[0];
+    req.session.user = { id: Number(u.id), name: u.name, email: u.email, is_admin: !!u.is_admin };
+    req.session.save(err => err
+      ? res.status(500).json({ error: 'Compte vérifié, mais impossible d’ouvrir la session. Connectez-vous normalement.' })
+      : res.json({ ok: true, user: req.session.user }));
+  } catch (error) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée.' });
+    console.error('Erreur vérification e-mail:', error);
+    res.status(500).json({ error: 'Impossible de vérifier le code.' });
+  } finally {
+    client.release();
   }
 });
 
