@@ -1,8 +1,18 @@
-MODIFICATIONS DE CETTE VERSION
-- Ajout de Nodemailer pour l'envoi SMTP via Brevo.
-- Ajout d'une inscription en deux étapes : demande de code puis validation.
-- Code à 6 chiffres, expiration 10 minutes, 5 essais maximum et délai anti-renvoi d'une minute.
-- Attribution des 3 crédits gratuits uniquement après validation de l'adresse.
-- Conservation de la connexion des comptes existants et des fonctionnalités PostgreSQL déjà présentes.
-- Correction des expressions régulières de validation de l'e-mail et du code.
-- Aucun secret SMTP n'est inclus dans l'archive.
+DICTATEUR PRONOS — MISE À JOUR DE L’ESPACE ADMINISTRATEUR
+
+- Gestion des résultats des tickets : EN ATTENTE, VALIDÉ et PERDU.
+- Tableau de bord enrichi : membres, paiements en attente, tickets actifs, validés, perdus, à traiter et archivés.
+- Archivage réversible des tickets : archiver retire un ticket de la liste active sans le supprimer de la base.
+- Historique public des tickets terminés et archivés.
+- Espace administrateur : liste des tickets archivés avec possibilité de les restaurer.
+- Attribution manuelle des crédits et du Premium par e-mail conservée.
+- Demandes de paiement toujours contrôlées manuellement : aucune attribution automatique après approbation.
+- Authentification et inscription sans vérification Brevo, comme convenu pour stabiliser le site d’abord.
+- Prix du crédit : 200 FCFA.
+
+IMPORTANT AVANT DÉPLOIEMENT
+- Garder la même base PostgreSQL et la même variable DATABASE_URL déjà configurée sur Render.
+- Ne pas supprimer ni recréer la base de données.
+- Ne pas modifier ADMIN_EMAIL, ADMIN_PASSWORD, SESSION_SECRET ou WHATSAPP_NUMBER si les valeurs actuelles fonctionnent.
+- Remplacer uniquement les fichiers du projet par ceux de cette archive, puis laisser Render redéployer.
+- Faire une copie de sauvegarde du dépôt avant le remplacement.
