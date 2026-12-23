@@ -278,16 +278,27 @@ function summarizeRecentForm(rows, teamId) {
     .sort((a, b) => new Date(b.fixture?.date || 0) - new Date(a.fixture?.date || 0))
     .slice(0, 5);
   let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
+  let cleanSheets = 0, failedToScore = 0, over15 = 0, bothScored = 0, homePlayed = 0, awayPlayed = 0;
+  const sequence = [];
   for (const game of games) {
     const isHome = String(game.teams?.home?.id) === String(teamId);
     const own = Number(isHome ? game.goals?.home : game.goals?.away);
     const opp = Number(isHome ? game.goals?.away : game.goals?.home);
     if (!Number.isFinite(own) || !Number.isFinite(opp)) continue;
     goalsFor += own; goalsAgainst += opp;
-    if (own > opp) wins++; else if (own === opp) draws++; else losses++;
+    if (isHome) homePlayed++; else awayPlayed++;
+    if (opp === 0) cleanSheets++;
+    if (own === 0) failedToScore++;
+    if (own + opp >= 2) over15++;
+    if (own > 0 && opp > 0) bothScored++;
+    if (own > opp) { wins++; sequence.push('V'); }
+    else if (own === opp) { draws++; sequence.push('N'); }
+    else { losses++; sequence.push('D'); }
   }
   const n = wins + draws + losses;
-  return { played:n, wins, draws, losses, goalsFor, goalsAgainst, avgFor:n ? +(goalsFor/n).toFixed(2) : null, avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null, points:n ? wins*3+draws : 0 };
+  return { played:n, wins, draws, losses, sequence, goalsFor, goalsAgainst,
+    avgFor:n ? +(goalsFor/n).toFixed(2) : null, avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null,
+    points:n ? wins*3+draws : 0, cleanSheets, failedToScore, over15, bothScored, homePlayed, awayPlayed };
 }
 function doualaDateOffset(days) {
   const date = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
@@ -303,17 +314,23 @@ function currentFootballSeason() {
 }
 async function getRecentTeamForm(teamId) {
   if (!teamId) return null;
-  // Le forfait gratuit refuse le filtre `last`. On utilise une période récente,
-  // avec `season` obligatoire lorsque `team` est fourni, puis on garde les 5 derniers matchs terminés.
-  const from = doualaDateOffset(-75);
-  const to = doualaDateOffset(0);
   const season = currentFootballSeason();
-  const rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
-  return summarizeRecentForm(rows, teamId);
+  const from = doualaDateOffset(-120);
+  const to = doualaDateOffset(0);
+  // Ne pas utiliser `last`, non autorisé sur certains forfaits gratuits.
+  // La période élargie évite de manquer les équipes ayant peu joué récemment.
+  let rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
+  let form = summarizeRecentForm(rows, teamId);
+  // Repli sans filtre de dates si la fenêtre récente ne contient aucun match terminé.
+  if (!form.played) {
+    rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&timezone=Africa%2FDouala`);
+    form = summarizeRecentForm(rows, teamId);
+  }
+  return form;
 }
 function formText(form) {
-  if (!form || !form.played) return 'Forme récente indisponible.';
-  return `${form.played} derniers matchs : ${form.wins} victoire(s), ${form.draws} nul(s), ${form.losses} défaite(s), ${form.goalsFor} but(s) marqué(s), ${form.goalsAgainst} encaissé(s), ${form.points} point(s).`;
+  if (!form || !form.played) return 'Forme récente indisponible : aucune rencontre terminée reçue de la source.';
+  return `${form.played} derniers matchs (${form.sequence.join('-')}) : ${form.wins} victoire(s), ${form.draws} nul(s), ${form.losses} défaite(s) ; ${form.goalsFor} but(s) marqué(s), ${form.goalsAgainst} encaissé(s), moyenne ${form.avgFor} marqué(s) et ${form.avgAgainst} encaissé(s)/match ; ${form.cleanSheets} clean sheet(s), ${form.failedToScore} match(s) sans marquer, ${form.over15} match(s) à 2 buts ou plus, ${form.bothScored} match(s) où les deux équipes ont marqué ; ${form.points} point(s).`;
 }
 
 async function runAutomaticPredictionEngine() {
