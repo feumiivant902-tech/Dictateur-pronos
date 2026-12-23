@@ -116,6 +116,13 @@ async function initDatabase() {
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source_fixture_id TEXT;
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS confidence NUMERIC(5,2);
     CREATE UNIQUE INDEX IF NOT EXISTS tickets_source_fixture_unique ON tickets(source_fixture_id) WHERE source_fixture_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS auto_prediction_reviews (
+      id BIGSERIAL PRIMARY KEY, fixture_id TEXT UNIQUE NOT NULL, home TEXT NOT NULL, away TEXT NOT NULL,
+      league TEXT NOT NULL, kickoff TIMESTAMPTZ, sport TEXT NOT NULL DEFAULT 'football',
+      suggested_prediction TEXT NOT NULL DEFAULT '', confidence NUMERIC(5,2), analysis TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), reviewed_at TIMESTAMPTZ
+    );
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -196,45 +203,30 @@ function doualaDate() {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
   return `${parts.find(p => p.type === 'year').value}-${parts.find(p => p.type === 'month').value}-${parts.find(p => p.type === 'day').value}`;
 }
-// API-FOOTBALL applique aussi une limite de fréquence par minute.
-// On espace les appels pour éviter le HTTP 429, indépendamment du quota journalier.
-const API_FOOTBALL_MIN_INTERVAL_MS = 6500;
-let apiFootballLastRequestAt = 0;
+// Limiteur global des appels API-FOOTBALL : espacement minimum pour éviter les HTTP 429.
+let apiFootballLastCallAt = 0;
+const API_FOOTBALL_MIN_GAP_MS = 6500;
 const apiFootballCache = new Map();
-const API_FOOTBALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function apiFootball(pathname) {
   const cached = apiFootballCache.get(pathname);
-  if (cached && cached.expires > Date.now()) return cached.data;
-
-  const waitMs = Math.max(0, API_FOOTBALL_MIN_INTERVAL_MS - (Date.now() - apiFootballLastRequestAt));
-  if (waitMs) await delay(waitMs);
-  apiFootballLastRequestAt = Date.now();
-
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const pause = Math.max(0, API_FOOTBALL_MIN_GAP_MS - (Date.now() - apiFootballLastCallAt));
+  if (pause) await wait(pause);
+  apiFootballLastCallAt = Date.now();
   const response = await fetch(`https://v3.football.api-sports.io${pathname}`, {
     headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY, 'Accept': 'application/json' },
     signal: AbortSignal.timeout(12000)
   });
   if (!response.ok) {
+    const detail = await response.text().catch(() => '');
     const retryAfter = response.headers.get('retry-after');
-    const body = await response.text().catch(() => '');
-    if (response.status === 429) {
-      const waitHint = retryAfter ? `; retry-after=${retryAfter}` : '; limite de fréquence API atteinte';
-      throw new Error(`API-FOOTBALL HTTP 429${waitHint}${body ? `; ${body.slice(0, 250)}` : ''}`);
-    }
-    throw new Error(`API-FOOTBALL HTTP ${response.status}${body ? `; ${body.slice(0, 250)}` : ''}`);
+    throw new Error(`API-FOOTBALL HTTP ${response.status}${retryAfter ? ` (réessayer après ${retryAfter})` : ''}${detail ? ` : ${detail.slice(0,180)}` : ''}`);
   }
   const data = await response.json();
-  if (data.errors && Object.keys(data.errors).length) {
-    const message = JSON.stringify(data.errors);
-    if (/rate limit|too many|requests per minute|429/i.test(message)) {
-      throw new Error(`API-FOOTBALL limite de fréquence : ${message}`);
-    }
-    throw new Error(`API-FOOTBALL : ${message}`);
-  }
+  if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
   const result = data.response || [];
-  apiFootballCache.set(pathname, { expires: Date.now() + API_FOOTBALL_CACHE_TTL_MS, data: result });
+  apiFootballCache.set(pathname, { data: result, expiresAt: Date.now() + 30 * 60 * 1000 });
   return result;
 }
 function probabilityNumber(value) {
@@ -245,66 +237,92 @@ function probabilityNumber(value) {
 async function runAutomaticPredictionEngine() {
   if (!process.env.API_FOOTBALL_KEY || process.env.AUTO_PUBLISH_ENABLED === 'false') {
     autoEngineState.enabled = false;
-    return { skipped: true, reason: !process.env.API_FOOTBALL_KEY ? 'API_FOOTBALL_KEY manquante' : 'Publication automatique désactivée' };
+    return { skipped: true, reason: !process.env.API_FOOTBALL_KEY ? 'API_FOOTBALL_KEY manquante' : 'Moteur désactivé' };
   }
   if (autoEngineState.running) return { skipped: true, reason: 'Analyse déjà en cours' };
-  autoEngineState.running = true;
-  autoEngineState.enabled = true;
-  autoEngineState.lastError = null;
-  let published = 0;
+  autoEngineState.running = true; autoEngineState.enabled = true; autoEngineState.lastError = null;
+  let published = 0, queued = 0, analyzed = 0;
   try {
     const fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`);
-    const upcoming = fixtures.filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short));
-    // Quota et fréquence maîtrisés : maximum 8 analyses par exécution.
-    // Avec l'appel /fixtures, cela reste sous la limite habituelle de 10 appels/minute.
-    for (const item of upcoming.slice(0, 8)) {
+    const upcoming = fixtures.filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST','CANC'].includes(x.fixture.status?.short));
+    const pendingIds = await pool.query("SELECT fixture_id FROM auto_prediction_reviews WHERE status IN ('pending','approved','rejected')");
+    const known = new Set(pendingIds.rows.map(x => String(x.fixture_id)));
+    const existing = await pool.query('SELECT source_fixture_id FROM tickets WHERE source_fixture_id IS NOT NULL');
+    for (const row of existing.rows) known.add(String(row.source_fixture_id));
+    // Maximum 6 analyses par passage pour rester sous les limites de fréquence du forfait gratuit.
+    for (const item of upcoming.filter(x => !known.has(String(x.fixture.id))).slice(0, 6)) {
+      analyzed++;
       const fixtureId = String(item.fixture.id);
-      const already = await pool.query('SELECT id FROM tickets WHERE source_fixture_id=$1 LIMIT 1', [fixtureId]);
-      if (already.rowCount) continue;
-      const predictions = await apiFootball(`/predictions?fixture=${encodeURIComponent(fixtureId)}`);
-      const forecast = predictions[0]?.predictions;
+      let forecast = null, fetchReason = '';
+      try {
+        const predictions = await apiFootball(`/predictions?fixture=${encodeURIComponent(fixtureId)}`);
+        forecast = predictions[0]?.predictions || null;
+      } catch (e) { fetchReason = e.message; }
       const percent = forecast?.percent || {};
       const candidates = [
-        { key: 'home', label: `Victoire ${item.teams.home.name}`, value: probabilityNumber(percent.home) },
-        { key: 'draw', label: 'Match nul', value: probabilityNumber(percent.draw) },
-        { key: 'away', label: `Victoire ${item.teams.away.name}`, value: probabilityNumber(percent.away) }
+        { label: `Victoire ${item.teams.home.name}`, value: probabilityNumber(percent.home) },
+        { label: 'Match nul', value: probabilityNumber(percent.draw) },
+        { label: `Victoire ${item.teams.away.name}`, value: probabilityNumber(percent.away) }
       ].filter(x => x.value !== null).sort((a,b) => b.value-a.value);
-      if (!candidates.length) continue;
-      const best = candidates[0];
-      // Seuil de publication : 58% minimum. VIP à partir de 70%.
-      if (best.value < 58) continue;
-      const premium = best.value >= 70;
-      const fixtureDate = item.fixture.date || null;
-      const league = item.league?.name || 'Football';
-      const analysis = `Analyse statistique automatique • Source : API-FOOTBALL • Probabilité fournisseur : ${best.value.toFixed(1)}% • Conseil : ${forecast?.advice || best.label}. Les probabilités sont des estimations, pas une garantie.`;
-      try {
-        await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence)
+      const best = candidates[0] || null;
+      const confidence = best?.value ?? null;
+      const reason = fetchReason || (!best ? 'Le fournisseur ne donne pas de probabilités exploitables pour ce match.' : best.value < 58 ? `Confiance estimée à ${best.value.toFixed(1)}%, inférieure au seuil automatique de 58%.` : 'Sélection admissible à la publication automatique.');
+      const analysis = `Analyse automatique • Source : API-FOOTBALL • ${best ? `Meilleure probabilité : ${best.value.toFixed(1)}%. Conseil fournisseur : ${forecast?.advice || best.label}.` : 'Aucune probabilité exploitable reçue.'} Les probabilités sont des estimations et ne garantissent aucun résultat.`;
+      if (best && best.value >= 58) {
+        const premium = best.value >= 70;
+        const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence)
           VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9)
-          ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
-          [item.teams.home.name, item.teams.away.name, league, fixtureDate, `${best.label} (${best.value.toFixed(1)}%)`, analysis, premium, fixtureId, best.value]);
-        published++;
-      } catch (insertError) {
-        if (insertError.code !== '23505') throw insertError;
+          ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING RETURNING id`,
+          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${best.value.toFixed(1)}%)`,analysis,premium,fixtureId,best.value]);
+        if (inserted.rowCount) published++;
+      } else {
+        await pool.query(`INSERT INTO auto_prediction_reviews(fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status)
+          VALUES($1,$2,$3,$4,$5,'football',$6,$7,$8,$9,'pending') ON CONFLICT(fixture_id) DO NOTHING`,
+          [fixtureId,item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,best?.label||'',confidence,analysis,reason]);
+        queued++;
       }
     }
-    autoEngineState.lastRun = new Date().toISOString();
-    autoEngineState.published = published;
-    return { ok: true, analyzed: upcoming.length, published };
+    autoEngineState.lastRun = new Date().toISOString(); autoEngineState.published = published;
+    autoEngineState.queued = queued; autoEngineState.analyzed = analyzed;
+    return { ok:true, analyzed, published, queued, totalUpcoming:upcoming.length };
   } catch (error) {
-    autoEngineState.lastError = error.message;
-    console.error('Moteur de pronostics automatique :', error.message);
-    return { ok: false, error: error.message, published };
-  } finally {
-    autoEngineState.running = false;
-  }
+    autoEngineState.lastError=error.message; console.error('Moteur de pronostics automatique :',error.message);
+    return {ok:false,error:error.message,published,queued};
+  } finally { autoEngineState.running=false; }
 }
-app.get('/api/admin/auto-engine', admin, async (req, res) => {
-  res.json({ ...autoEngineState, enabled: !!process.env.API_FOOTBALL_KEY && process.env.AUTO_PUBLISH_ENABLED !== 'false', keyConfigured: !!process.env.API_FOOTBALL_KEY, sports: ['football'], intervalHours: 6, maxAnalysesPerRun: 8 });
+app.get('/api/admin/auto-engine', admin, async (req,res) => {
+  try {
+    const counts=await pool.query("SELECT COUNT(*) FILTER(WHERE status='pending')::int AS pending, COUNT(*) FILTER(WHERE status='approved')::int AS approved, COUNT(*) FILTER(WHERE status='rejected')::int AS rejected FROM auto_prediction_reviews");
+    res.json({...autoEngineState,enabled:!!process.env.API_FOOTBALL_KEY&&process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,sports:['football'],intervalHours:6,maxAnalysesPerRun:6,review:counts.rows[0]});
+  } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
-app.post('/api/admin/auto-engine/run', admin, async (req, res) => {
-  const result = await runAutomaticPredictionEngine();
-  res.status(result.ok === false ? 502 : 200).json(result);
+app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
+  try{const r=await pool.query("SELECT * FROM auto_prediction_reviews WHERE status='pending' ORDER BY created_at DESC LIMIT 100");res.json({reviews:r.rows});}
+  catch(e){console.error(e);res.status(500).json({error:'Impossible de charger les pronostics à valider.'});}
 });
+app.post('/api/admin/auto-engine/review/:id/approve', admin, async (req,res)=>{
+  const client=await pool.connect();
+  try{
+    const id=Number(req.params.id), prediction=String(req.body.prediction||'').trim().slice(0,300);
+    if(!prediction)return res.status(400).json({error:'Saisissez ou confirmez un pronostic avant de publier.'});
+    await client.query('BEGIN');
+    const found=await client.query("SELECT * FROM auto_prediction_reviews WHERE id=$1 AND status='pending' FOR UPDATE",[id]);
+    if(!found.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Ce pronostic est déjà traité ou introuvable.'});}
+    const v=found.rows[0];
+    await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence)
+      VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending',$8,$9,$10)
+      ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
+      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,Number(v.confidence||0)>=70,v.sport,v.fixture_id,v.confidence]);
+    await client.query("UPDATE auto_prediction_reviews SET status='approved',reviewed_at=NOW() WHERE id=$1",[id]);
+    await client.query('COMMIT');res.json({ok:true});
+  }catch(e){await client.query('ROLLBACK');console.error(e);res.status(500).json({error:'Impossible de publier ce pronostic.'});}
+  finally{client.release();}
+});
+app.post('/api/admin/auto-engine/review/:id/reject', admin, async (req,res)=>{
+  try{const r=await pool.query("UPDATE auto_prediction_reviews SET status='rejected',reviewed_at=NOW() WHERE id=$1 AND status='pending'",[Number(req.params.id)]);if(!r.rowCount)return res.status(404).json({error:'Pronostic introuvable ou déjà traité.'});res.json({ok:true});}
+  catch(e){console.error(e);res.status(500).json({error:'Impossible de refuser ce pronostic.'});}
+});
+app.post('/api/admin/auto-engine/run', admin, async (req,res)=>{const result=await runAutomaticPredictionEngine();res.status(result.ok===false?502:200).json(result);});
 
 app.post('/api/register', async (req, res) => {
   const { name, email, password } = req.body;
