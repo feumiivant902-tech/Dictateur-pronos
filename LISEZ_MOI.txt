@@ -1,0 +1,25 @@
+DICTATEUR PRONOS — MISE À NIVEAU
+
+Contenu : server.js, index.html et package.json.
+
+Règles conservées dans le moteur :
+- Probabilité finale : 80 % modèle indépendant + 20 % probabilités bookmaker normalisées.
+- Publication automatique à partir de 58 %.
+- Sous 58 % : file « À valider » pour décision de l'administrateur.
+- Cote minimale réelle : 1,20. Pas de cote inventée.
+- Apprentissage progressif uniquement à partir des résultats automatiquement réglés et confirmés.
+
+Amélioration ajoutée dans cette version :
+- Le tableau d'apprentissage admin présente les résultats des 7 et 30 derniers jours.
+- Affichage du nombre de tickets réglés, gagnés, perdus, taux de réussite et rendement théorique à mise fixe d'une unité, calculé à partir des cotes sauvegardées.
+- Les tickets en attente sont exclus des taux de réussite.
+- La file « À valider » explique clairement la règle des 58 %.
+
+Fonctions existantes préservées dans les fichiers : comptes, crédits, Premium, assistant IA, analyseur de coupons, gestion des tickets, historique, validation admin et règlement automatique.
+
+IMPORTANT :
+- Remplacer les trois fichiers du projet par ceux de ce dossier, puis déployer sur Render.
+- Ne pas supprimer ni réinitialiser la base PostgreSQL.
+- Ne pas supprimer les variables d'environnement Render. Conserver notamment DATABASE_URL, SESSION_SECRET, API_FOOTBALL_KEY, THE_ODDS_API_KEY, GEMINI_API_KEY et les variables admin déjà configurées.
+- Le calcul de performance n'a pas été testé contre la base PostgreSQL de production dans cet environnement. Vérifier les logs Render et le tableau admin après déploiement.
+- L'apprentissage et les statistiques démarrent à partir des tickets auto réglés enregistrés ; les anciens résultats ne sont pas inventés rétroactivement.

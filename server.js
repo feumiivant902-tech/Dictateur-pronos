@@ -968,7 +968,7 @@ async function runAutomaticPredictionEngine() {
 }
 app.get('/api/admin/learning', admin, async (req,res)=>{
   try {
-    const [summary, markets, teams, recent] = await Promise.all([
+    const [summary, markets, teams, recent, windows] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS predictions, COUNT(*) FILTER(WHERE outcome='won')::int AS wins,
         COUNT(*) FILTER(WHERE outcome='lost')::int AS losses,
         ROUND(100.0*COUNT(*) FILTER(WHERE outcome='won')/NULLIF(COUNT(*),0),1) AS hit_rate
@@ -979,9 +979,19 @@ app.get('/api/admin/learning', admin, async (req,res)=>{
         ROUND(100.0*wins/NULLIF(played,0),1) AS win_rate FROM team_learning_profiles
         ORDER BY updated_at DESC LIMIT 30`),
       pool.query(`SELECT home,away,league,market,confidence,odds,outcome,home_goals,away_goals,learned_at
-        FROM learning_predictions ORDER BY learned_at DESC LIMIT 20`)
+        FROM learning_predictions ORDER BY learned_at DESC LIMIT 20`),
+      pool.query(`SELECT period,
+        COUNT(*)::int AS predictions,
+        COUNT(*) FILTER(WHERE outcome='won')::int AS wins,
+        COUNT(*) FILTER(WHERE outcome='lost')::int AS losses,
+        ROUND(100.0*COUNT(*) FILTER(WHERE outcome='won')/NULLIF(COUNT(*),0),1) AS hit_rate,
+        ROUND(SUM(CASE WHEN odds IS NULL THEN 0 WHEN outcome='won' THEN odds-1 WHEN outcome='lost' THEN -1 ELSE 0 END)::numeric,2) AS profit_units,
+        ROUND(100.0*SUM(CASE WHEN odds IS NULL THEN 0 WHEN outcome='won' THEN odds-1 WHEN outcome='lost' THEN -1 ELSE 0 END)/NULLIF(COUNT(*) FILTER(WHERE odds IS NOT NULL),0),1) AS roi_percent
+        FROM (SELECT *, CASE WHEN learned_at >= NOW()-INTERVAL '7 days' THEN '7 jours' ELSE '30 jours' END AS period
+          FROM learning_predictions WHERE learned_at >= NOW()-INTERVAL '30 days') p
+        GROUP BY period ORDER BY CASE period WHEN '7 jours' THEN 1 ELSE 2 END`)
     ]);
-    res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows});
+    res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows,windows:windows.rows});
   } catch(error) { console.error('Tableau apprentissage:',error); res.status(500).json({error:'Impossible de charger la mémoire du moteur.'}); }
 });
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
