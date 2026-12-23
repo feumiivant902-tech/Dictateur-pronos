@@ -196,15 +196,46 @@ function doualaDate() {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
   return `${parts.find(p => p.type === 'year').value}-${parts.find(p => p.type === 'month').value}-${parts.find(p => p.type === 'day').value}`;
 }
+// API-FOOTBALL applique aussi une limite de fréquence par minute.
+// On espace les appels pour éviter le HTTP 429, indépendamment du quota journalier.
+const API_FOOTBALL_MIN_INTERVAL_MS = 6500;
+let apiFootballLastRequestAt = 0;
+const apiFootballCache = new Map();
+const API_FOOTBALL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 async function apiFootball(pathname) {
+  const cached = apiFootballCache.get(pathname);
+  if (cached && cached.expires > Date.now()) return cached.data;
+
+  const waitMs = Math.max(0, API_FOOTBALL_MIN_INTERVAL_MS - (Date.now() - apiFootballLastRequestAt));
+  if (waitMs) await delay(waitMs);
+  apiFootballLastRequestAt = Date.now();
+
   const response = await fetch(`https://v3.football.api-sports.io${pathname}`, {
     headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY, 'Accept': 'application/json' },
     signal: AbortSignal.timeout(12000)
   });
-  if (!response.ok) throw new Error(`API-FOOTBALL HTTP ${response.status}`);
+  if (!response.ok) {
+    const retryAfter = response.headers.get('retry-after');
+    const body = await response.text().catch(() => '');
+    if (response.status === 429) {
+      const waitHint = retryAfter ? `; retry-after=${retryAfter}` : '; limite de fréquence API atteinte';
+      throw new Error(`API-FOOTBALL HTTP 429${waitHint}${body ? `; ${body.slice(0, 250)}` : ''}`);
+    }
+    throw new Error(`API-FOOTBALL HTTP ${response.status}${body ? `; ${body.slice(0, 250)}` : ''}`);
+  }
   const data = await response.json();
-  if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
-  return data.response || [];
+  if (data.errors && Object.keys(data.errors).length) {
+    const message = JSON.stringify(data.errors);
+    if (/rate limit|too many|requests per minute|429/i.test(message)) {
+      throw new Error(`API-FOOTBALL limite de fréquence : ${message}`);
+    }
+    throw new Error(`API-FOOTBALL : ${message}`);
+  }
+  const result = data.response || [];
+  apiFootballCache.set(pathname, { expires: Date.now() + API_FOOTBALL_CACHE_TTL_MS, data: result });
+  return result;
 }
 function probabilityNumber(value) {
   if (value === null || value === undefined) return null;
@@ -224,8 +255,9 @@ async function runAutomaticPredictionEngine() {
   try {
     const fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`);
     const upcoming = fixtures.filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short));
-    // Quota maîtrisé : maximum 15 nouvelles analyses par exécution.
-    for (const item of upcoming.slice(0, 15)) {
+    // Quota et fréquence maîtrisés : maximum 8 analyses par exécution.
+    // Avec l'appel /fixtures, cela reste sous la limite habituelle de 10 appels/minute.
+    for (const item of upcoming.slice(0, 8)) {
       const fixtureId = String(item.fixture.id);
       const already = await pool.query('SELECT id FROM tickets WHERE source_fixture_id=$1 LIMIT 1', [fixtureId]);
       if (already.rowCount) continue;
@@ -267,7 +299,7 @@ async function runAutomaticPredictionEngine() {
   }
 }
 app.get('/api/admin/auto-engine', admin, async (req, res) => {
-  res.json({ ...autoEngineState, enabled: !!process.env.API_FOOTBALL_KEY && process.env.AUTO_PUBLISH_ENABLED !== 'false', keyConfigured: !!process.env.API_FOOTBALL_KEY, sports: ['football'], intervalHours: 6, maxAnalysesPerRun: 15 });
+  res.json({ ...autoEngineState, enabled: !!process.env.API_FOOTBALL_KEY && process.env.AUTO_PUBLISH_ENABLED !== 'false', keyConfigured: !!process.env.API_FOOTBALL_KEY, sports: ['football'], intervalHours: 6, maxAnalysesPerRun: 8 });
 });
 app.post('/api/admin/auto-engine/run', admin, async (req, res) => {
   const result = await runAutomaticPredictionEngine();
