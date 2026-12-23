@@ -38,6 +38,8 @@ const FOOTBALL_LEAGUES = [
   ['kor.1','K League'],['ksa.1','Saudi Pro League'],['egy.1','Premier League Égypte'],['rsa.1','Premier Soccer League'],['uefa.euro','Euro']
 ];
 let fixturesCache = { expires: 0, data: [] };
+let autoEngineState = { enabled: false, running: false, lastRun: null, lastError: null, published: 0, source: 'API-FOOTBALL' };
+let autoEngineTimer = null;
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '30kb' }));
@@ -110,6 +112,10 @@ async function initDatabase() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS premium_until TIMESTAMPTZ;
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS result_status TEXT NOT NULL DEFAULT 'pending';
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS is_montante BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS sport TEXT NOT NULL DEFAULT 'football';
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source_fixture_id TEXT;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS confidence NUMERIC(5,2);
+    CREATE UNIQUE INDEX IF NOT EXISTS tickets_source_fixture_unique ON tickets(source_fixture_id) WHERE source_fixture_id IS NOT NULL;
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -142,38 +148,130 @@ function parseEspnEvents(json, fallbackLeague = 'Football') {
     if (d) { try { time = new Intl.DateTimeFormat('fr-FR', { timeZone: 'Africa/Douala', hour: '2-digit', minute: '2-digit' }).format(new Date(d)); } catch {} }
     const notes = comp?.notes || [];
     const league = event.league?.name || notes[0]?.headline || event.season?.name || json.leagues?.[0]?.name || fallbackLeague;
-    return { id: String(event.id || `${league}-${d}-${home.team?.id}-${away.team?.id}`), league, home: home.team?.displayName || home.team?.name || 'Équipe', away: away.team?.displayName || away.team?.name || 'Équipe', date: d, time, status, dateLabel: d ? new Intl.DateTimeFormat('fr-FR', { timeZone: 'Africa/Douala', day: '2-digit', month: 'short' }).format(new Date(d)) : '', homeScore: home.score ?? null, awayScore: away.score ?? null };
+    return { id: String(event.id || `${league}-${d}-${home.team?.id}-${away.team?.id}`), sport: fallbackLeague.startsWith('Basketball') ? 'basketball' : (fallbackLeague.startsWith('Tennis') ? 'tennis' : 'football'), league, home: home.team?.displayName || home.team?.name || 'Équipe', away: away.team?.displayName || away.team?.name || 'Équipe', date: d, time, status, dateLabel: d ? new Intl.DateTimeFormat('fr-FR', { timeZone: 'Africa/Douala', day: '2-digit', month: 'short' }).format(new Date(d)) : '', homeScore: home.score ?? null, awayScore: away.score ?? null };
   }).filter(Boolean);
 }
 
 app.get('/api/matches/today', async (req, res) => {
-  if (Date.now() < fixturesCache.expires) return res.json({ matches: fixturesCache.data, updatedAt: new Date().toISOString(), source: 'ESPN' });
+  if (Date.now() < fixturesCache.expires) return res.json({ matches: fixturesCache.data, updatedAt: new Date().toISOString(), sources: ['ESPN'], sports: ['football','basketball','tennis'] });
   try {
     const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
     const date = parts.find(p => p.type === 'year').value + parts.find(p => p.type === 'month').value + parts.find(p => p.type === 'day').value;
-    let matches = [];
-    try {
-      const response = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${date}`, { headers: { 'User-Agent': 'DictateurPronos/1.0', 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000) });
-      if (response.ok) matches = parseEspnEvents(await response.json(), 'Football international');
-    } catch (error) { console.warn('Flux mondial ESPN indisponible :', error.message); }
-    if (!matches.length) {
-      const responses = await Promise.allSettled(FOOTBALL_LEAGUES.map(async ([code, label]) => {
-        const response = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${code}/scoreboard?dates=${date}`, { headers: { 'User-Agent': 'DictateurPronos/1.0', 'Accept': 'application/json' }, signal: AbortSignal.timeout(9000) });
+    const feeds = [
+      { url: `https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${date}`, label: 'Football international' },
+      { url: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${date}`, label: 'Basketball • NBA' },
+      { url: `https://site.api.espn.com/apis/site/v2/sports/basketball/wnba/scoreboard?dates=${date}`, label: 'Basketball • WNBA' },
+      { url: `https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard?dates=${date}`, label: 'Basketball • NCAA' },
+      { url: `https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard?dates=${date}`, label: 'Tennis • ATP' },
+      { url: `https://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard?dates=${date}`, label: 'Tennis • WTA' }
+    ];
+    const responses = await Promise.allSettled(feeds.map(async feed => {
+      const response = await fetch(feed.url, { headers: { 'User-Agent': 'DictateurPronos/1.1', 'Accept': 'application/json' }, signal: AbortSignal.timeout(8000) });
+      if (!response.ok) throw new Error(`${feed.label}: HTTP ${response.status}`);
+      return parseEspnEvents(await response.json(), feed.label);
+    }));
+    let matches = responses.flatMap(r => r.status === 'fulfilled' ? r.value : []);
+    if (!matches.some(m => m.sport === 'football')) {
+      const fallback = await Promise.allSettled(FOOTBALL_LEAGUES.map(async ([code, label]) => {
+        const response = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${code}/scoreboard?dates=${date}`, { headers: { 'User-Agent': 'DictateurPronos/1.1', 'Accept': 'application/json' }, signal: AbortSignal.timeout(7000) });
         if (!response.ok) throw new Error(`ESPN ${response.status}`);
         return parseEspnEvents(await response.json(), label);
       }));
-      if (!responses.some(r => r.status === 'fulfilled')) throw new Error('Toutes les sources de calendrier sont indisponibles.');
-      matches = responses.flatMap(r => r.status === 'fulfilled' ? r.value : []);
+      matches = matches.concat(fallback.flatMap(r => r.status === 'fulfilled' ? r.value : []));
     }
     const uniqueMatches = new Map();
-    for (const match of matches) uniqueMatches.set(match.id, match);
-    matches = [...uniqueMatches.values()].sort((a, b) => new Date(a.date) - new Date(b.date));
+    for (const match of matches) uniqueMatches.set(`${match.sport || 'football'}-${match.id}`, match);
+    matches = [...uniqueMatches.values()].sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0));
     fixturesCache = { expires: Date.now() + 5 * 60 * 1000, data: matches };
-    res.json({ matches, updatedAt: new Date().toISOString(), source: 'ESPN' });
+    res.json({ matches, updatedAt: new Date().toISOString(), sources: ['ESPN'], sports: ['football','basketball','tennis'], unavailableFeeds: feeds.filter((f,i) => responses[i].status === 'rejected').map(f => f.label) });
   } catch (error) {
-    console.error('Erreur récupération matchs du jour:', error.message);
+    console.error('Erreur récupération des calendriers multisports:', error.message);
     res.status(502).json({ error: 'Programme momentanément indisponible.' });
   }
+});
+
+// Moteur automatique initial : football via API-FOOTBALL (API-Sports).
+// Aucun pronostic n'est inventé si le fournisseur ne renvoie pas de probabilités.
+function doualaDate() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  return `${parts.find(p => p.type === 'year').value}-${parts.find(p => p.type === 'month').value}-${parts.find(p => p.type === 'day').value}`;
+}
+async function apiFootball(pathname) {
+  const response = await fetch(`https://v3.football.api-sports.io${pathname}`, {
+    headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY, 'Accept': 'application/json' },
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error(`API-FOOTBALL HTTP ${response.status}`);
+  const data = await response.json();
+  if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
+  return data.response || [];
+}
+function probabilityNumber(value) {
+  if (value === null || value === undefined) return null;
+  const n = Number(String(value).replace('%', '').replace(',', '.').trim());
+  return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+}
+async function runAutomaticPredictionEngine() {
+  if (!process.env.API_FOOTBALL_KEY || process.env.AUTO_PUBLISH_ENABLED === 'false') {
+    autoEngineState.enabled = false;
+    return { skipped: true, reason: !process.env.API_FOOTBALL_KEY ? 'API_FOOTBALL_KEY manquante' : 'Publication automatique désactivée' };
+  }
+  if (autoEngineState.running) return { skipped: true, reason: 'Analyse déjà en cours' };
+  autoEngineState.running = true;
+  autoEngineState.enabled = true;
+  autoEngineState.lastError = null;
+  let published = 0;
+  try {
+    const fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`);
+    const upcoming = fixtures.filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short));
+    // Quota maîtrisé : maximum 15 nouvelles analyses par exécution.
+    for (const item of upcoming.slice(0, 15)) {
+      const fixtureId = String(item.fixture.id);
+      const already = await pool.query('SELECT id FROM tickets WHERE source_fixture_id=$1 LIMIT 1', [fixtureId]);
+      if (already.rowCount) continue;
+      const predictions = await apiFootball(`/predictions?fixture=${encodeURIComponent(fixtureId)}`);
+      const forecast = predictions[0]?.predictions;
+      const percent = forecast?.percent || {};
+      const candidates = [
+        { key: 'home', label: `Victoire ${item.teams.home.name}`, value: probabilityNumber(percent.home) },
+        { key: 'draw', label: 'Match nul', value: probabilityNumber(percent.draw) },
+        { key: 'away', label: `Victoire ${item.teams.away.name}`, value: probabilityNumber(percent.away) }
+      ].filter(x => x.value !== null).sort((a,b) => b.value-a.value);
+      if (!candidates.length) continue;
+      const best = candidates[0];
+      // Seuil de publication : 58% minimum. VIP à partir de 70%.
+      if (best.value < 58) continue;
+      const premium = best.value >= 70;
+      const fixtureDate = item.fixture.date || null;
+      const league = item.league?.name || 'Football';
+      const analysis = `Analyse statistique automatique • Source : API-FOOTBALL • Probabilité fournisseur : ${best.value.toFixed(1)}% • Conseil : ${forecast?.advice || best.label}. Les probabilités sont des estimations, pas une garantie.`;
+      try {
+        await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence)
+          VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9)
+          ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
+          [item.teams.home.name, item.teams.away.name, league, fixtureDate, `${best.label} (${best.value.toFixed(1)}%)`, analysis, premium, fixtureId, best.value]);
+        published++;
+      } catch (insertError) {
+        if (insertError.code !== '23505') throw insertError;
+      }
+    }
+    autoEngineState.lastRun = new Date().toISOString();
+    autoEngineState.published = published;
+    return { ok: true, analyzed: upcoming.length, published };
+  } catch (error) {
+    autoEngineState.lastError = error.message;
+    console.error('Moteur de pronostics automatique :', error.message);
+    return { ok: false, error: error.message, published };
+  } finally {
+    autoEngineState.running = false;
+  }
+}
+app.get('/api/admin/auto-engine', admin, async (req, res) => {
+  res.json({ ...autoEngineState, enabled: !!process.env.API_FOOTBALL_KEY && process.env.AUTO_PUBLISH_ENABLED !== 'false', keyConfigured: !!process.env.API_FOOTBALL_KEY, sports: ['football'], intervalHours: 6, maxAnalysesPerRun: 15 });
+});
+app.post('/api/admin/auto-engine/run', admin, async (req, res) => {
+  const result = await runAutomaticPredictionEngine();
+  res.status(result.ok === false ? 502 : 200).json(result);
 });
 
 app.post('/api/register', async (req, res) => {
@@ -417,6 +515,11 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 (async () => {
   try {
     await initDatabase();
+    if (process.env.API_FOOTBALL_KEY && process.env.AUTO_PUBLISH_ENABLED !== 'false') {
+      setTimeout(() => runAutomaticPredictionEngine().catch(err => console.error(err)), 15000);
+      autoEngineTimer = setInterval(() => runAutomaticPredictionEngine().catch(err => console.error(err)), 6 * 60 * 60 * 1000);
+      autoEngineTimer.unref?.();
+    }
     app.listen(PORT, () => console.log(`DICTATEUR PRONOS démarré sur le port ${PORT} avec PostgreSQL.`));
   } catch (error) {
     console.error('Échec de démarrage / initialisation PostgreSQL :', error.message);
