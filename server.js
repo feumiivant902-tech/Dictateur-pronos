@@ -139,6 +139,12 @@ async function initDatabase() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS ai_coupon_analyses_user_created_idx ON ai_coupon_analyses(user_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS ai_chat_daily_usage (
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      usage_day DATE NOT NULL,
+      messages INTEGER NOT NULL DEFAULT 0 CHECK (messages >= 0),
+      PRIMARY KEY (user_id, usage_day)
+    );
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -221,35 +227,68 @@ function doualaDate() {
 }
 // Limiteur global des appels API-FOOTBALL : espacement minimum pour éviter les HTTP 429.
 let apiFootballLastCallAt = 0;
+let apiFootballQueue = Promise.resolve();
 const API_FOOTBALL_MIN_GAP_MS = 6500;
 const apiFootballCache = new Map();
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function apiFootball(pathname) {
+function apiFootball(pathname) {
   const cached = apiFootballCache.get(pathname);
-  if (cached && cached.expiresAt > Date.now()) return cached.data;
-  const pause = Math.max(0, API_FOOTBALL_MIN_GAP_MS - (Date.now() - apiFootballLastCallAt));
-  if (pause) await wait(pause);
-  apiFootballLastCallAt = Date.now();
-  const response = await fetch(`https://v3.football.api-sports.io${pathname}`, {
-    headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY, 'Accept': 'application/json' },
-    signal: AbortSignal.timeout(12000)
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => '');
-    const retryAfter = response.headers.get('retry-after');
-    throw new Error(`API-FOOTBALL HTTP ${response.status}${retryAfter ? ` (réessayer après ${retryAfter})` : ''}${detail ? ` : ${detail.slice(0,180)}` : ''}`);
-  }
-  const data = await response.json();
-  if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
-  const result = data.response || [];
-  apiFootballCache.set(pathname, { data: result, expiresAt: Date.now() + 30 * 60 * 1000 });
-  return result;
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
+  const task = async () => {
+    const secondCheck = apiFootballCache.get(pathname);
+    if (secondCheck && secondCheck.expiresAt > Date.now()) return secondCheck.data;
+    const pause = Math.max(0, API_FOOTBALL_MIN_GAP_MS - (Date.now() - apiFootballLastCallAt));
+    if (pause) await wait(pause);
+    apiFootballLastCallAt = Date.now();
+    const response = await fetch(`https://v3.football.api-sports.io${pathname}`, {
+      headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY, 'Accept': 'application/json' },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      const retryAfter = response.headers.get('retry-after');
+      throw new Error(`API-FOOTBALL HTTP ${response.status}${retryAfter ? ` (réessayer après ${retryAfter})` : ''}${detail ? ` : ${detail.slice(0,180)}` : ''}`);
+    }
+    const data = await response.json();
+    if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
+    const result = data.response || [];
+    const cacheTtl = /[?&](last|next)=/.test(pathname) ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000;
+    apiFootballCache.set(pathname, { data: result, expiresAt: Date.now() + cacheTtl });
+    return result;
+  };
+  const pending = apiFootballQueue.then(task, task);
+  apiFootballQueue = pending.catch(() => {});
+  return pending;
 }
 function probabilityNumber(value) {
   if (value === null || value === undefined) return null;
   const n = Number(String(value).replace('%', '').replace(',', '.').trim());
   return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
 }
+function summarizeRecentForm(rows, teamId) {
+  const games = (rows || []).filter(x => ['FT','AET','PEN'].includes(x.fixture?.status?.short)).slice(0, 5);
+  let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
+  for (const game of games) {
+    const isHome = String(game.teams?.home?.id) === String(teamId);
+    const own = Number(isHome ? game.goals?.home : game.goals?.away);
+    const opp = Number(isHome ? game.goals?.away : game.goals?.home);
+    if (!Number.isFinite(own) || !Number.isFinite(opp)) continue;
+    goalsFor += own; goalsAgainst += opp;
+    if (own > opp) wins++; else if (own === opp) draws++; else losses++;
+  }
+  const n = wins + draws + losses;
+  return { played:n, wins, draws, losses, goalsFor, goalsAgainst, avgFor:n ? +(goalsFor/n).toFixed(2) : null, avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null, points:n ? wins*3+draws : 0 };
+}
+async function getRecentTeamForm(teamId) {
+  if (!teamId) return null;
+  const rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&last=5&timezone=Africa%2FDouala`);
+  return summarizeRecentForm(rows, teamId);
+}
+function formText(form) {
+  if (!form || !form.played) return 'Forme récente indisponible.';
+  return `${form.played} derniers matchs : ${form.wins} victoire(s), ${form.draws} nul(s), ${form.losses} défaite(s), ${form.goalsFor} but(s) marqué(s), ${form.goalsAgainst} encaissé(s), ${form.points} point(s).`;
+}
+
 async function runAutomaticPredictionEngine() {
   if (!process.env.API_FOOTBALL_KEY || process.env.AUTO_PUBLISH_ENABLED === 'false') {
     autoEngineState.enabled = false;
@@ -266,7 +305,7 @@ async function runAutomaticPredictionEngine() {
     const existing = await pool.query('SELECT source_fixture_id FROM tickets WHERE source_fixture_id IS NOT NULL');
     for (const row of existing.rows) known.add(String(row.source_fixture_id));
     // Maximum 6 analyses par passage pour rester sous les limites de fréquence du forfait gratuit.
-    for (const item of upcoming.filter(x => !known.has(String(x.fixture.id))).slice(0, 6)) {
+    for (const item of upcoming.filter(x => !known.has(String(x.fixture.id))).slice(0, 4)) {
       analyzed++;
       const fixtureId = String(item.fixture.id);
       let forecast = null, fetchReason = '';
@@ -281,15 +320,34 @@ async function runAutomaticPredictionEngine() {
         { label: `Victoire ${item.teams.away.name}`, value: probabilityNumber(percent.away) }
       ].filter(x => x.value !== null).sort((a,b) => b.value-a.value);
       const best = candidates[0] || null;
-      const confidence = best?.value ?? null;
-      const reason = fetchReason || (!best ? 'Le fournisseur ne donne pas de probabilités exploitables pour ce match.' : best.value < 58 ? `Confiance estimée à ${best.value.toFixed(1)}%, inférieure au seuil automatique de 58%.` : 'Sélection admissible à la publication automatique.');
-      const analysis = `Analyse automatique • Source : API-FOOTBALL • ${best ? `Meilleure probabilité : ${best.value.toFixed(1)}%. Conseil fournisseur : ${forecast?.advice || best.label}.` : 'Aucune probabilité exploitable reçue.'} Les probabilités sont des estimations et ne garantissent aucun résultat.`;
-      if (best && best.value >= 58) {
-        const premium = best.value >= 70;
+      let homeForm = null, awayForm = null, formNote = 'Forme récente non vérifiée.';
+      try {
+        [homeForm, awayForm] = await Promise.all([
+          getRecentTeamForm(item.teams.home.id), getRecentTeamForm(item.teams.away.id)
+        ]);
+        formNote = `Forme ${item.teams.home.name} : ${formText(homeForm)} Forme ${item.teams.away.name} : ${formText(awayForm)}`;
+      } catch (formError) {
+        console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
+        formNote = 'Les statistiques de forme récente n’ont pas pu être récupérées pour ce match.';
+      }
+      // La probabilité du fournisseur reste le signal principal; la forme sert de contrôle secondaire.
+      let adjusted = best?.value ?? null;
+      if (best && homeForm?.played && awayForm?.played) {
+        const homeStrength = (homeForm.points / (homeForm.played * 3)) - (awayForm.points / (awayForm.played * 3));
+        const homeSelected = best.label === `Victoire ${item.teams.home.name}`;
+        const awaySelected = best.label === `Victoire ${item.teams.away.name}`;
+        const direction = homeSelected ? homeStrength : awaySelected ? -homeStrength : 0;
+        adjusted = Math.max(0, Math.min(100, best.value + direction * 5));
+      }
+      const confidence = adjusted === null ? null : Number(adjusted.toFixed(1));
+      const reason = fetchReason || (!best ? 'Le fournisseur ne donne pas de probabilités exploitables pour ce match.' : confidence < 58 ? `Estimation ajustée à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Sélection admissible après contrôle de la probabilité fournisseur et de la forme récente.');
+      const analysis = `Analyse croisée • Source probabilités : API-FOOTBALL • ${best ? `Probabilité fournisseur : ${best.value.toFixed(1)}%. Estimation après contrôle secondaire de la forme : ${confidence.toFixed(1)}%. Conseil fournisseur : ${forecast?.advice || best.label}.` : 'Aucune probabilité exploitable reçue.'} ${formNote} La forme est un indicateur historique, pas une garantie. Les cotes ne sont pas utilisées comme seule base de décision.`;
+      if (best && confidence >= 58) {
+        const premium = confidence >= 70;
         const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence)
           VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9)
           ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING RETURNING id`,
-          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${best.value.toFixed(1)}%)`,analysis,premium,fixtureId,best.value]);
+          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${confidence.toFixed(1)}%)`,analysis,premium,fixtureId,confidence]);
         if (inserted.rowCount) published++;
       } else {
         await pool.query(`INSERT INTO auto_prediction_reviews(fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status)
@@ -309,7 +367,7 @@ async function runAutomaticPredictionEngine() {
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
     const counts=await pool.query("SELECT COUNT(*) FILTER(WHERE status='pending')::int AS pending, COUNT(*) FILTER(WHERE status='approved')::int AS approved, COUNT(*) FILTER(WHERE status='rejected')::int AS rejected FROM auto_prediction_reviews");
-    res.json({...autoEngineState,enabled:!!process.env.API_FOOTBALL_KEY&&process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,sports:['football'],intervalHours:6,maxAnalysesPerRun:6,review:counts.rows[0]});
+    res.json({...autoEngineState,enabled:!!process.env.API_FOOTBALL_KEY&&process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,sports:['football'],intervalHours:6,maxAnalysesPerRun:4,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
 app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
@@ -338,7 +396,83 @@ app.post('/api/admin/auto-engine/review/:id/reject', admin, async (req,res)=>{
   try{const r=await pool.query("UPDATE auto_prediction_reviews SET status='rejected',reviewed_at=NOW() WHERE id=$1 AND status='pending'",[Number(req.params.id)]);if(!r.rowCount)return res.status(404).json({error:'Pronostic introuvable ou déjà traité.'});res.json({ok:true});}
   catch(e){console.error(e);res.status(500).json({error:'Impossible de refuser ce pronostic.'});}
 });
-app.post('/api/admin/auto-engine/run', admin, async (req,res)=>{const result=await runAutomaticPredictionEngine();res.status(result.ok===false?502:200).json(result);});
+app.post('/api/admin/auto-engine/run', admin, (req,res)=>{if(autoEngineState.running)return res.status(409).json({error:'Une analyse est déjà en cours.'});res.json({ok:true,started:true,message:'Analyse démarrée. Vous pouvez suivre sa progression dans le tableau de bord.'});setImmediate(()=>runAutomaticPredictionEngine().catch(err=>console.error('Lancement manuel du moteur:',err.message)));});
+
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+async function generateGemini(contents, generationConfig = {}) {
+  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+    body: JSON.stringify({ contents, generationConfig: { temperature: 0.2, maxOutputTokens: 2200, ...generationConfig } }),
+    signal: AbortSignal.timeout(90000)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = payload.error?.message || `Service IA HTTP ${response.status}`;
+    throw Object.assign(new Error(message), { status: response.status === 429 ? 429 : 502, provider: true });
+  }
+  const raw = payload.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
+  if (!raw) throw Object.assign(new Error('Le service IA n’a pas retourné de réponse exploitable.'), { status: 502, provider: true });
+  return raw;
+}
+function normalizeTeamName(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\b(fc|cf|sc|ac|as|afc|club|football|de|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
+}
+async function enrichCouponFootballSelections(selections) {
+  if (!process.env.API_FOOTBALL_KEY) return { note: 'API sportive non configurée : aucune statistique de forme en direct n’a été vérifiée.', matches: [] };
+  const football = (selections || []).filter(s => String(s.sport || '').toLowerCase().includes('foot') || String(s.match || '').includes('—') || String(s.match || '').includes(' vs ')).slice(0, 2);
+  if (!football.length) return { note: 'Aucune sélection de football clairement identifiable. Les données sportives en direct ne sont pas disponibles pour les autres sports dans cette version.', matches: [] };
+  try {
+    const upcoming = await apiFootball('/fixtures?next=50&timezone=Africa%2FDouala');
+    const enriched = [];
+    for (const selection of football) {
+      const title = normalizeTeamName(selection.match);
+      const found = upcoming.find(f => {
+        const home = normalizeTeamName(f.teams?.home?.name), away = normalizeTeamName(f.teams?.away?.name);
+        return home && away && title.includes(home) && title.includes(away);
+      });
+      if (!found) { enriched.push({ match: selection.match, status: 'non_identifié', detail: 'Match non retrouvé dans les prochaines rencontres API-FOOTBALL; aucune statistique actuelle ne peut être confirmée.' }); continue; }
+      try {
+        const [homeForm, awayForm] = await Promise.all([getRecentTeamForm(found.teams.home.id), getRecentTeamForm(found.teams.away.id)]);
+        enriched.push({ match: `${found.teams.home.name} — ${found.teams.away.name}`, league: found.league?.name, kickoff: found.fixture?.date, home: formText(homeForm), away: formText(awayForm), status: 'statistiques_vérifiées' });
+      } catch (e) { enriched.push({ match: selection.match, status: 'statistiques_indisponibles', detail: e.message }); }
+    }
+    return { note: 'Données réelles API-FOOTBALL pour au plus deux rencontres identifiées. Aucun H2H, blessure ou marché spécialisé n’est supposé si non fourni.', matches: enriched };
+  } catch (e) {
+    return { note: `Récupération des statistiques impossible : ${e.message}. Ne pas présenter les statistiques comme vérifiées.`, matches: [] };
+  }
+}
+
+// Assistant conversationnel réservé aux membres : réponses fondées sur les données disponibles dans le site.
+app.post('/api/assistant/chat', user, async (req, res) => {
+  if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'Assistant momentanément indisponible. Contactez l’administration.' });
+  const message = String(req.body.message || '').trim().slice(0, 2000);
+  if (!message) return res.status(400).json({ error: 'Écrivez votre question.' });
+  let chatUsageDay = null, chatReserved = false;
+  try {
+    const day = await pool.query("SELECT (NOW() AT TIME ZONE 'Africa/Douala')::date AS d");
+    chatUsageDay = day.rows[0].d;
+    const reserved = await pool.query(`INSERT INTO ai_chat_daily_usage(user_id,usage_day,messages) VALUES($1,$2,1)
+      ON CONFLICT(user_id,usage_day) DO UPDATE SET messages=ai_chat_daily_usage.messages+1
+      WHERE ai_chat_daily_usage.messages < 20 RETURNING messages`, [req.session.user.id, day.rows[0].d]);
+    if (!reserved.rowCount) return res.status(429).json({ error: 'Vous avez atteint la limite de 20 messages de l’assistant pour aujourd’hui. Revenez demain.' });
+    chatReserved = true;
+    const [tickets, reviews] = await Promise.all([
+      pool.query("SELECT home,away,league,kickoff,prediction,analysis,confidence,result_status FROM tickets WHERE status='published' ORDER BY id DESC LIMIT 15"),
+      pool.query("SELECT home,away,league,kickoff,suggested_prediction,confidence,reason FROM auto_prediction_reviews WHERE status='pending' ORDER BY id DESC LIMIT 5")
+    ]);
+    const context = { pronostics_publies: tickets.rows, propositions_en_attente_non_publiques: reviews.rows };
+    const history = Array.isArray(req.body.history) ? req.body.history.slice(-8).map(item => ({ role: item.role === 'model' ? 'model' : 'user', parts: [{ text: String(item.text || '').slice(0, 1200) }] })).filter(item => item.parts[0].text) : [];
+    const systemPrompt = `Tu es l'assistant sportif de DICTATEUR PRONOS. Réponds en français, clairement et sans exagération. Utilise uniquement le contexte de l'application ci-dessous pour les faits concernant ses pronostics. Si une donnée manque, dis-le explicitement et ne l'invente pas. Ne prétends pas consulter des statistiques en direct si elles ne figurent pas dans le contexte. N'expose jamais les noms de fournisseurs techniques. N'encourage pas à miser davantage; rappelle qu'aucun pari n'est sûr. CONTEXTE APPLICATION : ${JSON.stringify(context)}`;
+    const contents = [{ role: 'user', parts: [{ text: systemPrompt }] }, ...history, { role: 'user', parts: [{ text: message }] }];
+    const raw = await generateGemini(contents, { maxOutputTokens: 900 });
+    res.json({ ok: true, answer: raw, remaining: Math.max(0, 20 - Number(reserved.rows[0].messages)) });
+  } catch (error) {
+    if (chatReserved && chatUsageDay) await pool.query('UPDATE ai_chat_daily_usage SET messages=GREATEST(0,messages-1) WHERE user_id=$1 AND usage_day=$2', [req.session.user.id, chatUsageDay]).catch(e => console.error('Assistant quota rollback:', e));
+    console.error('Assistant utilisateur:', error.message);
+    res.status(error.status || 502).json({ error: error.status === 429 ? 'L’assistant est temporairement très sollicité. Réessayez dans un instant.' : 'Impossible de répondre pour le moment. Réessayez plus tard.' });
+  }
+});
 
 // Analyseur IA de coupons : 3 analyses réussies par utilisateur et par jour (heure de Douala).
 app.get('/api/ai-coupon/usage', user, async (req, res) => {
@@ -375,31 +509,26 @@ app.post('/api/ai-coupon/analyze', user, (req, res, next) => {
   if (!reserve.rowCount) return res.status(429).json({ error: 'Vous avez utilisé vos 3 analyses gratuites aujourd’hui. Revenez demain.' });
 
   try {
-    const prompt = `Tu es un analyste prudent de coupons de paris sportifs. Lis uniquement les informations visibles sur cette capture. N'invente aucune cote, aucun match ni aucune sélection. Réponds en français et au format JSON strict avec les clés: titre (string), selections (array d'objets {match, marche, choix, cote, risque, justification}), cote_totale (string), niveau_global (faible|modere|eleve|indetermine), points_faibles (array de strings), analyse (string), alternative_prudente (string), limites (string). Pour risque, utilise faible, moyen ou élevé. Si un élément est illisible, indique "illisible". Évalue la cohérence et les risques, sans prétendre connaître le résultat futur. L'alternative doit être une suggestion prudente, pas une garantie. Mentionne qu'aucun pari n'est sûr.`;
-    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], generationConfig: { temperature: 0.2, maxOutputTokens: 1800, responseMimeType: 'application/json' } }),
-      signal: AbortSignal.timeout(60000)
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const providerMessage = payload.error?.message || `Erreur Gemini HTTP ${response.status}`;
-      const status = response.status === 429 ? 429 : (response.status === 403 ? 502 : 502);
-      throw Object.assign(new Error(providerMessage), { status, provider: true });
-    }
-    const raw = payload.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim();
-    if (!raw) throw Object.assign(new Error('Gemini n’a pas retourné d’analyse exploitable.'), { status: 502, provider: true });
+    const extractionPrompt = `Lis cette capture de coupon. Extrais chaque sélection sans inventer. Réponds uniquement en JSON strict avec les clés titre, selections, cote_totale. Chaque sélection doit contenir sport (football|basketball|tennis|autre|indéterminé), match, marche, choix, cote, date (ou vide). Si illisible, écris "illisible". N'évalue pas encore les statistiques. Ne transforme pas une cote en probabilité réelle.`;
+    const extractionRaw = await generateGemini([{ role: 'user', parts: [{ text: extractionPrompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], { responseMimeType: 'application/json', maxOutputTokens: 1600 });
+    let extracted;
+    try { extracted = JSON.parse(extractionRaw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
+    catch { throw Object.assign(new Error('La capture n’a pas pu être lue correctement. Essayez une image plus nette.'), { status: 502, provider: true }); }
+    const sportsContext = await enrichCouponFootballSelections(extracted.selections || []);
+    const analysisPrompt = `Tu es un analyste sportif prudent. Analyse ce coupon en profondeur, mais ne fabrique aucune donnée. Données extraites de la capture : ${JSON.stringify(extracted)}. Données statistiques vérifiées : ${JSON.stringify(sportsContext)}.\nPour chaque sélection, évalue le marché réel, la cohérence du choix, les risques liés au type de pari, la cote et sa probabilité implicite (1/cote si cote numérique), puis compare uniquement aux statistiques réellement fournies. Les statistiques de forme portent sur les 5 derniers matchs; elles ne prouvent pas le résultat futur. Pour basketball/tennis, marchés corners/cartons, blessures, confrontations directes ou classement non documentés, indique explicitement "données non vérifiées". Si le match n'a pas été identifié, ne donne aucune statistique spécifique. Ne prétends jamais avoir consulté des données absentes. Évalue les sélections indépendamment puis le risque global du combiné, l'effet du nombre de sélections et les éventuelles corrélations évidentes. N'affirme pas qu'une sélection est sûre.\nRéponds en JSON strict avec clés: titre (string), selections (array d'objets {sport,match,marche,choix,cote,risque,justification,statistiques,probabilite_implicite}), cote_totale (string), niveau_global (faible|modere|eleve|indetermine), points_faibles (array), analyse (string), alternative_prudente (string), limites (string), sources (array de strings). Risque: faible|moyen|élevé|indéterminé. L'alternative doit être une piste hypothétique, jamais une garantie. Sources doivent mentionner uniquement les données effectivement utilisées. Réponds en français.`;
+    const finalRaw = await generateGemini([{ role: 'user', parts: [{ text: analysisPrompt }] }], { responseMimeType: 'application/json', maxOutputTokens: 2400 });
     let result;
-    try { result = JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
-    catch { throw Object.assign(new Error('La réponse de l’IA est illisible. Réessayez avec une capture plus nette.'), { status: 502, provider: true }); }
+    try { result = JSON.parse(finalRaw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
+    catch { throw Object.assign(new Error('La réponse de l’analyse est illisible. Réessayez avec une capture plus nette.'), { status: 502, provider: true }); }
+    result.limites = [result.limites || '', sportsContext.note].filter(Boolean).join(' ');
     await pool.query('INSERT INTO ai_coupon_analyses(user_id,image_name,result) VALUES($1,$2,$3::jsonb)', [req.session.user.id, (req.file.originalname || 'capture').slice(0,180), JSON.stringify(result)]);
     const used = reserve.rows[0].analyses;
     res.json({ ok: true, result, used, remaining: Math.max(0,3-used) });
   } catch (error) {
     // En cas d'échec du fournisseur, restituer l'analyse réservée.
     await pool.query('UPDATE ai_coupon_daily_usage SET analyses=GREATEST(0,analyses-1) WHERE user_id=$1 AND usage_day=$2', [req.session.user.id, usageDay]).catch(e => console.error('Quota rollback:', e));
-    console.error('Gemini coupon analysis:', error.message);
-    res.status(error.status || 502).json({ error: error.status === 429 ? 'Gemini est momentanément limité. Réessayez plus tard ; votre analyse n’a pas été comptée.' : 'L’analyse IA a échoué. Vérifiez que votre clé Gemini autorise la génération, puis réessayez. Votre quota n’a pas été consommé.' });
+    console.error('Analyse coupon IA:', error.message);
+    res.status(error.status || 502).json({ error: error.status === 429 ? 'Le service d’analyse est momentanément limité. Réessayez plus tard ; votre analyse n’a pas été comptée.' : 'L’analyse a échoué. Réessayez plus tard avec une capture plus nette. Votre quota n’a pas été consommé.' });
   }
 });
 

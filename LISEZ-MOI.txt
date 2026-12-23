@@ -1,28 +1,23 @@
-DICTATEUR PRONOS — VERSION MULTISPORT
+DICTATEUR PRONOS — MISE À JOUR
 
-Cette archive contient les fichiers complets du site, avec l'espace administrateur Control Room conservé et le nouveau centre de rencontres Football / Basketball / Tennis.
-
-FICHIERS
-- index.html : interface publique, comptes, pronostics, centre multisport et espace administrateur.
-- server.js : serveur Express, PostgreSQL, authentification, administration et flux de calendriers multisports.
-- package.json : dépendances et commande de démarrage Render.
-- NOTES-MODIFICATIONS.txt : détail des changements, précautions et étapes de déploiement.
+Contenu :
+- index.html : nouvelle rubrique Assistant IA, analyseur de coupons avec affichage enrichi, libellé utilisateur « Analyser avec IA ».
+- server.js : endpoint de discussion IA protégé, quota assistant 20 messages/jour, analyse coupon en deux étapes, récupération de forme récente des équipes via API-FOOTBALL, enrichissement des pronostics automatiques.
+- package.json : dépendances existantes conservées.
 
 DÉPLOIEMENT RENDER
-Remplacer les fichiers du dépôt puis laisser Render redéployer. Conserver impérativement la même base PostgreSQL et toutes les variables d'environnement déjà fonctionnelles. Ne pas effacer les données ni changer DATABASE_URL, SESSION_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD ou WHATSAPP_NUMBER.
+1. Faire une copie de sauvegarde des trois fichiers actuels du dépôt GitHub.
+2. Remplacer les trois fichiers à la racine du dépôt par ceux de cette archive.
+3. Commit / push les changements.
+4. Dans Render, laisser le déploiement automatique se terminer.
+5. Ne pas supprimer ni renommer les variables existantes : DATABASE_URL, SESSION_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD, API_FOOTBALL_KEY et GEMINI_API_KEY.
+6. GEMINI_MODEL est facultative ; si absente, le serveur utilise gemini-3.8-flash.
 
-SOURCES
-Le calendrier multisport utilise les flux ESPN accessibles publiquement. Forebet et BetMines sont des références d'analyse pour concevoir nos propres méthodes ; cette version ne copie pas leurs pronostics et ne prétend pas intégrer leurs flux privés.
+À SAVOIR
+- Le moteur automatique enrichit désormais le contrôle avec les cinq derniers matchs des équipes, mais le football est le seul sport branché au moteur de prédictions.
+- L'analyseur de coupon enrichit au maximum deux rencontres de football identifiables avec la forme récente. Basketball, tennis, corners, cartons, blessures et confrontations directes sont signalés comme non vérifiés lorsqu'aucune source correspondante n'est disponible.
+- L'assistant dispose d'un quota de 20 messages par utilisateur et par jour. L'analyseur de coupons conserve ses 3 analyses quotidiennes.
+- Les appels API-FOOTBALL sont mis en file et espacés pour limiter les erreurs 429. Le moteur analyse au maximum 4 nouvelles rencontres par passage.
+- La clé IA reste uniquement côté serveur ; aucun nom de fournisseur n'est affiché dans l'interface utilisateur.
 
-Après déploiement, vérifier les connexions, les comptes existants, les crédits, l'espace admin, les annonces, la messagerie, les tickets et les filtres Football/Basketball/Tennis.
-
-MOTEUR DE PRONOSTICS AUTOMATIQUES (FOOTBALL)
-1. Créez un compte API-FOOTBALL / API-SPORTS et récupérez votre clé API.
-2. Dans Render > votre service > Environment, ajoutez API_FOOTBALL_KEY avec la clé reçue.
-3. Ajoutez AUTO_PUBLISH_ENABLED avec la valeur true (ou laissez-la absente : le moteur s'active si la clé est présente).
-4. Déployez. Le moteur démarre après le lancement du serveur, puis relance une analyse toutes les 6 heures.
-5. Dans l'espace administrateur, consultez « Moteur de pronostics automatiques » et utilisez « Lancer une analyse maintenant » pour tester.
-
-Le moteur actuel automatise le football avec les probabilités statistiques renvoyées par API-FOOTBALL. Il publie les sélections à partir de 58 % en gratuit et à partir de 70 % en Premium. Il ignore les matchs sans probabilités disponibles et évite les doublons. Il limite chaque passage à 15 analyses afin de maîtriser le quota API.
-
-IMPORTANT : basketball et tennis ne sont pas encore automatisés. Les calendriers restent affichés, mais il faudra connecter des fournisseurs de statistiques/prédictions adaptés à ces sports. Forebet, BetMines et NHR ne sont pas connectés dans cette version. N'ajoutez pas de clé privée dans les fichiers du site : utilisez uniquement les variables d'environnement Render.
+Les contrôles effectués avant livraison : syntaxe Node.js du serveur, syntaxe JavaScript intégrée au HTML et validité JSON du package.json. Les appels réels à Render, PostgreSQL, API-FOOTBALL et au service IA ne peuvent pas être testés depuis cet environnement.
