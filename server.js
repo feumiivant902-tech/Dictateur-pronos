@@ -377,36 +377,77 @@ async function getRecentTeamForm(teamId) {
   }
   return form;
 }
-function buildMarketCandidates(forecast, homeForm, awayForm, homeName, awayName) {
-  const pct = forecast?.percent || {};
-  const home = probabilityNumber(pct.home), draw = probabilityNumber(pct.draw), away = probabilityNumber(pct.away);
-  const markets = [];
-  const add = (market, label, probability, source, explanation) => {
-    if (probability === null || probability === undefined || !Number.isFinite(Number(probability))) return;
-    const value = Math.max(0, Math.min(100, Number(probability)));
-    markets.push({ market, label, probability: Number(value.toFixed(1)), source, explanation });
-  };
-  if (home !== null) add('1', `Victoire ${homeName}`, home, 'Probabilité fournisseur', 'Probabilité du résultat domicile fournie par le modèle de prévision.');
-  if (draw !== null) add('N', 'Match nul', draw, 'Probabilité fournisseur', 'Probabilité du match nul fournie par le modèle de prévision.');
-  if (away !== null) add('2', `Victoire ${awayName}`, away, 'Probabilité fournisseur', 'Probabilité du résultat extérieur fournie par le modèle de prévision.');
-  if (home !== null && draw !== null) add('1X', 'Double chance 1X', home + draw, 'Calcul à partir des probabilités fournisseur', 'Somme des probabilités victoire domicile et match nul.');
-  if (draw !== null && away !== null) add('X2', 'Double chance X2', draw + away, 'Calcul à partir des probabilités fournisseur', 'Somme des probabilités match nul et victoire extérieur.');
-  if (home !== null && away !== null) add('12', 'Double chance 12 (pas de nul)', home + away, 'Calcul à partir des probabilités fournisseur', 'Somme des probabilités des deux victoires possibles.');
-  if (homeForm?.played && awayForm?.played) {
-    const freq = key => ((homeForm[key] / homeForm.played) + (awayForm[key] / awayForm.played)) * 50;
-    const addGoalLine = (line, overKey) => {
-      const over = freq(overKey);
-      add(`OVER_${String(line/10).replace('.', '_')}`, `Plus de ${line/10} buts`, over, 'Fréquence observée sur les 5 derniers matchs', `Fréquence historique de matchs avec au moins ${line/10 + 1} buts.`);
-      add(`UNDER_${String(line/10).replace('.', '_')}`, `Moins de ${line/10} buts`, 100-over, 'Fréquence observée sur les 5 derniers matchs', `Complément de la fréquence historique des matchs avec au moins ${line/10 + 1} buts.`);
-    };
-    addGoalLine(15, 'over15');
-    addGoalLine(25, 'over25');
-    addGoalLine(35, 'over35');
-    const btts = freq('bothScored');
-    add('BTTS_YES', 'Les deux équipes marquent — Oui', btts, 'Fréquence observée sur les 5 derniers matchs', `Fréquence où les deux équipes ont marqué : ${homeName} ${homeForm.bothScored}/${homeForm.played}, ${awayName} ${awayForm.bothScored}/${awayForm.played}.`);
-    add('BTTS_NO', 'Les deux équipes marquent — Non', 100-btts, 'Fréquence observée sur les 5 derniers matchs', 'Complément de la fréquence où les deux équipes ont marqué.');
+// Modèle indépendant : estimation Poisson construite à partir des buts
+// réellement marqués/encaissés par les deux équipes sur leurs derniers matchs.
+function poissonDistribution(lambda, maxGoals = 12) {
+  const values = [Math.exp(-lambda)];
+  for (let k = 1; k <= maxGoals; k++) values[k] = values[k - 1] * lambda / k;
+  const sum = values.reduce((a, b) => a + b, 0);
+  return values.map(v => v / sum);
+}
+function buildIndependentModel(homeForm, awayForm) {
+  if (!homeForm || !awayForm || homeForm.played < 3 || awayForm.played < 3) return null;
+  const safe = n => Number.isFinite(Number(n)) ? Number(n) : null;
+  const hFor = safe(homeForm.avgFor), hAgainst = safe(homeForm.avgAgainst);
+  const aFor = safe(awayForm.avgFor), aAgainst = safe(awayForm.avgAgainst);
+  if ([hFor,hAgainst,aFor,aAgainst].some(v => v === null)) return null;
+  // Petit avantage domicile, appliqué aux moyennes observées et non aux cotes.
+  const lambdaHome = Math.max(0.15, Math.min(4.5, ((hFor + aAgainst) / 2) * 1.06));
+  const lambdaAway = Math.max(0.15, Math.min(4.5, ((aFor + hAgainst) / 2) * 0.94));
+  const hp = poissonDistribution(lambdaHome), ap = poissonDistribution(lambdaAway);
+  let home = 0, draw = 0, away = 0, bttsYes = 0;
+  const total = Array(25).fill(0);
+  for (let h = 0; h < hp.length; h++) {
+    for (let a = 0; a < ap.length; a++) {
+      const p = hp[h] * ap[a];
+      if (h > a) home += p; else if (h === a) draw += p; else away += p;
+      if (h > 0 && a > 0) bttsYes += p;
+      total[h + a] += p;
+    }
   }
-  return markets.sort((a, b) => b.probability - a.probability);
+  const over = threshold => total.reduce((sum, p, goals) => sum + (goals > threshold ? p : 0), 0);
+  return {
+    expectedGoalsHome: lambdaHome, expectedGoalsAway: lambdaAway,
+    probabilities: {
+      '1': home * 100, 'N': draw * 100, '2': away * 100,
+      '1X': (home + draw) * 100, 'X2': (draw + away) * 100, '12': (home + away) * 100,
+      'OVER_0_5': over(0) * 100, 'UNDER_0_5': (1-over(0)) * 100,
+      'OVER_1_5': over(1) * 100, 'UNDER_1_5': (1-over(1)) * 100,
+      'OVER_2_5': over(2) * 100, 'UNDER_2_5': (1-over(2)) * 100,
+      'OVER_3_5': over(3) * 100, 'UNDER_3_5': (1-over(3)) * 100,
+      'OVER_4_5': over(4) * 100, 'UNDER_4_5': (1-over(4)) * 100,
+      'BTTS_YES': bttsYes * 100, 'BTTS_NO': (1-bttsYes) * 100
+    }
+  };
+}
+function buildMarketCandidates(homeForm, awayForm, homeName, awayName) {
+  const model = buildIndependentModel(homeForm, awayForm);
+  if (!model) return [];
+  const labels = {
+    '1': `Victoire ${homeName}`, 'N': 'Match nul', '2': `Victoire ${awayName}`,
+    '1X': 'Double chance 1X', 'X2': 'Double chance X2', '12': 'Double chance 12 (pas de nul)',
+    'BTTS_YES': 'Les deux équipes marquent — Oui', 'BTTS_NO': 'Les deux équipes marquent — Non'
+  };
+  const markets = [];
+  const add = (market, label) => {
+    const probability = model.probabilities[market];
+    if (!Number.isFinite(probability)) return;
+    markets.push({
+      market, label: label || `${market.startsWith('OVER_') ? 'Plus de' : 'Moins de'} ${market.slice(-3).replace('_','.') } buts`,
+      probability: Number(probability.toFixed(2)), ownProbability: Number(probability.toFixed(2)),
+      source: 'Modèle indépendant DICTATEUR PRONOS',
+      explanation: 'Estimation indépendante issue des moyennes de buts marqués et encaissés sur les derniers matchs, via un modèle statistique de Poisson.'
+    });
+  };
+  ['1','N','2','1X','X2','12'].forEach(m => add(m, labels[m]));
+  [0.5,1.5,2.5,3.5,4.5].forEach(line => {
+    const key = String(line).replace('.','_');
+    add(`OVER_${key}`, `Plus de ${line} buts`);
+    add(`UNDER_${key}`, `Moins de ${line} buts`);
+  });
+  add('BTTS_YES', labels.BTTS_YES);
+  add('BTTS_NO', labels.BTTS_NO);
+  return markets;
 }
 // The Odds API : recherche des événements gratuite, puis récupération des cotes
 // chez plusieurs bookmakers. Le budget mensuel est plafonné à 450 crédits
@@ -569,7 +610,7 @@ function normalizeOddsText(value) {
 function oddsMarketMatch(market, betName, valueName) {
   const bet = normalizeOddsText(betName), value = normalizeOddsText(valueName);
   if (['1','N','2'].includes(market)) {
-    if (!bet.includes('match winner') && !bet.includes('winner')) return false;
+    if (!bet.includes('match winner') && !bet.includes('winner') && bet !== 'h2h') return false;
     return market === '1' ? value === 'home' || value === '1' : market === 'N' ? value === 'draw' || value === 'x' : value === 'away' || value === '2';
   }
   if (['1X','X2','12'].includes(market)) {
@@ -577,18 +618,44 @@ function oddsMarketMatch(market, betName, valueName) {
     return market === '1X' ? value.includes('home') && value.includes('draw') : market === 'X2' ? value.includes('draw') && value.includes('away') : value.includes('home') && value.includes('away');
   }
   if (market.startsWith('OVER_') || market.startsWith('UNDER_')) {
-    if (!bet.includes('over under') && !bet.includes('goals')) return false;
+    if (!bet.includes('over under') && !bet.includes('goals') && bet !== 'totals') return false;
     const side = market.startsWith('OVER_') ? 'over' : 'under';
     const lineMatch = market.match(/_(\d)_(\d)$/);
     if (!lineMatch) return false;
     const line = `${lineMatch[1]}.${lineMatch[2]}`;
-    return value.startsWith(side) && value.includes(line);
+    const pointMatch = value.match(/(?:over|under)\s*(\d+\.\d+)/);
+    return value.startsWith(side) && (pointMatch ? pointMatch[1] === line : value.includes(line));
   }
   if (market === 'BTTS_YES' || market === 'BTTS_NO') {
-    if (!bet.includes('both teams') && !bet.includes('both team')) return false;
+    if (!bet.includes('both teams') && !bet.includes('both team') && bet !== 'btts') return false;
     return market === 'BTTS_YES' ? value === 'yes' : value === 'no';
   }
   return false;
+}
+function bookmakerFairProbability(market, bet) {
+  const selected = (bet.values || []).find(option => oddsMarketMatch(market, bet.name, option.value));
+  if (!selected) return null;
+  let peerOptions = bet.values || [];
+  if (market.startsWith('OVER_') || market.startsWith('UNDER_')) {
+    const lineMatch = market.match(/_(\d)_(\d)$/);
+    if (!lineMatch) return null;
+    const line = `${lineMatch[1]}.${lineMatch[2]}`;
+    peerOptions = peerOptions.filter(option => {
+      const value = normalizeOddsText(option.value);
+      return value.startsWith('over') || value.startsWith('under')
+        ? value.includes(line) : false;
+    });
+  } else if (market === 'BTTS_YES' || market === 'BTTS_NO') {
+    peerOptions = peerOptions.filter(option => ['yes','no'].includes(normalizeOddsText(option.value)));
+  }
+  const prices = peerOptions.map(option => Number(String(option.odd || '').replace(',', '.')))
+    .filter(price => Number.isFinite(price) && price > 1);
+  if (prices.length < 2) return null;
+  const selectedPrice = Number(String(selected.odd || '').replace(',', '.'));
+  if (!Number.isFinite(selectedPrice) || selectedPrice <= 1) return null;
+  const implied = 1 / selectedPrice;
+  const overround = prices.reduce((sum, price) => sum + 1 / price, 0);
+  return overround > 0 ? implied / overround * 100 : null;
 }
 function attachOddsAndFilterMarkets(markets, oddsRows) {
   const choices = [];
@@ -600,14 +667,29 @@ function attachOddsAndFilterMarkets(markets, oddsRows) {
           for (const option of (bet.values || [])) {
             if (!oddsMarketMatch(market.market, bet.name, option.value)) continue;
             const odd = Number(String(option.odd || '').replace(',', '.'));
-            if (Number.isFinite(odd) && (!best || odd > best.odds)) best = { odds: odd, bookmaker: bookmaker.name || 'Bookmaker non précisé', oddsSource: row.source || 'API-FOOTBALL' };
+            const fairProbability = bookmakerFairProbability(market.market, bet);
+            if (Number.isFinite(odd) && odd > 1 && fairProbability !== null &&
+                (!best || odd > best.odds)) {
+              best = { odds: odd, bookmaker: bookmaker.name || 'Bookmaker non précisé',
+                oddsSource: row.source || 'Bookmaker', oddsProbability: fairProbability };
+            }
           }
         }
       }
     }
-    if (best) choices.push({ ...market, odds: Number(best.odds.toFixed(2)), bookmaker: best.bookmaker, oddsSource: best.oddsSource, eligible: best.odds >= 1.20 });
+    // Sans cote réelle et probabilité implicite calculable, aucun pourcentage final n'est publié.
+    if (best && best.odds >= 1.20) {
+      const finalProbability = 0.80 * Number(market.ownProbability) + 0.20 * best.oddsProbability;
+      choices.push({
+        ...market, odds: Number(best.odds.toFixed(2)), bookmaker: best.bookmaker,
+        oddsSource: best.oddsSource, oddsProbability: Number(best.oddsProbability.toFixed(2)),
+        ownWeight: 80, oddsWeight: 20,
+        probability: Number(Math.max(0, Math.min(100, finalProbability)).toFixed(1)),
+        eligible: true
+      });
+    }
   }
-  return choices.filter(m => m.eligible);
+  return choices.sort((a, b) => b.probability - a.probability);
 }
 
 // Règle automatiquement les pronostics du moteur à partir des scores officiels.
@@ -622,12 +704,16 @@ function evaluateMarketResult(market, homeGoals, awayGoals) {
     case '1X': return homeGoals >= awayGoals;
     case 'X2': return awayGoals >= homeGoals;
     case '12': return homeGoals !== awayGoals;
+    case 'OVER_0_5': return total >= 1;
+    case 'UNDER_0_5': return total < 1;
     case 'OVER_1_5': return total >= 2;
     case 'UNDER_1_5': return total < 2;
     case 'OVER_2_5': return total >= 3;
     case 'UNDER_2_5': return total < 3;
     case 'OVER_3_5': return total >= 4;
     case 'UNDER_3_5': return total < 4;
+    case 'OVER_4_5': return total >= 5;
+    case 'UNDER_4_5': return total < 5;
     case 'BTTS_YES': return homeGoals > 0 && awayGoals > 0;
     case 'BTTS_NO': return homeGoals === 0 || awayGoals === 0;
     default: return null;
@@ -643,7 +729,7 @@ function findTicketMarket(ticket) {
   }) || null;
 }
 function learningTeamKey(name) {
-  return normalizeOddsText(name).replace(/\\b(fc|cf|afc|sc|club|football club)\\b/g, ' ').replace(/\\s+/g, ' ').trim();
+  return normalizeOddsText(name).replace(/\b(fc|cf|afc|sc|club|football club)\b/g, ' ').replace(/\s+/g, ' ').trim();
 }
 async function recordLearningFromSettledTicket(ticket, market, homeGoals, awayGoals, won) {
   const confidence = Number(market.probability);
@@ -719,7 +805,8 @@ function applyLearningToMarkets(markets, learning) {
       // Calibration prudente : correction plafonnée à +/- 2 points, uniquement après 8 résultats.
       adjustment += Math.max(-2, Math.min(2, (hitRate-avgConfidence)*0.10));
     }
-    return { ...m, probability: Number(Math.max(0, Math.min(100, m.probability+adjustment)).toFixed(1)),
+    const ownProbability = Number(Math.max(0, Math.min(100, Number(m.ownProbability ?? m.probability)+adjustment)).toFixed(2));
+    return { ...m, ownProbability, probability: ownProbability,
       learningAdjustment: Number(adjustment.toFixed(1)) };
   });
 }
@@ -730,7 +817,7 @@ async function settleAutomaticTickets() {
   try {
     // Attendre 150 minutes après le coup d'envoi pour éviter de traiter un match encore en cours.
     const pending = await pool.query(`
-      SELECT id, source_fixture_id, prediction, markets
+      SELECT id, source_fixture_id, home, away, league, prediction, markets
       FROM tickets
       WHERE result_status='pending'
         AND source_fixture_id IS NOT NULL
@@ -811,11 +898,6 @@ async function runAutomaticPredictionEngine() {
     for (const item of upcoming.filter(x => !known.has(String(x.fixture.id))).slice(0, 4)) {
       analyzed++;
       const fixtureId = String(item.fixture.id);
-      let forecast = null, fetchReason = '';
-      try {
-        const predictions = await apiFootball(`/predictions?fixture=${encodeURIComponent(fixtureId)}`);
-        forecast = predictions[0]?.predictions || null;
-      } catch (e) { fetchReason = e.message; }
       let homeForm = null, awayForm = null, formNote = 'Forme récente non vérifiée.';
       try {
         [homeForm, awayForm] = await Promise.all([
@@ -826,7 +908,7 @@ async function runAutomaticPredictionEngine() {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
         formNote = 'Les statistiques de forme récente n’ont pas pu être récupérées pour ce match.';
       }
-      let rawMarkets = buildMarketCandidates(forecast, homeForm, awayForm, item.teams.home.name, item.teams.away.name);
+      let rawMarkets = buildMarketCandidates(homeForm, awayForm, item.teams.home.name, item.teams.away.name);
       let learningContext = { home: null, away: null, markets: [] };
       try {
         learningContext = await getLearningContext(item.teams.home.name, item.teams.away.name, item.league?.name || 'Football');
@@ -855,14 +937,13 @@ async function runAutomaticPredictionEngine() {
         console.warn(`Cotes API-FOOTBALL indisponibles pour fixture ${fixtureId}:`, oddsFetchError.message);
       }
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
-      const hasProviderProbability = markets.some(m => ['1','N','2','1X','X2','12'].includes(m.market));
-      const best = hasProviderProbability ? (markets[0] || null) : null;
+      const best = markets[0] || null;
       const confidence = best ? Number(best.probability.toFixed(1)) : null;
       const marketSummary = markets.length
-        ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% • cote ${m.odds.toFixed(2)} (${m.bookmaker})`).join(' • ')
+        ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% final = ${Number(m.ownProbability).toFixed(1)}% moteur × 80% + ${Number(m.oddsProbability).toFixed(1)}% bookmaker × 20% • cote ${m.odds.toFixed(2)} (${m.bookmaker})`).join(' • ')
         : 'Aucun marché ne dispose d’une probabilité exploitable.';
-      const reason = fetchReason || (!markets.length ? (oddsError ? `Cotes indisponibles : ${oddsError}. Aucun marché n’est retenu sans cote vérifiée d’au moins 1,20.` : 'Aucun marché ne possède une cote vérifiée d’au moins 1,20.') : (!best ? 'Aucune probabilité fournisseur exploitable parmi les marchés avec cote admissible.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible après comparaison des probabilités et vérification de la cote minimale de 1,20.'));
-      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Les probabilités 1/N/2 et doubles chances proviennent du modèle de prévision; les marchés de buts et les deux équipes marquent sont des fréquences descriptives des cinq derniers matchs, pas des probabilités garanties. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
+      const reason = !markets.length ? (oddsError ? `Cotes ou statistiques indisponibles : ${oddsError}. Aucun marché n’est retenu sans données indépendantes suffisantes et cote vérifiée d’au moins 1,20.` : 'Données sportives ou cotes insuffisantes : aucun marché n’est retenu.') : (!best ? 'Aucun marché ne possède une probabilité indépendante et une cote vérifiée admissible.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible : 80% modèle indépendant et 20% probabilité implicite bookmaker, cote réelle au moins égale à 1,20.');
+      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Toutes les probabilités sont calculées selon la même règle : 80% du modèle indépendant DICTATEUR PRONOS (forme et buts marqués/encaissés, modèle de Poisson) et 20% de la probabilité implicite bookmaker normalisée pour retirer sa marge lorsque les issues correspondantes sont disponibles. Les cotes servent uniquement de complément, jamais de source principale. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
       if (best && confidence >= 58) {
         const premium = confidence >= 70;
         const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
