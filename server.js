@@ -160,6 +160,45 @@ async function initDatabase() {
       credits_reserved INTEGER NOT NULL DEFAULT 0 CHECK (credits_reserved >= 0),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    -- Mémoire d'apprentissage : données ajoutées sans toucher aux comptes/tickets existants.
+    CREATE TABLE IF NOT EXISTS learning_predictions (
+      id BIGSERIAL PRIMARY KEY,
+      ticket_id BIGINT UNIQUE NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+      fixture_id TEXT,
+      home TEXT NOT NULL,
+      away TEXT NOT NULL,
+      league TEXT NOT NULL,
+      market TEXT NOT NULL,
+      confidence NUMERIC(5,2),
+      odds NUMERIC(8,3),
+      outcome TEXT NOT NULL CHECK(outcome IN ('won','lost')),
+      home_goals INTEGER NOT NULL,
+      away_goals INTEGER NOT NULL,
+      learned_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS team_learning_profiles (
+      team_key TEXT NOT NULL,
+      team_name TEXT NOT NULL,
+      league TEXT NOT NULL,
+      played INTEGER NOT NULL DEFAULT 0,
+      wins INTEGER NOT NULL DEFAULT 0,
+      draws INTEGER NOT NULL DEFAULT 0,
+      losses INTEGER NOT NULL DEFAULT 0,
+      goals_for INTEGER NOT NULL DEFAULT 0,
+      goals_against INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(team_key, league)
+    );
+    CREATE TABLE IF NOT EXISTS market_learning_stats (
+      league TEXT NOT NULL,
+      market TEXT NOT NULL,
+      predictions INTEGER NOT NULL DEFAULT 0,
+      wins INTEGER NOT NULL DEFAULT 0,
+      confidence_sum NUMERIC(12,2) NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(league, market)
+    );
+    CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -603,6 +642,87 @@ function findTicketMarket(ticket) {
     return label && (prediction === label || prediction.startsWith(label + ' ') || label.startsWith(prediction));
   }) || null;
 }
+function learningTeamKey(name) {
+  return normalizeOddsText(name).replace(/\\b(fc|cf|afc|sc|club|football club)\\b/g, ' ').replace(/\\s+/g, ' ').trim();
+}
+async function recordLearningFromSettledTicket(ticket, market, homeGoals, awayGoals, won) {
+  const confidence = Number(market.probability);
+  const odds = Number(market.odds);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const inserted = await client.query(
+      `INSERT INTO learning_predictions(ticket_id,fixture_id,home,away,league,market,confidence,odds,outcome,home_goals,away_goals)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(ticket_id) DO NOTHING RETURNING id`,
+      [ticket.id, ticket.source_fixture_id, ticket.home, ticket.away, ticket.league, market.market,
+       Number.isFinite(confidence) ? confidence : null, Number.isFinite(odds) ? odds : null,
+       won ? 'won' : 'lost', homeGoals, awayGoals]
+    );
+    if (!inserted.rowCount) { await client.query('COMMIT'); return; }
+    const teams = [
+      { name: ticket.home, gf: homeGoals, ga: awayGoals },
+      { name: ticket.away, gf: awayGoals, ga: homeGoals }
+    ];
+    for (const team of teams) {
+      const key = learningTeamKey(team.name);
+      if (!key) continue;
+      const result = team.gf > team.ga ? 'wins' : team.gf === team.ga ? 'draws' : 'losses';
+      await client.query(
+        `INSERT INTO team_learning_profiles(team_key,team_name,league,played,${result},goals_for,goals_against)
+         VALUES($1,$2,$3,1,1,$4,$5)
+         ON CONFLICT(team_key,league) DO UPDATE SET
+           team_name=EXCLUDED.team_name, played=team_learning_profiles.played+1,
+           wins=team_learning_profiles.wins+EXCLUDED.wins,
+           draws=team_learning_profiles.draws+EXCLUDED.draws,
+           losses=team_learning_profiles.losses+EXCLUDED.losses,
+           goals_for=team_learning_profiles.goals_for+EXCLUDED.goals_for,
+           goals_against=team_learning_profiles.goals_against+EXCLUDED.goals_against,
+           updated_at=NOW()`,
+        [key, team.name, ticket.league, team.gf, team.ga]
+      );
+    }
+    await client.query(
+      `INSERT INTO market_learning_stats(league,market,predictions,wins,confidence_sum)
+       VALUES($1,$2,1,$3,$4)
+       ON CONFLICT(league,market) DO UPDATE SET predictions=market_learning_stats.predictions+1,
+         wins=market_learning_stats.wins+EXCLUDED.wins,
+         confidence_sum=market_learning_stats.confidence_sum+EXCLUDED.confidence_sum,updated_at=NOW()`,
+      [ticket.league, market.market, won ? 1 : 0, Number.isFinite(confidence) ? confidence : 0]
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+}
+async function getLearningContext(homeName, awayName, league) {
+  const [home, away, marketStats] = await Promise.all([
+    pool.query('SELECT * FROM team_learning_profiles WHERE team_key=$1 AND league=$2', [learningTeamKey(homeName), league]),
+    pool.query('SELECT * FROM team_learning_profiles WHERE team_key=$1 AND league=$2', [learningTeamKey(awayName), league]),
+    pool.query('SELECT market,predictions,wins,confidence_sum FROM market_learning_stats WHERE league=$1', [league])
+  ]);
+  return { home: home.rows[0] || null, away: away.rows[0] || null, markets: marketStats.rows };
+}
+function applyLearningToMarkets(markets, learning) {
+  const teamRate = row => row && Number(row.played) >= 3
+    ? (Number(row.wins) + Number(row.draws) * 0.5) / Number(row.played) : null;
+  const h = teamRate(learning.home), a = teamRate(learning.away);
+  const teamAdjustment = h !== null && a !== null ? Math.max(-3, Math.min(3, (h-a)*6)) : 0;
+  return markets.map(m => {
+    let adjustment = 0;
+    if (m.market === '1') adjustment += teamAdjustment;
+    if (m.market === '2') adjustment -= teamAdjustment;
+    const history = learning.markets.find(x => x.market === m.market && Number(x.predictions) >= 8);
+    if (history) {
+      const hitRate = Number(history.wins) / Number(history.predictions) * 100;
+      const avgConfidence = Number(history.confidence_sum) / Number(history.predictions);
+      // Calibration prudente : correction plafonnée à +/- 2 points, uniquement après 8 résultats.
+      adjustment += Math.max(-2, Math.min(2, (hitRate-avgConfidence)*0.10));
+    }
+    return { ...m, probability: Number(Math.max(0, Math.min(100, m.probability+adjustment)).toFixed(1)),
+      learningAdjustment: Number(adjustment.toFixed(1)) };
+  });
+}
 async function settleAutomaticTickets() {
   if (autoSettlementRunning || !process.env.API_FOOTBALL_KEY) return { checked: 0, settled: 0 };
   autoSettlementRunning = true;
@@ -654,7 +774,10 @@ async function settleAutomaticTickets() {
           `UPDATE tickets SET result_status=$1 WHERE id=$2 AND result_status='pending'`,
           [won ? 'won' : 'lost', ticket.id]
         );
-        if (update.rowCount) settled++;
+        if (update.rowCount) {
+          settled++;
+          await recordLearningFromSettledTicket(ticket, market, homeGoals, awayGoals, won);
+        }
       }
     }
     if (checked || settled) console.log(`Règlement automatique : ${settled} ticket(s) réglé(s), ${checked} vérifié(s).`);
@@ -703,7 +826,14 @@ async function runAutomaticPredictionEngine() {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
         formNote = 'Les statistiques de forme récente n’ont pas pu être récupérées pour ce match.';
       }
-      const rawMarkets = buildMarketCandidates(forecast, homeForm, awayForm, item.teams.home.name, item.teams.away.name);
+      let rawMarkets = buildMarketCandidates(forecast, homeForm, awayForm, item.teams.home.name, item.teams.away.name);
+      let learningContext = { home: null, away: null, markets: [] };
+      try {
+        learningContext = await getLearningContext(item.teams.home.name, item.teams.away.name, item.league?.name || 'Football');
+        rawMarkets = applyLearningToMarkets(rawMarkets, learningContext);
+      } catch (learningError) {
+        console.warn(`Mémoire d’apprentissage indisponible pour fixture ${fixtureId}:`, learningError.message);
+      }
       let oddsRows = [];
       let oddsError = '';
       if (process.env.THE_ODDS_API_KEY) {
@@ -732,7 +862,7 @@ async function runAutomaticPredictionEngine() {
         ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% • cote ${m.odds.toFixed(2)} (${m.bookmaker})`).join(' • ')
         : 'Aucun marché ne dispose d’une probabilité exploitable.';
       const reason = fetchReason || (!markets.length ? (oddsError ? `Cotes indisponibles : ${oddsError}. Aucun marché n’est retenu sans cote vérifiée d’au moins 1,20.` : 'Aucun marché ne possède une cote vérifiée d’au moins 1,20.') : (!best ? 'Aucune probabilité fournisseur exploitable parmi les marchés avec cote admissible.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible après comparaison des probabilités et vérification de la cote minimale de 1,20.'));
-      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Les probabilités 1/N/2 et doubles chances proviennent du modèle de prévision; les marchés de buts et les deux équipes marquent sont des fréquences descriptives des cinq derniers matchs, pas des probabilités garanties. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Échantillon limité : interpréter avec prudence.`;
+      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Les probabilités 1/N/2 et doubles chances proviennent du modèle de prévision; les marchés de buts et les deux équipes marquent sont des fréquences descriptives des cinq derniers matchs, pas des probabilités garanties. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
       if (best && confidence >= 58) {
         const premium = confidence >= 70;
         const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
@@ -755,6 +885,24 @@ async function runAutomaticPredictionEngine() {
     return {ok:false,error:error.message,published,queued};
   } finally { autoEngineState.running=false; }
 }
+app.get('/api/admin/learning', admin, async (req,res)=>{
+  try {
+    const [summary, markets, teams, recent] = await Promise.all([
+      pool.query(`SELECT COUNT(*)::int AS predictions, COUNT(*) FILTER(WHERE outcome='won')::int AS wins,
+        COUNT(*) FILTER(WHERE outcome='lost')::int AS losses,
+        ROUND(100.0*COUNT(*) FILTER(WHERE outcome='won')/NULLIF(COUNT(*),0),1) AS hit_rate
+        FROM learning_predictions`),
+      pool.query(`SELECT league,market,predictions,wins,ROUND(100.0*wins/NULLIF(predictions,0),1) AS hit_rate
+        FROM market_learning_stats ORDER BY predictions DESC,league LIMIT 30`),
+      pool.query(`SELECT team_name,league,played,wins,draws,losses,goals_for,goals_against,
+        ROUND(100.0*wins/NULLIF(played,0),1) AS win_rate FROM team_learning_profiles
+        ORDER BY updated_at DESC LIMIT 30`),
+      pool.query(`SELECT home,away,league,market,confidence,odds,outcome,home_goals,away_goals,learned_at
+        FROM learning_predictions ORDER BY learned_at DESC LIMIT 20`)
+    ]);
+    res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows});
+  } catch(error) { console.error('Tableau apprentissage:',error); res.status(500).json({error:'Impossible de charger la mémoire du moteur.'}); }
+});
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
     const counts=await pool.query("SELECT COUNT(*) FILTER(WHERE status='pending')::int AS pending, COUNT(*) FILTER(WHERE status='approved')::int AS approved, COUNT(*) FILTER(WHERE status='rejected')::int AS rejected FROM auto_prediction_reviews");
