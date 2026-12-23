@@ -1,18 +1,35 @@
-DICTATEUR PRONOS — MISE À JOUR DE L’ESPACE ADMINISTRATEUR
+DICTATEUR PRONOS — MISE À JOUR ADMIN CONTROL ROOM
 
-- Gestion des résultats des tickets : EN ATTENTE, VALIDÉ et PERDU.
-- Tableau de bord enrichi : membres, paiements en attente, tickets actifs, validés, perdus, à traiter et archivés.
-- Archivage réversible des tickets : archiver retire un ticket de la liste active sans le supprimer de la base.
-- Historique public des tickets terminés et archivés.
-- Espace administrateur : liste des tickets archivés avec possibilité de les restaurer.
-- Attribution manuelle des crédits et du Premium par e-mail conservée.
-- Demandes de paiement toujours contrôlées manuellement : aucune attribution automatique après approbation.
-- Authentification et inscription sans vérification Brevo, comme convenu pour stabiliser le site d’abord.
-- Prix du crédit : 200 FCFA.
+1. TABLEAU DE BORD
+- Interface administrateur indépendante, style sombre premium et navigation rapide.
+- Indicateurs : membres, revenus des paiements approuvés, nouveaux inscrits sur 7 jours, messages non lus.
+- Statistiques des pronostics : validés, perdus, en attente et taux de réussite sur les tickets terminés.
+- Conservation des statistiques et outils déjà présents : tickets actifs/archivés, paiements, utilisateurs.
 
-IMPORTANT AVANT DÉPLOIEMENT
-- Garder la même base PostgreSQL et la même variable DATABASE_URL déjà configurée sur Render.
-- Ne pas supprimer ni recréer la base de données.
-- Ne pas modifier ADMIN_EMAIL, ADMIN_PASSWORD, SESSION_SECRET ou WHATSAPP_NUMBER si les valeurs actuelles fonctionnent.
-- Remplacer uniquement les fichiers du projet par ceux de cette archive, puis laisser Render redéployer.
-- Faire une copie de sauvegarde du dépôt avant le remplacement.
+2. CENTRE DE COMMUNICATION
+- Publication de communiqués visibles sur le site public.
+- Trois niveaux : normal, important, urgent.
+- Suppression d'un communiqué depuis l'administration.
+- Envoi d'un message privé à un membre à partir de son adresse e-mail.
+- Champ destinataire vide = envoi du message à tous les comptes membres.
+- Les membres retrouvent les messages dans « Mon compte » et peuvent les marquer comme lus.
+- Les messages sont stockés dans PostgreSQL ; cette fonction n'envoie pas de courrier électronique.
+
+3. BASE DE DONNÉES ET SÉCURITÉ
+- Ajout non destructif des tables announcements et user_messages au démarrage.
+- Accès aux routes d'administration protégé par le contrôle administrateur existant.
+- Les tables users, tickets, payments et unlocks ne sont pas supprimées ou recréées.
+- Brevo reste hors de cette version.
+
+4. AVANT DÉPLOIEMENT
+- Sauvegarder le dépôt GitHub.
+- Remplacer les fichiers par ceux de l'archive.
+- Conserver strictement la base PostgreSQL et la variable DATABASE_URL actuelle.
+- Ne pas changer les variables Render déjà fonctionnelles.
+- Après déploiement, vérifier : connexion admin, création d'un communiqué, affichage public, message privé vers un compte test, message collectif seulement si souhaité.
+
+5. LIMITES À CONNAÎTRE
+- Les communiqués sont publics et ne doivent contenir aucune information privée.
+- Les messages privés sont consultables dans l'espace membre, pas par e-mail.
+- « Revenus validés » correspond à la somme des demandes de paiement dont le statut est approved. L'approbation et l'attribution des crédits/Premium restent deux actions manuelles distinctes.
+- Les indicateurs et graphiques sont calculés à partir des données actuellement enregistrées ; aucune donnée historique manquante n'est reconstituée.

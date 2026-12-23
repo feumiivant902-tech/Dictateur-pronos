@@ -97,6 +97,16 @@ async function initDatabase() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (user_id, ticket_id)
     );
+    CREATE TABLE IF NOT EXISTS announcements (
+      id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+      priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal','important','urgent')),
+      is_published BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS user_messages (
+      id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      subject TEXT NOT NULL, body TEXT NOT NULL, read_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     ALTER TABLE users ADD COLUMN IF NOT EXISTS premium_until TIMESTAMPTZ;
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS result_status TEXT NOT NULL DEFAULT 'pending';
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS is_montante BOOLEAN NOT NULL DEFAULT FALSE;
@@ -201,6 +211,19 @@ app.get('/api/me', async (req, res) => {
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger le compte.' }); }
 });
 
+app.get('/api/announcements', async (req, res) => {
+  try { const r = await pool.query("SELECT id,title,body,priority,created_at FROM announcements WHERE is_published=TRUE ORDER BY id DESC LIMIT 10"); res.json({ announcements: r.rows }); }
+  catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les communiqués.' }); }
+});
+app.get('/api/messages', user, async (req, res) => {
+  try { const r = await pool.query('SELECT id,subject,body,read_at,created_at FROM user_messages WHERE user_id=$1 ORDER BY id DESC LIMIT 100', [req.session.user.id]); res.json({ messages: r.rows }); }
+  catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger vos messages.' }); }
+});
+app.post('/api/messages/:id/read', user, async (req, res) => {
+  try { await pool.query('UPDATE user_messages SET read_at=NOW() WHERE id=$1 AND user_id=$2', [Number(req.params.id), req.session.user.id]); res.json({ ok: true }); }
+  catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de mettre à jour le message.' }); }
+});
+
 app.get('/api/history', async (req, res) => {
   try {
     const r = await pool.query("SELECT id,home,away,league,kickoff,is_premium,is_montante,result_status,status FROM tickets WHERE status='archived' OR result_status IN ('won','lost') ORDER BY id DESC LIMIT 300");
@@ -269,6 +292,41 @@ app.get('/api/admin/summary', admin, async (req, res) => {
     ]);
     res.json({ users: users.rows[0].n, pending: pending.rows[0].n, tickets: tickets.rows[0].n, payments: payments.rows, results: results.rows[0], archived: archived.rows[0].n });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger le tableau de bord.' }); }
+});
+
+app.get('/api/admin/communications', admin, async (req, res) => {
+  try {
+    const [announcements, messages, unread, totalUsers, revenue, newUsers] = await Promise.all([
+      pool.query('SELECT id,title,body,priority,is_published,created_at FROM announcements ORDER BY id DESC LIMIT 50'),
+      pool.query('SELECT m.id,m.subject,m.body,m.created_at,u.name AS user_name,u.email AS user_email FROM user_messages m JOIN users u ON u.id=m.user_id ORDER BY m.id DESC LIMIT 50'),
+      pool.query('SELECT COUNT(*)::int AS n FROM user_messages WHERE read_at IS NULL'),
+      pool.query('SELECT COUNT(*)::int AS n FROM users WHERE is_admin=FALSE'),
+      pool.query("SELECT COALESCE(SUM(amount),0)::int AS n FROM payments WHERE status='approved'"),
+      pool.query("SELECT COUNT(*)::int AS n FROM users WHERE is_admin=FALSE AND created_at >= NOW()-INTERVAL '7 days'")
+    ]);
+    res.json({ announcements:announcements.rows, messages:messages.rows, unread:unread.rows[0].n, totalUsers:totalUsers.rows[0].n, revenue:revenue.rows[0].n, newUsers7d:newUsers.rows[0].n });
+  } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger le centre de communication.' }); }
+});
+app.post('/api/admin/announcements', admin, async (req, res) => {
+  try {
+    const title=String(req.body.title||'').trim().slice(0,120), body=String(req.body.body||'').trim().slice(0,5000), priority=req.body.priority;
+    if (!title || !body || !['normal','important','urgent'].includes(priority)) return res.status(400).json({ error:'Titre, contenu et priorité valides obligatoires.' });
+    const r=await pool.query('INSERT INTO announcements(title,body,priority) VALUES($1,$2,$3) RETURNING id',[title,body,priority]);
+    res.json({ok:true,id:Number(r.rows[0].id)});
+  } catch(error){console.error(error);res.status(500).json({error:'Impossible de publier le communiqué.'});}
+});
+app.delete('/api/admin/announcements/:id', admin, async (req,res)=>{
+  try{await pool.query('DELETE FROM announcements WHERE id=$1',[Number(req.params.id)]);res.json({ok:true});}
+  catch(error){console.error(error);res.status(500).json({error:'Impossible de supprimer le communiqué.'});}
+});
+app.post('/api/admin/messages', admin, async (req,res)=>{
+  try{
+    const email=String(req.body.email||'').trim().toLowerCase(), subject=String(req.body.subject||'').trim().slice(0,120), body=String(req.body.body||'').trim().slice(0,5000);
+    if(!subject||!body)return res.status(400).json({error:'Objet et message obligatoires.'});
+    let result;
+    if(email){result=await pool.query('SELECT id FROM users WHERE email=$1 AND is_admin=FALSE',[email]);if(!result.rowCount)return res.status(404).json({error:'Aucun membre trouvé avec cet e-mail.'});await pool.query('INSERT INTO user_messages(user_id,subject,body) VALUES($1,$2,$3)',[result.rows[0].id,subject,body]);res.json({ok:true,sent:1});}
+    else{result=await pool.query('INSERT INTO user_messages(user_id,subject,body) SELECT id,$1,$2 FROM users WHERE is_admin=FALSE RETURNING id',[subject,body]);res.json({ok:true,sent:result.rowCount});}
+  }catch(error){console.error(error);res.status(500).json({error:'Impossible d’envoyer le message.'});}
 });
 
 app.post('/api/admin/tickets', admin, async (req, res) => {

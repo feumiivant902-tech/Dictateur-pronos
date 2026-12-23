@@ -1,28 +1,30 @@
-DICTATEUR PRONOS — MIGRATION POSTGRESQL (PRISMA POSTGRES)
+DICTATEUR PRONOS — VERSION ADMIN CONTROL ROOM
 
 FICHIERS
-- server.js : serveur migré vers PostgreSQL.
-- package.json : dépendances PostgreSQL et stockage des sessions.
-- index.html : interface conservée sans modification.
+- index.html : interface publique et nouveau centre de contrôle administrateur.
+- server.js : API, sécurité des accès et tables PostgreSQL.
+- package.json : dépendances du serveur.
+- NOTES-MODIFICATIONS.txt : détail des nouveautés et consignes de déploiement.
 
-AVANT TOUT DÉPLOIEMENT
-1. Faire une copie de sécurité des fichiers actuellement déployés.
-2. Dans Render > votre service > Environment, ajouter DATABASE_URL avec la chaîne de connexion Prisma Postgres (ne jamais la publier).
-3. Ajouter/contrôler ADMIN_EMAIL, ADMIN_PASSWORD et SESSION_SECRET dans Render.
-   - ADMIN_EMAIL : adresse de l'administrateur.
-   - ADMIN_PASSWORD : mot de passe administrateur choisi par vous, conservé secret.
-   - SESSION_SECRET : longue valeur aléatoire secrète.
-4. Garder les autres variables utiles déjà configurées (WHATSAPP_NUMBER, CREDIT_PRICE_XAF, etc.).
-5. Déployer seulement après vérification des variables et du code.
+NOUVEAUTÉS ADMINISTRATEUR
+- Tableau de bord visuel avec membres, revenus issus des paiements validés, nouveaux inscrits sur 7 jours et messages non lus.
+- Statistiques des tickets : validés, perdus, en attente et taux de réussite des tickets terminés.
+- Centre de communication : publication de communiqués publics avec priorité normale, importante ou urgente.
+- Messages privés à un membre par e-mail ou messages collectifs à tous les membres.
+- Boîte de réception dans l'espace personnel des membres, avec possibilité de marquer un message comme lu.
+- Historique des communiqués et des derniers messages envoyés.
+
+DÉPLOIEMENT
+1. Faire une sauvegarde du dépôt GitHub avant remplacement.
+2. Remplacer les fichiers du projet par les fichiers de cette archive.
+3. Ne pas modifier les variables Render existantes.
+4. Conserver impérativement la même base PostgreSQL et la même DATABASE_URL.
+5. Laisser Render redéployer, puis tester d'abord la connexion administrateur, la publication d'un communiqué et un message envoyé à un compte test.
 
 IMPORTANT
-- Ne mettez jamais DATABASE_URL ou les mots de passe dans index.html ni dans un dépôt public.
-- La nouvelle base démarre avec des tables vides. Les anciens comptes/pronostics disparus du stockage SQLite ne sont pas automatiquement restaurés.
-- Si une ancienne copie du fichier data/dictateur.db existe, ne la supprimez pas : une migration de données peut être étudiée séparément.
-- Les sessions de connexion sont désormais stockées dans PostgreSQL.
-- Le serveur crée les tables nécessaires au premier démarrage.
-- La version actuelle garde les fonctionnalités existantes et n'importe pas automatiquement les données SQLite.
-- Le forfait gratuit Prisma Postgres ne doit pas être considéré comme une sauvegarde : exportez régulièrement les données et gardez une copie indépendante.
-- Le tarif de crédit affiché dans index.html est actuellement 200 FCFA ; Dans Render > Environment, réglez CREDIT_PRICE_XAF sur 200 pour que le montant enregistré corresponde au prix affiché.
-
-NE PAS DÉPLOYER AVANT D'AVOIR AJOUTÉ DATABASE_URL ET VÉRIFIÉ LES VARIABLES RENDER.
+- Les tables announcements et user_messages sont créées automatiquement si elles n'existent pas. Les tables et données existantes ne sont pas supprimées.
+- Ne pas supprimer/recréer la base PostgreSQL.
+- Ne pas modifier ADMIN_EMAIL, ADMIN_PASSWORD, SESSION_SECRET, DATABASE_URL ou WHATSAPP_NUMBER si le site fonctionne déjà.
+- Brevo / vérification e-mail reste volontairement non activé.
+- Les paiements restent traités manuellement. La statistique de revenus additionne uniquement les demandes dont le statut est approuvé ; elle ne constitue pas un relevé comptable.
+- Les communiqués sont visibles publiquement sur le site. Les messages privés apparaissent dans le compte du destinataire après connexion ; aucun e-mail externe n'est envoyé.
