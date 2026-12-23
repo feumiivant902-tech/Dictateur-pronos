@@ -482,8 +482,10 @@ async function getOddsApiRowsForFixture(fixture) {
   if (!sportKey) return [];
   let events = oddsApiEventsCache.get(sportKey);
   if (!events || events.expiresAt <= Date.now()) {
-    const from = new Date(Date.now()-2*60*60*1000).toISOString();
-    const to = new Date(Date.now()+8*24*60*60*1000).toISOString();
+    // The Odds API attend un timestamp UTC sans millisecondes : YYYY-MM-DDTHH:MM:SSZ.
+    const oddsApiUtcTimestamp = date => date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const from = oddsApiUtcTimestamp(new Date(Date.now()-2*60*60*1000));
+    const to = oddsApiUtcTimestamp(new Date(Date.now()+8*24*60*60*1000));
     const qs = new URLSearchParams({ commenceTimeFrom: from, commenceTimeTo: to, dateFormat: 'iso' });
     const data = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events?${qs}`);
     events = { data: Array.isArray(data) ? data : [], expiresAt: Date.now()+20*60*1000 };

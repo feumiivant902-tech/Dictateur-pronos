@@ -1,40 +1,15 @@
-DICTATEUR PRONOS — INTÉGRATION THE ODDS API + API-FOOTBALL
+DICTATEUR PRONOS — correction du format de date The Odds API
 
-FICHIERS
-- server.js : connexion à The Odds API pour comparer les cotes de plusieurs bookmakers, avec API-FOOTBALL comme source complémentaire.
-- index.html : affichage de la cote et du bookmaker sur les marchés.
-
-FONCTIONNEMENT
-- The Odds API est interrogée côté serveur uniquement. La clé secrète n'est jamais envoyée au navigateur.
-- Les événements sont recherchés par compétition, équipes et heure du match.
-- Les marchés demandés à The Odds API sont : h2h (1/N/2), totals (plus/moins de buts) et btts (les deux équipes marquent).
-- API-FOOTBALL reste une source complémentaire pour les marchés et rencontres non couverts par The Odds API.
-- Pour chaque marché, le moteur compare les cotes réellement disponibles et conserve la meilleure cote ainsi que le bookmaker et la source.
-- Toute cote inférieure à 1,20 est écartée. Aucune cote n'est inventée.
-- La probabilité du pronostic reste distincte de la cote. Les probabilités des marchés buts/BTTS issues de la forme récente sont des fréquences indicatives, pas des garanties.
-
-PROTECTION DU QUOTA GRATUIT
-- The Odds API offre actuellement 500 crédits mensuels sur son plan Starter gratuit.
-- Les endpoints /sports et /events ne consomment pas de crédits.
-- Les demandes de cotes sont limitées par un budget local de sécurité de 450 crédits par mois, avec une réserve de 50 crédits.
-- Une demande de cotes événementielle peut consommer jusqu'à 3 crédits (h2h, totals, btts) pour une région. Le coût réel est réconcilié à partir de l'en-tête fourni par l'API.
-- Si le budget de sécurité est atteint, le système continue à utiliser API-FOOTBALL si ses cotes sont disponibles. Sinon, le marché est écarté.
-- La région par défaut est EU. Une autre région peut être définie avec THE_ODDS_API_REGION dans Render, mais ne la modifiez pas pour le moment.
-
-VARIABLES RENDER
-- THE_ODDS_API_KEY : la clé The Odds API déjà ajoutée par l'administrateur.
-- API_FOOTBALL_KEY : conserver la clé existante.
-- DATABASE_URL, SESSION_SECRET et les autres variables existantes : ne pas modifier.
+La correction retire les millisecondes des paramètres commenceTimeFrom et commenceTimeTo.
+Le format envoyé est désormais YYYY-MM-DDTHH:MM:SSZ, comme demandé par l’API.
 
 INSTALLATION
-1. Décompresser l'archive.
-2. Remplacer server.js et index.html dans le dépôt GitHub par ceux de cette archive.
-3. Enregistrer/Commit les deux fichiers.
-4. Attendre la fin du déploiement Render.
-5. Vérifier les logs Render et tester le moteur.
+1. Remplace uniquement server.js dans ton dépôt GitHub par celui de ce ZIP.
+2. Ne modifie pas index.html, package.json ni les variables Render.
+3. Fais Commit changes et attends le redéploiement Render.
+4. Vérifie les nouveaux logs pour confirmer que INVALID_COMMENCE_TIME ne revient plus.
 
 IMPORTANT
-- Ne publiez jamais THE_ODDS_API_KEY dans GitHub, dans index.html, ni dans un message public.
-- Ne modifiez pas package.json : aucun nouveau package n'est requis.
-- Cette mise à jour ajoute une table de suivi de quota sans supprimer ni réinitialiser les données utilisateurs.
-- La disponibilité des bookmakers et marchés dépend de la compétition et de la couverture de The Odds API.
+- Ne partage jamais THE_ODDS_API_KEY.
+- Cette modification ne supprime ni ne réinitialise aucune table ou donnée utilisateur.
+- L’avertissement API-FOOTBALL concernant l’accès aux saisons du forfait gratuit est distinct.
