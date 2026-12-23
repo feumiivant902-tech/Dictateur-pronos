@@ -1,27 +1,17 @@
-DICTATEUR PRONOS - SELECTION INTELLIGENTE D'UN MARCHE PAR MATCH
+DICTATEUR PRONOS — VERSION PRONOSTICS MANUELS + SCORES EN DIRECT
 
-Cette version conserve les marchés disponibles du moteur :
-- Résultat du match (1/N/2)
-- Double chance, uniquement si une cote correspondante est réellement disponible
-- Plus/moins de 0,5 ; 1,5 ; 2,5 ; 3,5 ; 4,5 buts
-- Les deux équipes marquent : oui/non
+Modifications :
+- Publication automatique des pronostics désactivée.
+- Les pronostics restent publiés manuellement depuis l’administration.
+- Le moteur automatique et sa file de validation ne sont plus affichés dans l’administration.
+- La page Matchs du jour affiche uniquement le football.
+- Les scores sont agrandis, avec une mise en évidence des rencontres en direct.
+- Actualisation des scores environ chaque minute (selon disponibilité du fournisseur).
+- Les fonctions comptes, crédits, abonnements, paiements manuels, historique, communications et publication manuelle sont conservées.
 
-Pour chaque rencontre, le moteur compare les marchés disposant d'une probabilité calculable et d'une cote réelle d'au moins 1,20, puis retient une seule sélection : le marché ayant la probabilité finale estimée la plus élevée.
-
-CALCUL DES PROBABILITES
-- 80 % : modèle indépendant DICTATEUR PRONOS (Poisson, buts marqués/encaissés récents et apprentissage prudent).
-- 20 % : probabilité bookmaker normalisée pour retirer la marge lorsque les issues correspondantes sont disponibles.
-- Les estimations issues d'un petit échantillon sont rapprochées prudemment de 50 % afin de réduire les probabilités artificiellement extrêmes.
-
-PUBLICATION
-- A partir de 58 % : publication automatique du meilleur marché retenu.
-- Sous 58 % : passage dans « A valider » pour décision de l'administrateur.
-- Cote minimale : 1,20.
-- Un seul marché est affiché comme choix principal sur les nouveaux pronostics publiés. Les autres marchés restent visibles dans l'analyse de l'administrateur pour comparaison.
-
-IMPORTANT
-- Ne supprimez pas la base PostgreSQL.
-- Ne supprimez pas les variables d'environnement Render.
-- Ne partagez jamais vos clés API.
-- Les pronostics déjà publiés et l'historique ne sont pas modifiés rétroactivement.
-- Le ZIP n'a pas été testé contre la base PostgreSQL de production. Vérifiez les logs Render après déploiement.
+IMPORTANT :
+- Remplacer les fichiers du projet avec ceux de ce ZIP.
+- Ne pas supprimer la base PostgreSQL.
+- Ne pas supprimer ni modifier les variables d’environnement Render.
+- Les anciens pronostics déjà enregistrés restent dans la base.
+- Les scores dépendent du flux ESPN ; une couverture complète de toutes les compétitions n’est pas garantie.

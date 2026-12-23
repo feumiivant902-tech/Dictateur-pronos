@@ -236,17 +236,12 @@ function parseEspnEvents(json, fallbackLeague = 'Football') {
 }
 
 app.get('/api/matches/today', async (req, res) => {
-  if (Date.now() < fixturesCache.expires) return res.json({ matches: fixturesCache.data, updatedAt: new Date().toISOString(), sources: ['ESPN'], sports: ['football','basketball','tennis'] });
+  if (Date.now() < fixturesCache.expires) return res.json({ matches: fixturesCache.data, updatedAt: new Date().toISOString(), sources: ['ESPN'], sports: ['football'] });
   try {
     const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
     const date = parts.find(p => p.type === 'year').value + parts.find(p => p.type === 'month').value + parts.find(p => p.type === 'day').value;
     const feeds = [
-      { url: `https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${date}`, label: 'Football international' },
-      { url: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${date}`, label: 'Basketball • NBA' },
-      { url: `https://site.api.espn.com/apis/site/v2/sports/basketball/wnba/scoreboard?dates=${date}`, label: 'Basketball • WNBA' },
-      { url: `https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard?dates=${date}`, label: 'Basketball • NCAA' },
-      { url: `https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard?dates=${date}`, label: 'Tennis • ATP' },
-      { url: `https://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard?dates=${date}`, label: 'Tennis • WTA' }
+      { url: `https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${date}`, label: 'Football international' }
     ];
     const responses = await Promise.allSettled(feeds.map(async feed => {
       const response = await fetch(feed.url, { headers: { 'User-Agent': 'DictateurPronos/1.1', 'Accept': 'application/json' }, signal: AbortSignal.timeout(8000) });
@@ -264,9 +259,9 @@ app.get('/api/matches/today', async (req, res) => {
     }
     const uniqueMatches = new Map();
     for (const match of matches) uniqueMatches.set(`${match.sport || 'football'}-${match.id}`, match);
-    matches = [...uniqueMatches.values()].sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0));
-    fixturesCache = { expires: Date.now() + 5 * 60 * 1000, data: matches };
-    res.json({ matches, updatedAt: new Date().toISOString(), sources: ['ESPN'], sports: ['football','basketball','tennis'], unavailableFeeds: feeds.filter((f,i) => responses[i].status === 'rejected').map(f => f.label) });
+    matches = [...uniqueMatches.values()].filter(m => m.sport === 'football').sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0));
+    fixturesCache = { expires: Date.now() + 60 * 1000, data: matches };
+    res.json({ matches, updatedAt: new Date().toISOString(), sources: ['ESPN'], sports: ['football'], unavailableFeeds: feeds.filter((f,i) => responses[i].status === 'rejected').map(f => f.label) });
   } catch (error) {
     console.error('Erreur récupération des calendriers multisports:', error.message);
     res.status(502).json({ error: 'Programme momentanément indisponible.' });
@@ -429,21 +424,14 @@ function buildMarketCandidates(homeForm, awayForm, homeName, awayName) {
     'BTTS_YES': 'Les deux équipes marquent — Oui', 'BTTS_NO': 'Les deux équipes marquent — Non'
   };
   const markets = [];
-  // Les formes reposent sur un petit échantillon (au maximum cinq matchs).
-  // On réduit donc prudemment les estimations extrêmes vers 50% avant
-  // d'appliquer la pondération fixe 80/20 avec le bookmaker.
-  const sampleSize = Math.min(homeForm.played, awayForm.played);
-  const sampleReliability = Math.min(0.75, sampleSize / (sampleSize + 3));
   const add = (market, label) => {
-    const rawProbability = model.probabilities[market];
-    if (!Number.isFinite(rawProbability)) return;
-    const probability = 50 + (rawProbability - 50) * sampleReliability;
+    const probability = model.probabilities[market];
+    if (!Number.isFinite(probability)) return;
     markets.push({
       market, label: label || `${market.startsWith('OVER_') ? 'Plus de' : 'Moins de'} ${market.slice(-3).replace('_','.') } buts`,
       probability: Number(probability.toFixed(2)), ownProbability: Number(probability.toFixed(2)),
-      rawModelProbability: Number(rawProbability.toFixed(2)), sampleSize, sampleReliability: Number(sampleReliability.toFixed(3)),
       source: 'Modèle indépendant DICTATEUR PRONOS',
-      explanation: `Estimation Poisson issue des buts marqués et encaissés récents. Estimation prudente : ${sampleSize} matchs disponibles par équipe, fiabilité de l'échantillon ${Math.round(sampleReliability*100)}%, les valeurs extrêmes sont rapprochées de 50% pour limiter la surconfiance.`
+      explanation: 'Estimation indépendante issue des moyennes de buts marqués et encaissés sur les derniers matchs, via un modèle statistique de Poisson.'
     });
   };
   ['1','N','2','1X','X2','12'].forEach(m => add(m, labels[m]));
@@ -887,6 +875,8 @@ function formText(form) {
 }
 
 async function runAutomaticPredictionEngine() {
+  autoEngineState.enabled = false;
+  return { skipped: true, reason: 'Publication automatique désactivée : les pronostics sont publiés manuellement par l’administrateur.' };
   if (!process.env.API_FOOTBALL_KEY || process.env.AUTO_PUBLISH_ENABLED === 'false') {
     autoEngineState.enabled = false;
     return { skipped: true, reason: !process.env.API_FOOTBALL_KEY ? 'API_FOOTBALL_KEY manquante' : 'Moteur désactivé' };
@@ -950,13 +940,13 @@ async function runAutomaticPredictionEngine() {
         ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% final = ${Number(m.ownProbability).toFixed(1)}% moteur × 80% + ${Number(m.oddsProbability).toFixed(1)}% bookmaker × 20% • cote ${m.odds.toFixed(2)} (${m.bookmaker})`).join(' • ')
         : 'Aucun marché ne dispose d’une probabilité exploitable.';
       const reason = !markets.length ? (oddsError ? `Cotes ou statistiques indisponibles : ${oddsError}. Aucun marché n’est retenu sans données indépendantes suffisantes et cote vérifiée d’au moins 1,20.` : 'Données sportives ou cotes insuffisantes : aucun marché n’est retenu.') : (!best ? 'Aucun marché ne possède une probabilité indépendante et une cote vérifiée admissible.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible : 80% modèle indépendant et 20% probabilité implicite bookmaker, cote réelle au moins égale à 1,20.');
-      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Le moteur compare les marchés réellement disponibles (1/N/2, double chance lorsque les cotes existent, lignes de buts et les deux équipes marquent) et retient une seule sélection par match : celle dont la probabilité finale estimée est la plus élevée parmi les marchés vérifiés. Pour limiter les probabilités artificiellement extrêmes avec seulement quelques matchs, l'estimation Poisson indépendante est prudemment rapprochée de 50% selon la taille de l'échantillon. La probabilité finale reste calculée selon la règle : 80% du modèle indépendant DICTATEUR PRONOS et 20% de la probabilité implicite bookmaker normalisée pour retirer sa marge. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
+      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Toutes les probabilités sont calculées selon la même règle : 80% du modèle indépendant DICTATEUR PRONOS (forme et buts marqués/encaissés, modèle de Poisson) et 20% de la probabilité implicite bookmaker normalisée pour retirer sa marge lorsque les issues correspondantes sont disponibles. Les cotes servent uniquement de complément, jamais de source principale. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
       if (best && confidence >= 58) {
         const premium = confidence >= 70;
         const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
           VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9,$10::jsonb)
           ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING RETURNING id`,
-          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${confidence.toFixed(1)}%)`,analysis,premium,fixtureId,confidence,JSON.stringify([best])]);
+          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${confidence.toFixed(1)}%)`,analysis,premium,fixtureId,confidence,JSON.stringify(markets)]);
         if (inserted.rowCount) published++;
       } else {
         await pool.query(`INSERT INTO auto_prediction_reviews(fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status,markets)
@@ -994,7 +984,7 @@ app.get('/api/admin/learning', admin, async (req,res)=>{
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
     const counts=await pool.query("SELECT COUNT(*) FILTER(WHERE status='pending')::int AS pending, COUNT(*) FILTER(WHERE status='approved')::int AS approved, COUNT(*) FILTER(WHERE status='rejected')::int AS rejected FROM auto_prediction_reviews");
-    res.json({...autoEngineState,enabled:!!process.env.API_FOOTBALL_KEY&&process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API','API-FOOTBALL']:['API-FOOTBALL'],oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:4,review:counts.rows[0]});
+    res.json({...autoEngineState,enabled:false,keyConfigured:!!process.env.API_FOOTBALL_KEY,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API','API-FOOTBALL']:['API-FOOTBALL'],oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:4,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
 app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
@@ -1022,7 +1012,7 @@ app.post('/api/admin/auto-engine/review/:id/approve', admin, async (req,res)=>{
     await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
       VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending',$8,$9,$10,$11::jsonb)
       ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
-      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify([selectedMarket])]);
+      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify(v.markets||[])]);
     await client.query("UPDATE auto_prediction_reviews SET status='approved',reviewed_at=NOW() WHERE id=$1",[id]);
     await client.query('COMMIT');res.json({ok:true});
   }catch(e){await client.query('ROLLBACK');console.error(e);res.status(500).json({error:'Impossible de publier ce pronostic.'});}
@@ -1032,7 +1022,7 @@ app.post('/api/admin/auto-engine/review/:id/reject', admin, async (req,res)=>{
   try{const r=await pool.query("UPDATE auto_prediction_reviews SET status='rejected',reviewed_at=NOW() WHERE id=$1 AND status='pending'",[Number(req.params.id)]);if(!r.rowCount)return res.status(404).json({error:'Pronostic introuvable ou déjà traité.'});res.json({ok:true});}
   catch(e){console.error(e);res.status(500).json({error:'Impossible de refuser ce pronostic.'});}
 });
-app.post('/api/admin/auto-engine/run', admin, (req,res)=>{if(autoEngineState.running)return res.status(409).json({error:'Une analyse est déjà en cours.'});res.json({ok:true,started:true,message:'Analyse démarrée. Vous pouvez suivre sa progression dans le tableau de bord.'});setImmediate(()=>runAutomaticPredictionEngine().catch(err=>console.error('Lancement manuel du moteur:',err.message)));});
+app.post('/api/admin/auto-engine/run', admin, (req,res)=>res.status(410).json({error:'Le moteur ne publie plus de pronostics. Les publications sont entièrement manuelles.'}));
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 async function generateGemini(contents, generationConfig = {}) {
@@ -1414,11 +1404,7 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
       setTimeout(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 60000);
       const settlementTimer = setInterval(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 35 * 60 * 1000);
       settlementTimer.unref?.();
-      if (process.env.AUTO_PUBLISH_ENABLED !== 'false') {
-        setTimeout(() => runAutomaticPredictionEngine().catch(err => console.error(err)), 15000);
-        autoEngineTimer = setInterval(() => runAutomaticPredictionEngine().catch(err => console.error(err)), 6 * 60 * 60 * 1000);
-        autoEngineTimer.unref?.();
-      }
+      // Publication automatique volontairement désactivée : l’administrateur publie chaque pronostic.
     }
     app.listen(PORT, () => console.log(`DICTATEUR PRONOS démarré sur le port ${PORT} avec PostgreSQL.`));
   } catch (error) {
