@@ -429,14 +429,21 @@ function buildMarketCandidates(homeForm, awayForm, homeName, awayName) {
     'BTTS_YES': 'Les deux équipes marquent — Oui', 'BTTS_NO': 'Les deux équipes marquent — Non'
   };
   const markets = [];
+  // Les formes reposent sur un petit échantillon (au maximum cinq matchs).
+  // On réduit donc prudemment les estimations extrêmes vers 50% avant
+  // d'appliquer la pondération fixe 80/20 avec le bookmaker.
+  const sampleSize = Math.min(homeForm.played, awayForm.played);
+  const sampleReliability = Math.min(0.75, sampleSize / (sampleSize + 3));
   const add = (market, label) => {
-    const probability = model.probabilities[market];
-    if (!Number.isFinite(probability)) return;
+    const rawProbability = model.probabilities[market];
+    if (!Number.isFinite(rawProbability)) return;
+    const probability = 50 + (rawProbability - 50) * sampleReliability;
     markets.push({
       market, label: label || `${market.startsWith('OVER_') ? 'Plus de' : 'Moins de'} ${market.slice(-3).replace('_','.') } buts`,
       probability: Number(probability.toFixed(2)), ownProbability: Number(probability.toFixed(2)),
+      rawModelProbability: Number(rawProbability.toFixed(2)), sampleSize, sampleReliability: Number(sampleReliability.toFixed(3)),
       source: 'Modèle indépendant DICTATEUR PRONOS',
-      explanation: 'Estimation indépendante issue des moyennes de buts marqués et encaissés sur les derniers matchs, via un modèle statistique de Poisson.'
+      explanation: `Estimation Poisson issue des buts marqués et encaissés récents. Estimation prudente : ${sampleSize} matchs disponibles par équipe, fiabilité de l'échantillon ${Math.round(sampleReliability*100)}%, les valeurs extrêmes sont rapprochées de 50% pour limiter la surconfiance.`
     });
   };
   ['1','N','2','1X','X2','12'].forEach(m => add(m, labels[m]));
@@ -943,13 +950,13 @@ async function runAutomaticPredictionEngine() {
         ? markets.map(m => `${m.label}: ${m.probability.toFixed(1)}% final = ${Number(m.ownProbability).toFixed(1)}% moteur × 80% + ${Number(m.oddsProbability).toFixed(1)}% bookmaker × 20% • cote ${m.odds.toFixed(2)} (${m.bookmaker})`).join(' • ')
         : 'Aucun marché ne dispose d’une probabilité exploitable.';
       const reason = !markets.length ? (oddsError ? `Cotes ou statistiques indisponibles : ${oddsError}. Aucun marché n’est retenu sans données indépendantes suffisantes et cote vérifiée d’au moins 1,20.` : 'Données sportives ou cotes insuffisantes : aucun marché n’est retenu.') : (!best ? 'Aucun marché ne possède une probabilité indépendante et une cote vérifiée admissible.' : confidence < 58 ? `Meilleur marché estimé à ${confidence.toFixed(1)}%, sous le seuil automatique de 58%.` : 'Marché admissible : 80% modèle indépendant et 20% probabilité implicite bookmaker, cote réelle au moins égale à 1,20.');
-      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Toutes les probabilités sont calculées selon la même règle : 80% du modèle indépendant DICTATEUR PRONOS (forme et buts marqués/encaissés, modèle de Poisson) et 20% de la probabilité implicite bookmaker normalisée pour retirer sa marge lorsque les issues correspondantes sont disponibles. Les cotes servent uniquement de complément, jamais de source principale. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
+      const analysis = `EXPLICATIONS DE L’ANALYSE • Marchés comparés : ${marketSummary}. ${formNote} Le moteur compare les marchés réellement disponibles (1/N/2, double chance lorsque les cotes existent, lignes de buts et les deux équipes marquent) et retient une seule sélection par match : celle dont la probabilité finale estimée est la plus élevée parmi les marchés vérifiés. Pour limiter les probabilités artificiellement extrêmes avec seulement quelques matchs, l'estimation Poisson indépendante est prudemment rapprochée de 50% selon la taille de l'échantillon. La probabilité finale reste calculée selon la règle : 80% du modèle indépendant DICTATEUR PRONOS et 20% de la probabilité implicite bookmaker normalisée pour retirer sa marge. Les cotes sont comparées entre The Odds API et API-FOOTBALL lorsque les deux sources sont disponibles; le système retient la meilleure cote réelle par marché et n’accepte que les cotes d’au moins 1,20. Mémoire adaptative : ajustements prudents uniquement à partir de résultats réglés et de statistiques d’au moins 3 matchs par équipe / 8 pronostics par marché. Les ajustements sont plafonnés et ne remplacent pas les données sportives. Échantillon limité : interpréter avec prudence.`;
       if (best && confidence >= 58) {
         const premium = confidence >= 70;
         const inserted = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
           VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9,$10::jsonb)
           ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING RETURNING id`,
-          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${confidence.toFixed(1)}%)`,analysis,premium,fixtureId,confidence,JSON.stringify(markets)]);
+          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${confidence.toFixed(1)}%)`,analysis,premium,fixtureId,confidence,JSON.stringify([best])]);
         if (inserted.rowCount) published++;
       } else {
         await pool.query(`INSERT INTO auto_prediction_reviews(fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status,markets)
@@ -968,7 +975,7 @@ async function runAutomaticPredictionEngine() {
 }
 app.get('/api/admin/learning', admin, async (req,res)=>{
   try {
-    const [summary, markets, teams, recent, windows] = await Promise.all([
+    const [summary, markets, teams, recent] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS predictions, COUNT(*) FILTER(WHERE outcome='won')::int AS wins,
         COUNT(*) FILTER(WHERE outcome='lost')::int AS losses,
         ROUND(100.0*COUNT(*) FILTER(WHERE outcome='won')/NULLIF(COUNT(*),0),1) AS hit_rate
@@ -979,19 +986,9 @@ app.get('/api/admin/learning', admin, async (req,res)=>{
         ROUND(100.0*wins/NULLIF(played,0),1) AS win_rate FROM team_learning_profiles
         ORDER BY updated_at DESC LIMIT 30`),
       pool.query(`SELECT home,away,league,market,confidence,odds,outcome,home_goals,away_goals,learned_at
-        FROM learning_predictions ORDER BY learned_at DESC LIMIT 20`),
-      pool.query(`SELECT period,
-        COUNT(*)::int AS predictions,
-        COUNT(*) FILTER(WHERE outcome='won')::int AS wins,
-        COUNT(*) FILTER(WHERE outcome='lost')::int AS losses,
-        ROUND(100.0*COUNT(*) FILTER(WHERE outcome='won')/NULLIF(COUNT(*),0),1) AS hit_rate,
-        ROUND(SUM(CASE WHEN odds IS NULL THEN 0 WHEN outcome='won' THEN odds-1 WHEN outcome='lost' THEN -1 ELSE 0 END)::numeric,2) AS profit_units,
-        ROUND(100.0*SUM(CASE WHEN odds IS NULL THEN 0 WHEN outcome='won' THEN odds-1 WHEN outcome='lost' THEN -1 ELSE 0 END)/NULLIF(COUNT(*) FILTER(WHERE odds IS NOT NULL),0),1) AS roi_percent
-        FROM (SELECT *, CASE WHEN learned_at >= NOW()-INTERVAL '7 days' THEN '7 jours' ELSE '30 jours' END AS period
-          FROM learning_predictions WHERE learned_at >= NOW()-INTERVAL '30 days') p
-        GROUP BY period ORDER BY CASE period WHEN '7 jours' THEN 1 ELSE 2 END`)
+        FROM learning_predictions ORDER BY learned_at DESC LIMIT 20`)
     ]);
-    res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows,windows:windows.rows});
+    res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows});
   } catch(error) { console.error('Tableau apprentissage:',error); res.status(500).json({error:'Impossible de charger la mémoire du moteur.'}); }
 });
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
@@ -1025,7 +1022,7 @@ app.post('/api/admin/auto-engine/review/:id/approve', admin, async (req,res)=>{
     await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
       VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending',$8,$9,$10,$11::jsonb)
       ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
-      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify(v.markets||[])]);
+      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify([selectedMarket])]);
     await client.query("UPDATE auto_prediction_reviews SET status='approved',reviewed_at=NOW() WHERE id=$1",[id]);
     await client.query('COMMIT');res.json({ok:true});
   }catch(e){await client.query('ROLLBACK');console.error(e);res.status(500).json({error:'Impossible de publier ce pronostic.'});}
