@@ -1,17 +1,45 @@
-DICTATEUR PRONOS — VERSION PRONOSTICS MANUELS + SCORES EN DIRECT
+DICTATEUR PRONOS — MOTEUR AUTOMATIQUE ORGANISÉ
 
-Modifications :
-- Publication automatique des pronostics désactivée.
-- Les pronostics restent publiés manuellement depuis l’administration.
-- Le moteur automatique et sa file de validation ne sont plus affichés dans l’administration.
-- La page Matchs du jour affiche uniquement le football.
-- Les scores sont agrandis, avec une mise en évidence des rencontres en direct.
-- Actualisation des scores environ chaque minute (selon disponibilité du fournisseur).
-- Les fonctions comptes, crédits, abonnements, paiements manuels, historique, communications et publication manuelle sont conservées.
+OBJECTIF
+Le moteur compare les marchés disponibles et retient une seule sélection par match. Il ne doit plus envoyer une série de pronostics en désordre.
 
-IMPORTANT :
-- Remplacer les fichiers du projet avec ceux de ce ZIP.
-- Ne pas supprimer la base PostgreSQL.
-- Ne pas supprimer ni modifier les variables d’environnement Render.
-- Les anciens pronostics déjà enregistrés restent dans la base.
-- Les scores dépendent du flux ESPN ; une couverture complète de toutes les compétitions n’est pas garantie.
+RÈGLES DU MOTEUR
+- Maximum 5 sélections du moteur par jour, en comptant les sélections publiées et les propositions en attente de validation.
+- Jusqu'à 6 matchs examinés par passage ; les meilleures sélections admissibles sont classées avant publication.
+- Un seul marché retenu par match : 1/N/2, double chance, buts ou les deux équipes marquent, selon les données et les cotes réellement disponibles.
+- Cote réelle minimale : 1,20.
+- Probabilité finale : 80 % du modèle indépendant et 20 % de la probabilité bookmaker normalisée.
+- Le modèle indépendant exige au moins 5 matchs récents terminés pour chacune des équipes.
+- Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les probabilités extrêmes dues aux petits échantillons.
+- Un marché doit présenter un avantage estimé d'au moins 1,5 point sur la probabilité bookmaker et une espérance théorique positive pour être retenu.
+- À partir de 58 % : publication automatique.
+- De 55 % à 57,9 % : proposition unique dans « À valider ».
+- Sous 55 %, sans cote, sans données suffisantes ou sans avantage mesurable : aucun pronostic n'est créé.
+- À partir de 70 % : catégorie Premium, selon le fonctionnement déjà présent.
+- Les matchs déjà examinés sont mémorisés pour la journée afin de ne pas gaspiller les appels API en répétant les mêmes analyses.
+- Une proposition dont le match a commencé ne peut plus être publiée depuis la file de validation.
+- L'apprentissage reste basé uniquement sur les résultats réellement réglés.
+
+FICHIERS
+- server.js : moteur, quota journalier, sélection, journal de matchs examinés et contrôles de publication.
+- index.html : affichage du quota et file de validation simplifiée.
+- package.json : inclus pour référence ; dépendances inchangées.
+
+DÉPLOIEMENT PRUDENT
+1. Faire une copie de sécurité des fichiers actuellement déployés.
+2. Remplacer server.js et index.html dans le dépôt GitHub connecté à Render.
+3. package.json est inchangé : inutile de le remplacer s'il est déjà identique.
+4. Ne pas supprimer ni réinitialiser PostgreSQL.
+5. Ne pas modifier les variables d'environnement Render ni partager les clés API.
+6. Déployer, puis vérifier les journaux Render et l'espace Administration.
+
+PRÉSERVATION DES DONNÉES
+Aucune instruction DROP, TRUNCATE ou suppression de comptes/tickets n'a été ajoutée.
+Les pronostics manuels existants, comptes, crédits, abonnements et historiques ne sont pas ciblés par cette mise à jour.
+Le plafond de 5 concerne les sélections générées par le moteur (publiées et en attente), pas les pronostics que l'administrateur ajoute manuellement.
+Une petite table additive « auto_engine_scans » mémorise les matchs examinés pour éviter les analyses répétées. Elle ne modifie pas les anciens tickets.
+
+VALIDATION
+La syntaxe Node.js, le JavaScript intégré à index.html et le JSON de package.json sont vérifiés.
+Le fonctionnement avec la base PostgreSQL de production et les quotas réels des fournisseurs ne peut être confirmé qu'après déploiement contrôlé.
+Les probabilités restent des estimations statistiques et ne garantissent aucun résultat.
