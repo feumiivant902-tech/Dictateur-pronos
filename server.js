@@ -5,6 +5,7 @@ const bcrypt = require('bcryptjs');
 const path = require('path');
 const { Pool } = require('pg');
 const PgSession = require('connect-pg-simple')(session);
+const multer = require('multer');
 
 if (!process.env.DATABASE_URL) {
   console.error('ERREUR : la variable DATABASE_URL manque. Ajoutez la chaîne Prisma Postgres dans Render > Environment.');
@@ -55,6 +56,7 @@ app.use(express.static(__dirname));
 
 const user = (req, res, next) => req.session.user ? next() : res.status(401).json({ error: 'Connectez-vous.' });
 const admin = (req, res, next) => req.session.user?.is_admin ? next() : res.status(403).json({ error: 'Accès administrateur refusé.' });
+const couponUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 6 * 1024 * 1024, files: 1 }, fileFilter: (req, file, cb) => { const allowed = ['image/jpeg','image/png','image/webp']; cb(allowed.includes(file.mimetype) ? null : new Error('Format accepté : JPG, PNG ou WEBP.'), allowed.includes(file.mimetype)); } });
 
 async function initDatabase() {
   await pool.query(`
@@ -123,6 +125,20 @@ async function initDatabase() {
       reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), reviewed_at TIMESTAMPTZ
     );
+    CREATE TABLE IF NOT EXISTS ai_coupon_daily_usage (
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      usage_day DATE NOT NULL,
+      analyses INTEGER NOT NULL DEFAULT 0 CHECK (analyses >= 0),
+      PRIMARY KEY (user_id, usage_day)
+    );
+    CREATE TABLE IF NOT EXISTS ai_coupon_analyses (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      image_name TEXT NOT NULL DEFAULT 'capture',
+      result JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS ai_coupon_analyses_user_created_idx ON ai_coupon_analyses(user_id, created_at DESC);
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -323,6 +339,69 @@ app.post('/api/admin/auto-engine/review/:id/reject', admin, async (req,res)=>{
   catch(e){console.error(e);res.status(500).json({error:'Impossible de refuser ce pronostic.'});}
 });
 app.post('/api/admin/auto-engine/run', admin, async (req,res)=>{const result=await runAutomaticPredictionEngine();res.status(result.ok===false?502:200).json(result);});
+
+// Analyseur IA de coupons : 3 analyses réussies par utilisateur et par jour (heure de Douala).
+app.get('/api/ai-coupon/usage', user, async (req, res) => {
+  try {
+    const r = await pool.query("SELECT COALESCE((SELECT analyses FROM ai_coupon_daily_usage WHERE user_id=$1 AND usage_day=(NOW() AT TIME ZONE 'Africa/Douala')::date),0)::int AS used", [req.session.user.id]);
+    res.json({ used: r.rows[0].used, limit: 3, remaining: Math.max(0, 3-r.rows[0].used) });
+  } catch (error) { console.error('AI usage:', error); res.status(500).json({ error: 'Impossible de vérifier le quota IA.' }); }
+});
+
+app.get('/api/ai-coupon/history', user, async (req, res) => {
+  try {
+    const r = await pool.query('SELECT id, result, created_at FROM ai_coupon_analyses WHERE user_id=$1 ORDER BY id DESC LIMIT 10', [req.session.user.id]);
+    res.json({ analyses: r.rows });
+  } catch (error) { console.error('AI history:', error); res.status(500).json({ error: 'Impossible de charger votre historique IA.' }); }
+});
+
+app.post('/api/ai-coupon/analyze', user, (req, res, next) => {
+  couponUpload.single('screenshot')(req, res, error => {
+    if (error) return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: error.message || 'Capture invalide.' });
+    next();
+  });
+}, async (req, res) => {
+  if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'Le service IA n’est pas configuré. Contactez l’administration.' });
+  if (!req.file) return res.status(400).json({ error: 'Ajoutez une capture d’écran de votre coupon.' });
+  const mime = req.file.mimetype;
+  if (!['image/jpeg','image/png','image/webp'].includes(mime)) return res.status(400).json({ error: 'Format accepté : JPG, PNG ou WEBP.' });
+
+  // Réservation atomique du quota : deux requêtes simultanées ne peuvent pas dépasser 3.
+  const day = await pool.query("SELECT (NOW() AT TIME ZONE 'Africa/Douala')::date AS d");
+  const usageDay = day.rows[0].d;
+  const reserve = await pool.query(`INSERT INTO ai_coupon_daily_usage(user_id,usage_day,analyses) VALUES($1,$2,1)
+    ON CONFLICT(user_id,usage_day) DO UPDATE SET analyses=ai_coupon_daily_usage.analyses+1
+    WHERE ai_coupon_daily_usage.analyses < 3 RETURNING analyses`, [req.session.user.id, usageDay]);
+  if (!reserve.rowCount) return res.status(429).json({ error: 'Vous avez utilisé vos 3 analyses gratuites aujourd’hui. Revenez demain.' });
+
+  try {
+    const prompt = `Tu es un analyste prudent de coupons de paris sportifs. Lis uniquement les informations visibles sur cette capture. N'invente aucune cote, aucun match ni aucune sélection. Réponds en français et au format JSON strict avec les clés: titre (string), selections (array d'objets {match, marche, choix, cote, risque, justification}), cote_totale (string), niveau_global (faible|modere|eleve|indetermine), points_faibles (array de strings), analyse (string), alternative_prudente (string), limites (string). Pour risque, utilise faible, moyen ou élevé. Si un élément est illisible, indique "illisible". Évalue la cohérence et les risques, sans prétendre connaître le résultat futur. L'alternative doit être une suggestion prudente, pas une garantie. Mentionne qu'aucun pari n'est sûr.`;
+    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], generationConfig: { temperature: 0.2, maxOutputTokens: 1800, responseMimeType: 'application/json' } }),
+      signal: AbortSignal.timeout(60000)
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const providerMessage = payload.error?.message || `Erreur Gemini HTTP ${response.status}`;
+      const status = response.status === 429 ? 429 : (response.status === 403 ? 502 : 502);
+      throw Object.assign(new Error(providerMessage), { status, provider: true });
+    }
+    const raw = payload.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim();
+    if (!raw) throw Object.assign(new Error('Gemini n’a pas retourné d’analyse exploitable.'), { status: 502, provider: true });
+    let result;
+    try { result = JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
+    catch { throw Object.assign(new Error('La réponse de l’IA est illisible. Réessayez avec une capture plus nette.'), { status: 502, provider: true }); }
+    await pool.query('INSERT INTO ai_coupon_analyses(user_id,image_name,result) VALUES($1,$2,$3::jsonb)', [req.session.user.id, (req.file.originalname || 'capture').slice(0,180), JSON.stringify(result)]);
+    const used = reserve.rows[0].analyses;
+    res.json({ ok: true, result, used, remaining: Math.max(0,3-used) });
+  } catch (error) {
+    // En cas d'échec du fournisseur, restituer l'analyse réservée.
+    await pool.query('UPDATE ai_coupon_daily_usage SET analyses=GREATEST(0,analyses-1) WHERE user_id=$1 AND usage_day=$2', [req.session.user.id, usageDay]).catch(e => console.error('Quota rollback:', e));
+    console.error('Gemini coupon analysis:', error.message);
+    res.status(error.status || 502).json({ error: error.status === 429 ? 'Gemini est momentanément limité. Réessayez plus tard ; votre analyse n’a pas été comptée.' : 'L’analyse IA a échoué. Vérifiez que votre clé Gemini autorise la génération, puis réessayez. Votre quota n’a pas été consommé.' });
+  }
+});
 
 app.post('/api/register', async (req, res) => {
   const { name, email, password } = req.body;
