@@ -45,6 +45,13 @@ let autoEngineTimer = null;
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '30kb' }));
 app.use(express.urlencoded({ extended: false }));
+
+// Endpoint léger pour les contrôles de disponibilité (Render / UptimeRobot).
+// Il ne déclenche ni analyse IA ni appel à une API sportive.
+app.get('/health', (req, res) => {
+  res.status(200).json({ ok: true, service: 'DICTATEUR PRONOS', uptimeSeconds: Math.floor(process.uptime()) });
+});
+
 app.use(session({
   store: new PgSession({ pool, tableName: 'user_sessions', createTableIfMissing: true }),
   secret: process.env.SESSION_SECRET || 'CHANGE_THIS_SESSION_SECRET_IN_RENDER',
@@ -252,7 +259,7 @@ function apiFootball(pathname) {
     const data = await response.json();
     if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
     const result = data.response || [];
-    const cacheTtl = /[?&](last|next)=/.test(pathname) ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000;
+    const cacheTtl = /[?&](last|next|team)=/.test(pathname) ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000;
     apiFootballCache.set(pathname, { data: result, expiresAt: Date.now() + cacheTtl });
     return result;
   };
@@ -266,7 +273,10 @@ function probabilityNumber(value) {
   return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
 }
 function summarizeRecentForm(rows, teamId) {
-  const games = (rows || []).filter(x => ['FT','AET','PEN'].includes(x.fixture?.status?.short)).slice(0, 5);
+  const games = (rows || [])
+    .filter(x => ['FT','AET','PEN'].includes(x.fixture?.status?.short))
+    .sort((a, b) => new Date(b.fixture?.date || 0) - new Date(a.fixture?.date || 0))
+    .slice(0, 5);
   let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
   for (const game of games) {
     const isHome = String(game.teams?.home?.id) === String(teamId);
@@ -279,9 +289,26 @@ function summarizeRecentForm(rows, teamId) {
   const n = wins + draws + losses;
   return { played:n, wins, draws, losses, goalsFor, goalsAgainst, avgFor:n ? +(goalsFor/n).toFixed(2) : null, avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null, points:n ? wins*3+draws : 0 };
 }
+function doualaDateOffset(days) {
+  const date = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  return `${parts.find(p => p.type === 'year').value}-${parts.find(p => p.type === 'month').value}-${parts.find(p => p.type === 'day').value}`;
+}
+function currentFootballSeason() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
+  const year = Number(parts.find(p => p.type === 'year').value);
+  const month = Number(parts.find(p => p.type === 'month').value);
+  // La plupart des championnats européens commencent entre juillet et août.
+  return month >= 7 ? year : year - 1;
+}
 async function getRecentTeamForm(teamId) {
   if (!teamId) return null;
-  const rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&last=5&timezone=Africa%2FDouala`);
+  // Le forfait gratuit refuse le filtre `last`. On utilise une période récente,
+  // avec `season` obligatoire lorsque `team` est fourni, puis on garde les 5 derniers matchs terminés.
+  const from = doualaDateOffset(-75);
+  const to = doualaDateOffset(0);
+  const season = currentFootballSeason();
+  const rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
   return summarizeRecentForm(rows, teamId);
 }
 function formText(form) {
