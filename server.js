@@ -1326,10 +1326,15 @@ function formText(form) {
 
 async function getAutoDailyUsage(db = pool) {
   const today = doualaDate();
+  // Seuls les pronostics classiques réellement actifs et encore jouables
+  // consomment le quota du jour. Les tickets archivés, déjà commencés ou
+  // d'une autre date ne doivent pas bloquer le moteur.
   const result = await db.query(`
     SELECT COUNT(*)::int AS published FROM tickets
       WHERE source_fixture_id IS NOT NULL
-        AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date
+        AND status='published' AND result_status='pending'
+        AND kickoff IS NOT NULL AND kickoff > NOW()
+        AND (kickoff AT TIME ZONE 'Africa/Douala')::date = $1::date
   `, [today]);
   const published = Number(result.rows[0]?.published || 0);
   const pendingResult = await db.query(`
@@ -1460,14 +1465,11 @@ async function getSportmonksTodayFixtures() {
 }
 
 async function runAutomaticPredictionEngine() {
-  const diagnosticDay = doualaDate();
-  console.info(`[Pronostics][Diagnostic] Démarrage moteur classique • date Douala=${diagnosticDay} • Gemini=${!!process.env.GEMINI_API_KEY} • Sportmonks=${!!process.env.SPORTMONKS_API_TOKEN} • TheOddsAPI=${!!process.env.THE_ODDS_API_KEY} • API-Football=${!!process.env.API_FOOTBALL_KEY} • AUTO_PUBLISH_ENABLED=${process.env.AUTO_PUBLISH_ENABLED || 'true'}`);
   if (process.env.AUTO_PUBLISH_ENABLED === 'false') {
     autoEngineState.enabled = false;
-    console.warn('[Pronostics][Diagnostic] ARRÊT : publication automatique désactivée par AUTO_PUBLISH_ENABLED=false.');
-    return { skipped: true, reason: 'Moteur désactivé' };
+    return { skipped: true, reason: process.env.AUTO_PUBLISH_ENABLED === 'false' ? 'Moteur désactivé' : 'Aucune source de matchs configurée' };
   }
-  if (autoEngineState.running) { console.warn('[Pronostics][Diagnostic] Cycle ignoré : une analyse classique est déjà en cours.'); return { skipped: true, reason: 'Analyse déjà en cours' }; }
+  if (autoEngineState.running) return { skipped: true, reason: 'Analyse déjà en cours' };
   autoEngineState.running = true; autoEngineState.enabled = true; autoEngineState.lastError = null;
   let published = 0, queued = 0, analyzed = 0;
   try {
@@ -1481,10 +1483,10 @@ async function runAutomaticPredictionEngine() {
     autoEngineState.dailyUsed = usageAtStart.used;
     autoEngineState.dailyRemaining = usageAtStart.remaining;
     if (!usageAtStart.remaining) {
-      console.warn(`[Pronostics][Diagnostic] ARRÊT : quota quotidien atteint (${usageAtStart.used}/${AUTO_DAILY_LIMIT}).`);
       autoEngineState.lastRun = new Date().toISOString();
       autoEngineState.published = 0; autoEngineState.queued = 0; autoEngineState.analyzed = 0;
-      autoEngineState.lastMessage = `Limite quotidienne atteinte : ${AUTO_DAILY_LIMIT}/${AUTO_DAILY_LIMIT}.`;
+      autoEngineState.lastMessage = `Quota de publication atteint : ${usageAtStart.used}/${AUTO_DAILY_LIMIT}. Recherche maintenue au prochain cycle.`;
+      console.info(`[Pronostics][Diagnostic] Quota actif ${usageAtStart.used}/${AUTO_DAILY_LIMIT} : les matchs restent surveillés, aucune publication supplémentaire ce cycle.`);
       return { ok:true, analyzed:0, published:0, queued:0, dailyUsed:usageAtStart.used, dailyRemaining:0, message:autoEngineState.lastMessage };
     }
 
@@ -1544,12 +1546,10 @@ async function runAutomaticPredictionEngine() {
       }
     }
     if (!fixtures.length) console.warn('[Moteur] Aucune rencontre reçue des sources activées.');
-    console.info(`[Pronostics][Diagnostic] Calendriers terminés • source(s)=${fixtureProvider} • rencontres brutes=${fixtures.length} • date cible=${diagnosticDay}.`);
     console.info(`[Moteur] Source retenue : ${fixtureProvider}; rencontres brutes : ${fixtures.length}.`);
     const upcoming = fixtures
       .filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && isValidTodayFixture(x.fixture.date) && !['FT','AET','PEN','CANC','PST','CST','ABD','AWD','WO','SUSP','INT'].includes(String(x.fixture.status?.short || '').toUpperCase()))
       .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
-    console.info(`[Pronostics][Diagnostic] Filtrage dates/statuts • brutes=${fixtures.length} • matchs du jour futurs admissibles=${upcoming.length} • date=${diagnosticDay}.`);
     console.info(`[Moteur] Filtrage calendrier : ${fixtures.length} rencontre(s) brutes, ${upcoming.length} rencontre(s) future(s) admissible(s).`);
     const [pendingIds, scannedIds] = await Promise.all([
       pool.query("SELECT fixture_id FROM auto_prediction_reviews"),
@@ -1574,7 +1574,6 @@ async function runAutomaticPredictionEngine() {
     // que les meilleurs dossiers selon l'avantage estimé face au marché bookmaker.
     const scanLimit = Math.min(AUTO_SCAN_LIMIT, unseen.length);
     const toAnalyze = unseen.slice(0, scanLimit);
-    console.info(`[Pronostics][Diagnostic] File de traitement • déjà traités/en attente=${skippedKnown} • nouveaux=${unseen.length} • envoyés aux statistiques=${toAnalyze.length}.`);
     console.info(`[Moteur] Analyse lancée sur ${toAnalyze.length} rencontre(s) (limite technique : ${scanLimit}).`);
     const candidates = [];
     for (const item of toAnalyze) {
@@ -1591,7 +1590,6 @@ async function runAutomaticPredictionEngine() {
       console.info(`[Moteur] Forme ${fixtureId} : ${item.teams.home.name}=${homeForm?.played || 0}/5 ; ${item.teams.away.name}=${awayForm?.played || 0}/5.`);
       let rawMarkets = buildMarketCandidates(homeForm, awayForm, item.teams.home.name, item.teams.away.name);
       if (!rawMarkets.length) {
-        console.info(`[Pronostics][Diagnostic] REJET statistiques • ${item.teams.home.name} — ${item.teams.away.name} • historique insuffisant (minimum 5 matchs terminés par équipe).`);
         await markAutoFixtureScanned(fixtureId, 'insufficient_stats');
         console.log(`[Moteur] Fixture ${fixtureId} écartée : historique insuffisant (5 matchs terminés minimum par équipe). Nouvelle tentative possible après 6 h.`);
         continue;
@@ -1672,8 +1670,7 @@ async function runAutomaticPredictionEngine() {
           ON CONFLICT DO NOTHING RETURNING id`,
           [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,
            `${best.label} (${best.probability.toFixed(1)}%)`,`${analysis} ${aiNote}`,premium,fixtureId,best.probability,JSON.stringify([best])]);
-        if (inserted.rowCount) { published++; console.info(`[Pronostics][Diagnostic] PUBLICATION PostgreSQL confirmée • ticket_id=${inserted.rows[0].id} • ${item.teams.home.name} — ${item.teams.away.name} • kickoff=${item.fixture.date} • premium=${premium} • cote=${best.odds}.`); }
-        else console.warn(`[Pronostics][Diagnostic] INSERT ignoré/doublon • fixture_id=${fixtureId} • ${item.teams.home.name} — ${item.teams.away.name}.`);
+        if (inserted.rowCount) published++;
         await client.query(`INSERT INTO auto_engine_scans(fixture_id,scan_date,outcome) VALUES($1,$2,$3) ON CONFLICT(fixture_id,scan_date) DO UPDATE SET outcome=EXCLUDED.outcome,scanned_at=NOW()`, [String(fixtureId), doualaDate(), inserted.rowCount ? 'published' : 'duplicate']);
         await client.query('COMMIT');
       } catch (e) {
@@ -1689,10 +1686,9 @@ async function runAutomaticPredictionEngine() {
     autoEngineState.lastRun = new Date().toISOString();
     autoEngineState.published = published; autoEngineState.queued = queued; autoEngineState.analyzed = analyzed;
     autoEngineState.lastMessage = `${finalUsage.used}/${AUTO_DAILY_LIMIT} pronostics utilisés aujourd’hui.`;
-    console.info(`[Pronostics][Diagnostic] FIN moteur classique • analysés=${analyzed} • publiés pendant ce cycle=${published} • matchs du jour=${upcoming.length} • quota=${finalUsage.used}/${AUTO_DAILY_LIMIT} • restants=${finalUsage.remaining}.`);
     return { ok:true, analyzed, published, queued, totalUpcoming:upcoming.length, dailyUsed:finalUsage.used, dailyRemaining:finalUsage.remaining };
   } catch (error) {
-    autoEngineState.lastError=error.message; console.error('[Pronostics][Diagnostic] ERREUR moteur classique :',error.stack || error.message);
+    autoEngineState.lastError=error.message; console.error('Moteur de pronostics automatique :',error.message);
     return {ok:false,error:error.message,published,queued};
   } finally { autoEngineState.running=false; }
 }
@@ -2052,23 +2048,12 @@ async function getMontanteAutomationState() {
   return r.rows[0];
 }
 async function runAutomaticMontanteEngine() {
-  const diagnosticDay = doualaDate();
-  console.info(`[Montante][Diagnostic] Tentative moteur • date Douala=${diagnosticDay} • Gemini=${!!process.env.GEMINI_API_KEY} • Sportmonks=${!!process.env.SPORTMONKS_API_TOKEN} • TheOddsAPI=${!!process.env.THE_ODDS_API_KEY} • API-Football=${!!process.env.API_FOOTBALL_KEY} • Football-Data=${!!footballDataToken()} • OpenLigaDB=${process.env.OPENLIGADB_ENABLED === 'true'} • SportScore=${process.env.SPORTSCORE_ENABLED === 'true'}`);
-  if (montanteRunning) {
-    console.warn('[Montante][Diagnostic] Analyse ignorée : une autre analyse est déjà en cours.');
-    return { skipped:true, reason:'Analyse montante déjà en cours' };
-  }
-  if (!process.env.GEMINI_API_KEY) {
-    console.error('[Montante][Diagnostic] ARRÊT : GEMINI_API_KEY absente. Aucun calendrier ne sera interrogé tant que cette clé manque.');
-    await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message='Diagnostic : GEMINI_API_KEY absente, contrôle IA obligatoire.',updated_at=NOW() WHERE id=1`).catch(()=>{});
-    return { skipped:true, reason:'GEMINI_API_KEY manquante : contrôle IA obligatoire avant publication VIP.' };
-  }
+  if (montanteRunning) return { skipped:true, reason:'Analyse montante déjà en cours' };
+  if (!process.env.GEMINI_API_KEY) return { skipped:true, reason:'GEMINI_API_KEY manquante : contrôle IA obligatoire avant publication VIP.' };
   montanteRunning = true;
   try {
     const state = await getMontanteAutomationState();
-    console.info(`[Montante][Diagnostic] Automatisation en base : enabled=${!!state?.enabled} • active=${!!state?.active} • ends_at=${state?.ends_at || 'non défini'} • message=${state?.last_message || 'aucun'}`);
     if (!state || !state.enabled || !state.ends_at || new Date(state.ends_at).getTime() <= Date.now()) {
-      console.warn('[Montante][Diagnostic] ARRÊT : automatisation inactive ou période expirée. Active-la dans Administration > Montantes VIP.');
       await pool.query(`UPDATE montante_automation SET enabled=FALSE,last_message='Période terminée ou automatisation inactive',updated_at=NOW() WHERE id=1 AND enabled=TRUE AND ends_at<=NOW()`);
       return { skipped:true, reason:'Automatisation inactive ou expirée' };
     }
@@ -2076,17 +2061,21 @@ async function runAutomaticMontanteEngine() {
     // Une ancienne montante avec un match d'un autre jour ne doit pas bloquer celle du jour.
     await pool.query(`UPDATE tickets SET status='archived' WHERE status='published' AND is_montante=TRUE AND result_status='pending' AND (kickoff IS NULL OR (kickoff AT TIME ZONE 'Africa/Douala')::date <> $1::date OR kickoff <= NOW())`,[day]);
     const validPublished = await pool.query(`SELECT id FROM tickets WHERE status='published' AND is_montante=TRUE AND result_status='pending' AND kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date AND kickoff>NOW() LIMIT 1`,[day]);
-    if (validPublished.rowCount) {
-      const publishedInfo = await pool.query(`SELECT id,home,away,kickoff,status,is_montante,is_premium FROM tickets WHERE id=$1`, [validPublished.rows[0].id]);
-      console.info(`[Montante][Diagnostic] ARRÊT normal : montante déjà présente en base • ${JSON.stringify(publishedInfo.rows[0] || validPublished.rows[0])}`);
-      return { skipped:true, reason:'Montante déjà publiée aujourd’hui', ticketId:validPublished.rows[0].id };
-    }
+    if (validPublished.rowCount) return { skipped:true, reason:'Montante déjà publiée aujourd’hui' };
     const lockClient = await pool.connect();
     const lock = await lockClient.query(`SELECT pg_try_advisory_lock(58492024) AS locked`);
     if (!lock.rows[0].locked) { lockClient.release(); return { skipped:true, reason:'Verrou montante occupé' }; }
     try {
-      const existing = await pool.query(`SELECT id FROM montante_automation_runs WHERE run_date=$1::date AND outcome='published'`,[day]);
-      if (existing.rowCount) return { skipped:true, reason:'Montante déjà publiée aujourd’hui' };
+      // L'historique des exécutions ne constitue pas une preuve qu'un ticket
+      // est encore visible. Seul le ticket actif vérifié plus haut bloque une
+      // nouvelle génération ; un ancien run 'published' ne doit pas bloquer
+      // après archivage du ticket ou une incohérence d'affichage.
+      const previousRun = await pool.query(`SELECT run_date,outcome,ticket_id FROM montante_automation_runs WHERE run_date=$1::date ORDER BY created_at DESC LIMIT 1`,[day]);
+      if (previousRun.rowCount) {
+        const run = previousRun.rows[0];
+        const linked = run.ticket_id ? await pool.query(`SELECT id,status,result_status,kickoff FROM tickets WHERE id=$1`,[run.ticket_id]) : {rows:[]};
+        console.info(`[Montante][Diagnostic] Historique du jour : outcome=${run.outcome}, ticket_id=${run.ticket_id || 'aucun'}, ticket=${linked.rows[0] ? `${linked.rows[0].status}/${linked.rows[0].result_status} kickoff=${linked.rows[0].kickoff}` : 'introuvable'}. L'historique seul ne bloque pas la génération.`);
+      }
       console.info(`[Montante] Début analyse • date cible Africa/Douala=${day} • plafond publication=1/jour.`);
       const fixtures = await getMontanteFixtures(day);
       console.info(`[Montante] Calendriers : ${Array.isArray(fixtures) ? fixtures.length : 0} rencontre(s) brutes reçues.`);
@@ -2110,16 +2099,8 @@ async function runAutomaticMontanteEngine() {
       const candidates=[];
       for (const item of upcoming) {
         let homeForm, awayForm;
-        try {
-          [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id,item.teams.home.name),getRecentTeamForm(item.teams.away.id,item.teams.away.name)]);
-        } catch(e) {
-          console.warn(`[Montante][Diagnostic] Statistiques en erreur • ${item.teams.home.name} — ${item.teams.away.name} : ${e.message}`);
-          continue;
-        }
-        if (!homeForm || !awayForm || Number(homeForm.played)<5 || Number(awayForm.played)<5) {
-          console.info(`[Montante][Diagnostic] Match écarté : historique insuffisant • ${item.teams.home.name} (${homeForm?.played || 0}/5) — ${item.teams.away.name} (${awayForm?.played || 0}/5).`);
-          continue;
-        }
+        try { [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id,item.teams.home.name),getRecentTeamForm(item.teams.away.id,item.teams.away.name)]); } catch(e) { continue; }
+        if (!homeForm || !awayForm || Number(homeForm.played)<5 || Number(awayForm.played)<5) continue;
         let raw=buildMarketCandidates(homeForm,awayForm,item.teams.home.name,item.teams.away.name);
         if (!raw.length) continue;
         try { const lc=await getLearningContext(item.teams.home.name,item.teams.away.name,item.league?.name||'Football'); raw=applyLearningToMarkets(raw,lc); } catch(e) {}
@@ -2129,10 +2110,7 @@ async function runAutomaticMontanteEngine() {
           try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) { console.warn('Cotes API-FOOTBALL montante:', e.message); }
         }
         const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=65 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
-        if (!eligible.length) {
-          console.info(`[Montante][Diagnostic] Match écarté : aucune sélection ne respecte les seuils/cotes • ${item.teams.home.name} — ${item.teams.away.name} • historiques disponibles • cotes reçues=${odds.length}.`);
-          continue;
-        }
+        if (!eligible.length) continue;
         const best=eligible[0];
         candidates.push({fixture_id:String(item.fixture.id),home:item.teams.home.name,away:item.teams.away.name,league:item.league?.name||'Football',kickoff:item.fixture.date,market:best,statisticsSource:[homeForm.source,awayForm.source].filter(Boolean).join(' / '),dataQuality:homeForm.comparisonNote||awayForm.comparisonNote||null});
       }
@@ -2194,8 +2172,9 @@ async function runAutomaticMontanteEngine() {
         await client.query(`INSERT INTO montante_automation_runs(run_date,outcome,ticket_id,total_odds,combined_probability,details,message) VALUES($1::date,'published',$2,$3,$4,$5::jsonb,$6) ON CONFLICT(run_date) DO UPDATE SET outcome='published',ticket_id=EXCLUDED.ticket_id,total_odds=EXCLUDED.total_odds,combined_probability=EXCLUDED.combined_probability,details=EXCLUDED.details,message=EXCLUDED.message,created_at=NOW()`,[day,inserted.rows[0].id,choice.odds,choice.probability,JSON.stringify(picks),`Montante VIP publiée : ${prediction}`]);
         await client.query(`UPDATE montante_automation SET last_publish_date=$1::date,last_run_at=NOW(),last_message=$2,updated_at=NOW() WHERE id=1`,[day,`Montante VIP publiée • cote ${choice.odds.toFixed(2)}`]);
         await client.query('COMMIT');
-        const verify = await pool.query(`SELECT id,home,away,kickoff,status,result_status,is_montante,is_premium FROM tickets WHERE id=$1`, [inserted.rows[0].id]);
-        console.info(`[Montante][Diagnostic] PUBLICATION PostgreSQL confirmée • ${JSON.stringify(verify.rows[0] || {id:inserted.rows[0].id})} • cote=${choice.odds}.`);
+        console.info(`[Montante][Diagnostic] Ticket réellement enregistré : id=${inserted.rows[0].id}, kickoff=${choice.legs.reduce((v,x)=>new Date(x.kickoff)<new Date(v)?x.kickoff:v,first.kickoff)}, cote=${choice.odds.toFixed(2)}, jambes=${choice.legs.length}.`);
+        const verify = await pool.query(`SELECT id,status,result_status,is_montante,is_premium,kickoff FROM tickets WHERE id=$1`,[inserted.rows[0].id]);
+        console.info(`[Montante][Diagnostic] Vérification PostgreSQL après COMMIT : ${verify.rowCount ? JSON.stringify(verify.rows[0]) : 'ticket introuvable après insertion'}.`);
         return {ok:true,published:1,ticketId:inserted.rows[0].id,odds:choice.odds,probability:choice.probability};
       } catch(e) { await client.query('ROLLBACK').catch(()=>{}); throw e; } finally { client.release(); }
     } finally { await lockClient.query('SELECT pg_advisory_unlock(58492024)').catch(()=>{}); lockClient.release(); }
@@ -2457,18 +2436,34 @@ app.get('/api/public/stats', async (req, res) => {
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les statistiques publiques.' }); }
 });
 
+app.get('/api/admin/diagnostics/publications', admin, async (req,res) => {
+  try {
+    const today = doualaDate();
+    const [byType, recent, montanteRuns] = await Promise.all([
+      pool.query(`SELECT
+        CASE WHEN is_montante THEN 'montante' WHEN is_premium THEN 'vip' ELSE 'gratuit' END AS category,
+        status,result_status,COUNT(*)::int AS count,
+        COUNT(*) FILTER (WHERE kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date AND kickoff>NOW())::int AS visible_today
+        FROM tickets GROUP BY 1,2,3 ORDER BY 1,2,3`,[today]),
+      pool.query(`SELECT id,home,away,is_premium,is_montante,status,result_status,kickoff,source_fixture_id,created_at
+        FROM tickets ORDER BY id DESC LIMIT 20`),
+      pool.query(`SELECT run_date,outcome,ticket_id,total_odds,message,created_at FROM montante_automation_runs ORDER BY created_at DESC LIMIT 5`)
+    ]);
+    res.json({todayDouala:today,byType:byType.rows,recentTickets:recent.rows,montanteRuns:montanteRuns.rows});
+  } catch(error) {
+    console.error('[Diagnostic publications] ',error);
+    res.status(500).json({error:'Impossible de vérifier les publications.'});
+  }
+});
+
 app.get('/api/tickets', async (req, res) => {
   try {
     const u = req.session.user;
     const isAdmin = !!u?.is_admin;
     const uid = u?.id || 0;
     const today = doualaDate();
-    const premiumAccess = isAdmin || !!(u && (await pool.query('SELECT 1 FROM users WHERE id=$1 AND premium_until>NOW()', [uid])).rowCount);
-    const beforeDisplay = await pool.query(`SELECT COUNT(*) FILTER(WHERE is_montante=TRUE)::int AS montantes, COUNT(*)::int AS all_active FROM tickets WHERE status='published' AND result_status='pending' AND kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date AND kickoff>NOW()`, [today]);
-    console.info(`[Affichage][Diagnostic] Requête pronostics • date Douala=${today} • admin=${isAdmin} • accès VIP actif=${premiumAccess} • tickets actifs aujourd'hui=${beforeDisplay.rows[0]?.all_active || 0} • montantes actives=${beforeDisplay.rows[0]?.montantes || 0}.`);
     // Les pronostics actifs sans coup d'envoi aujourd'hui (heure Africa/Douala) sont archivés, jamais supprimés.
-    const archived = await pool.query(`UPDATE tickets SET status='archived' WHERE status='published' AND result_status='pending' AND (kickoff IS NULL OR (kickoff AT TIME ZONE 'Africa/Douala')::date <> $1::date OR kickoff <= NOW()) RETURNING id,is_montante,kickoff`, [today]);
-    if (archived.rowCount) console.warn(`[Affichage][Diagnostic] Archivage automatique • ${archived.rowCount} ticket(s) hors date/heure du jour : ${JSON.stringify(archived.rows.slice(0,20))}.`);
+    await pool.query(`UPDATE tickets SET status='archived' WHERE status='published' AND result_status='pending' AND (kickoff IS NULL OR (kickoff AT TIME ZONE 'Africa/Douala')::date <> $1::date OR kickoff <= NOW())`, [today]);
     // Un abonnement actif constitue un accès acheté : on mémorise les tickets Premium/Montantes effectivement proposés au membre.
     if (u && !isAdmin) {
       const active = await pool.query('SELECT 1 FROM users WHERE id=$1 AND premium_until>NOW()', [uid]);
@@ -2484,9 +2479,6 @@ app.get('/api/tickets', async (req, res) => {
       FROM tickets t
       WHERE t.status='published' AND t.result_status='pending' AND t.kickoff IS NOT NULL AND (t.kickoff AT TIME ZONE 'Africa/Douala')::date = $3::date AND t.kickoff > NOW() AND (NOT t.is_montante OR $1::boolean OR EXISTS(SELECT 1 FROM users mu WHERE mu.id=$2 AND mu.premium_until>NOW()))
       ORDER BY t.id DESC`, [isAdmin, uid, today]);
-    const visibleMontantes = result.rows.filter(t => t.is_montante).length;
-    console.info(`[Affichage][Diagnostic] Réponse /api/tickets • tickets retournés=${result.rowCount} • montantes retournées=${visibleMontantes} • accès VIP/admin=${premiumAccess} • identifiants=${result.rows.slice(0,20).map(t=>t.id).join(',') || 'aucun'}.`);
-    if (beforeDisplay.rows[0]?.montantes && !visibleMontantes && !premiumAccess) console.warn('[Affichage][Diagnostic] Une montante existe en base mais elle est masquée car ce compte ne possède pas un accès VIP actif et n’est pas administrateur.');
     res.json({ tickets: result.rows.map(t => ({ ...t, id: Number(t.id), prediction: t.unlocked ? t.prediction : null, analysis: t.unlocked ? t.analysis : null })) });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les pronostics.' }); }
 });
@@ -2662,7 +2654,6 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 (async () => {
   try {
     await initDatabase();
-    console.info(`[Montante][Diagnostic] Serveur prêt • Gemini=${!!process.env.GEMINI_API_KEY} • Sportmonks=${!!process.env.SPORTMONKS_API_TOKEN} • TheOddsAPI=${!!process.env.THE_ODDS_API_KEY} • API-Football=${!!process.env.API_FOOTBALL_KEY} • date Douala=${doualaDate()}`);
     if (process.env.API_FOOTBALL_KEY) {
       // Le règlement des tickets reste actif même si la publication automatique est désactivée.
       setTimeout(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 60000);
@@ -2671,8 +2662,7 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
     }
     // Les moteurs ne dépendent pas de la présence d'API-Football : Sportmonks et les sources de secours restent utilisables.
     if (process.env.AUTO_PUBLISH_ENABLED !== 'false') {
-      console.info('[Pronostics][Diagnostic] Planification moteur classique • premier cycle dans 15 secondes • répétition toutes les 15 minutes.');
-      setTimeout(() => runAutomaticPredictionEngine().catch(err => console.error('[Pronostics][Diagnostic] Échec cycle initial :',err.stack||err.message)), 15000);
+      setTimeout(() => runAutomaticPredictionEngine().catch(err => console.error('Moteur classique:',err)), 15000);
       autoEngineTimer = setInterval(() => runAutomaticPredictionEngine().catch(err => console.error('Moteur classique:',err)), 15 * 60 * 1000);
       autoEngineTimer.unref?.();
     }
