@@ -235,6 +235,9 @@ async function initDatabase() {
     INSERT INTO consensus_sources(id,name,source_type,status,enabled)
       VALUES('footystats','FootyStats','statistics','prepared',FALSE)
       ON CONFLICT(id) DO NOTHING;
+    INSERT INTO consensus_sources(id,name,source_type,status,enabled)
+      VALUES('sportmonks','Sportmonks','fixtures_statistics','prepared',FALSE)
+      ON CONFLICT(id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS consensus_footystats_leagues (
       league_id TEXT NOT NULL, season_id TEXT NOT NULL, league_name TEXT NOT NULL DEFAULT '',
       country TEXT NOT NULL DEFAULT '', season_name TEXT NOT NULL DEFAULT '',
@@ -1399,145 +1402,41 @@ async function getFootballDataTeamForm(teamId) {
   return form.played >= 5 ? { ...form, source:'Football-Data.org' } : null;
 }
 
-// SOURCES DE PRONOSTICS PUBLIQUES SANS CLÉ — intégration directe au moteur.
-// TipsAudit autorise explicitement l'usage commercial avec attribution visible.
-// predict.game publie ses données sous CC BY 4.0 avec attribution et cache.
-const publicPredictionCache = new Map();
-function normalizeTeamForMatch(value) {
-  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim()
-    .replace(/\b(fc|cf|sc|afc|club|city)\b/g, '').replace(/\s+/g, ' ').trim();
-}
-function predictionTeamsMatch(a, b) {
-  const x = normalizeTeamForMatch(a), y = normalizeTeamForMatch(b);
-  if (!x || !y) return false;
-  if (x === y || x.includes(y) || y.includes(x)) return true;
-  const ax = x.split(' ').filter(Boolean), by = y.split(' ').filter(Boolean);
-  return ax.length && by.length && (ax.every(t => by.includes(t)) || by.every(t => ax.includes(t)));
-}
-async function fetchPublicPredictionJson(url, ttlMs = 10 * 60 * 1000) {
-  const cached = publicPredictionCache.get(url);
-  if (cached && cached.expiresAt > Date.now()) return cached.data;
-  const response = await fetch(url, {
-    headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0 (+https://dictateur-pronos.onrender.com)' },
-    signal: AbortSignal.timeout(12000)
-  });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const payload = await response.json();
-  publicPredictionCache.set(url, { data: payload, expiresAt: Date.now() + ttlMs });
-  return payload;
-}
-function asProbability(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return null;
-  return n <= 1 ? n * 100 : n <= 100 ? n : null;
-}
-function normalizeThreeWay(probabilities) {
-  if (!probabilities || typeof probabilities !== 'object') return null;
-  const home = asProbability(probabilities.home ?? probabilities.home_win ?? probabilities.homeWin ?? probabilities['1']);
-  const draw = asProbability(probabilities.draw ?? probabilities.tie ?? probabilities['N'] ?? probabilities.x);
-  const away = asProbability(probabilities.away ?? probabilities.away_win ?? probabilities.awayWin ?? probabilities['2']);
-  if (home === null || away === null) return null;
-  const values = { '1': home, '2': away };
-  if (draw !== null) values.N = draw;
-  const sum = Object.values(values).reduce((a,b) => a+b, 0);
-  if (sum <= 0) return null;
-  for (const key of Object.keys(values)) values[key] = values[key] * 100 / sum;
-  if (values.N !== undefined) {
-    values['1X'] = values['1'] + values.N;
-    values.X2 = values.N + values['2'];
-    values['12'] = values['1'] + values['2'];
+// Sportmonks API v3 : source complémentaire de calendrier.
+// Le jeton reste côté serveur (Render) et les réponses sont mises en cache
+// pour respecter la limite du forfait gratuit.
+let sportmonksFixturesCache = { key: '', date: '', expires: 0, data: [] };
+async function getSportmonksTodayFixtures() {
+  const token = String(process.env.SPORTMONKS_API_TOKEN || '').trim();
+  if (!token) return [];
+  const date = doualaDate();
+  if (sportmonksFixturesCache.key === token && sportmonksFixturesCache.date === date && sportmonksFixturesCache.expires > Date.now()) return sportmonksFixturesCache.data;
+  const url = new URL(`https://api.sportmonks.com/v3/football/fixtures/date/${encodeURIComponent(date)}`);
+  url.searchParams.set('api_token', token);
+  url.searchParams.set('include', 'participants;league;state');
+  url.searchParams.set('per_page', '100');
+  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = payload?.message || payload?.error || '';
+    throw new Error(`Sportmonks HTTP ${response.status}${detail ? ` : ${String(detail).slice(0,160)}` : ''}`);
   }
-  return values;
-}
-function extractPredictGameRows(payload) {
-  const root = payload?.data ?? payload;
-  for (const candidate of [root?.events, root?.items, root?.fixtures, root?.matches, root]) {
-    if (Array.isArray(candidate)) return candidate;
-  }
-  return [];
-}
-function extractPredictGameSignal(event) {
-  const home = event?.homeTeam?.name || event?.homeTeam || event?.teams?.home?.name || event?.home?.name || event?.homeName || event?.home;
-  const away = event?.awayTeam?.name || event?.awayTeam || event?.teams?.away?.name || event?.away?.name || event?.awayName || event?.away;
-  if (typeof home !== 'string' || typeof away !== 'string') return null;
-  const kickoff = event?.kickoff || event?.kickoffUtc || event?.startTime || event?.date || event?.eventDate || null;
-  const direct = normalizeThreeWay(event?.probabilities || event?.outcomeProbabilities || event?.forecast?.probabilities || event?.prediction?.probabilities);
-  if (direct) return { source: 'predict.game', home, away, kickoff, probabilities: direct, url: event?.url || 'https://predict.game/football/predictions/' };
-  const calls = event?.forecasts || event?.predictions || event?.predictors || event?.predictionCards || event?.forecastCards || event?.models || event?.cards || event?.calls || event?.forecast || [];
-  const votes = { '1': 0, N: 0, '2': 0 };
-  for (const call of (Array.isArray(calls) ? calls : Object.values(calls || {}))) {
-    const score = call?.predictedScore || call?.scorePrediction || call?.scoreline || call?.predicted_score;
-    const match = typeof score === 'string' ? score.match(/(\d+)\s*[-:]\s*(\d+)/) : null;
-    const h = match ? Number(match[1]) : Number(score?.home ?? call?.predictedHomeGoals ?? call?.homeGoals);
-    const a = match ? Number(match[2]) : Number(score?.away ?? call?.predictedAwayGoals ?? call?.awayGoals);
-    if (!Number.isFinite(h) || !Number.isFinite(a)) continue;
-    votes[h > a ? '1' : h < a ? '2' : 'N']++;
-  }
-  const total = votes['1'] + votes.N + votes['2'];
-  if (!total) return null;
-  return { source: 'predict.game', home, away, kickoff,
-    probabilities: { '1': votes['1'] * 100 / total, N: votes.N * 100 / total, '2': votes['2'] * 100 / total,
-      '1X': (votes['1'] + votes.N) * 100 / total, X2: (votes.N + votes['2']) * 100 / total,
-      '12': (votes['1'] + votes['2']) * 100 / total },
-    url: event?.url || 'https://predict.game/football/predictions/' };
-}
-async function loadPublicPredictionSignals() {
-  const signals = [];
-  const results = await Promise.allSettled([
-    fetchPublicPredictionJson('https://tipsaudit.com/api/v1/predictions', 8 * 60 * 1000),
-    fetchPublicPredictionJson('https://predict.game/api/v1/en/football/events/upcoming.json', 8 * 60 * 1000)
-  ]);
-  if (results[0].status === 'fulfilled') {
-    const rows = Array.isArray(results[0].value?.predictions) ? results[0].value.predictions : [];
-    for (const row of rows) {
-      if (!row?.home || !row?.away) continue;
-      const probabilities = normalizeThreeWay(row.fair_probabilities || {});
-      if (!probabilities) continue;
-      signals.push({ source: 'TipsAudit', home: row.home, away: row.away, kickoff: row.kickoff_utc,
-        probabilities, url: row.url || 'https://tipsaudit.com' });
-    }
-  } else console.warn('[Consensus] TipsAudit indisponible :', results[0].reason?.message || results[0].reason);
-  if (results[1].status === 'fulfilled') {
-    for (const row of extractPredictGameRows(results[1].value)) {
-      const signal = extractPredictGameSignal(row);
-      if (signal) signals.push(signal);
-    }
-  } else console.warn('[Consensus] predict.game indisponible :', results[1].reason?.message || results[1].reason);
-  console.info(`[Consensus] ${signals.length} signal(aux) de pronostics publics chargé(s) sans clé API.`);
-  return signals;
-}
-function getPublicConsensusForFixture(item, signals) {
-  const fixtureTime = new Date(item.fixture.date).getTime();
-  const matched = (signals || []).filter(row => {
-    if (!predictionTeamsMatch(row.home, item.teams.home.name) || !predictionTeamsMatch(row.away, item.teams.away.name)) return false;
-    const sourceTime = row.kickoff ? new Date(row.kickoff).getTime() : NaN;
-    // Évite de confondre deux rencontres des mêmes équipes à des dates différentes.
-    return !Number.isFinite(sourceTime) || !Number.isFinite(fixtureTime) || Math.abs(sourceTime - fixtureTime) <= 36 * 60 * 60 * 1000;
-  });
-  if (!matched.length) return null;
-  const keys = ['1','N','2','1X','X2','12'];
-  const probabilities = {};
-  for (const key of keys) {
-    const values = matched.map(row => Number(row.probabilities?.[key])).filter(v => Number.isFinite(v) && v >= 0 && v <= 100);
-    if (values.length) probabilities[key] = values.reduce((a,b) => a+b, 0) / values.length;
-  }
-  return { sources: [...new Set(matched.map(x => x.source))], probabilities,
-    sourceCount: matched.length, urls: [...new Set(matched.map(x => x.url).filter(Boolean))] };
-}
-function blendPublicConsensus(markets, consensus) {
-  if (!consensus?.probabilities || !consensus.sourceCount) return markets;
-  const weight = Math.min(0.20, 0.10 * consensus.sources.length);
-  return markets.map(market => {
-    const external = Number(consensus.probabilities[market.market]);
-    if (!Number.isFinite(external)) return market;
-    const independent = Number(market.ownProbability ?? market.probability);
-    const blended = independent * (1 - weight) + external * weight;
-    return { ...market, ownProbability: Number(blended.toFixed(2)), probability: Number(blended.toFixed(2)),
-      source: `DICTATEUR PRONOS (${Math.round((1-weight)*100)} %) + consensus public (${Math.round(weight*100)} %)`,
-      externalConsensus: Number(external.toFixed(2)), externalSources: consensus.sources };
-  });
+  const rows = Array.isArray(payload.data) ? payload.data : (payload.data ? [payload.data] : []);
+  const fixtures = rows.map(row => {
+    const participants = Array.isArray(row.participants) ? row.participants : [];
+    const home = participants.find(team => String(team.meta?.location || '').toLowerCase() === 'home') || participants[0];
+    const away = participants.find(team => String(team.meta?.location || '').toLowerCase() === 'away') || participants.find(team => team.id !== home?.id);
+    if (!home?.name || !away?.name || !row.starting_at) return null;
+    return {
+      fixture: { id: `sportmonks:${row.id}`, date: row.starting_at, status: { short: row.state?.short_code || 'NS' } },
+      teams: { home: { id: `sportmonks-team:${home.id}`, name: home.name }, away: { id: `sportmonks-team:${away.id}`, name: away.name } },
+      league: { name: row.league?.name || 'Sportmonks' }, source: 'Sportmonks'
+    };
+  }).filter(Boolean);
+  sportmonksFixturesCache = { key: token, date, expires: Date.now() + 15 * 60 * 1000, data: fixtures };
+  await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status='connected',last_message=$1,status='connected',updated_at=NOW() WHERE id='sportmonks'`, [`${fixtures.length} rencontre(s) reçue(s) pour le ${date}.`]).catch(() => {});
+  await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('sportmonks',TRUE,$1,$2,$3)`, [response.status, fixtures.length, `Calendrier ${date}`]).catch(() => {});
+  return fixtures;
 }
 
 async function runAutomaticPredictionEngine() {
@@ -1571,6 +1470,26 @@ async function runAutomaticPredictionEngine() {
       try { fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`); if (fixtures.length) fixtureProvider = 'API-FOOTBALL'; console.info(`[Moteur] API-FOOTBALL : ${fixtures.length} rencontre(s) reçue(s).`); }
       catch (error) { console.warn('[Moteur] API-FOOTBALL fixtures en erreur, tentative OpenLigaDB :', error.message); }
     } else console.info('[Moteur] API_FOOTBALL_KEY absente.');
+    if (process.env.SPORTMONKS_API_TOKEN) {
+      try {
+        const sportmonksFixtures = await getSportmonksTodayFixtures();
+        if (!fixtures.length && sportmonksFixtures.length) {
+          fixtures = sportmonksFixtures;
+          fixtureProvider = 'Sportmonks';
+        } else if (sportmonksFixtures.length) {
+          const keyOf = x => `${String(x.teams?.home?.name || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()}|${String(x.teams?.away?.name || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()}|${String(x.fixture?.date || '').slice(0,10)}`;
+          const known = new Set(fixtures.map(keyOf));
+          const extra = sportmonksFixtures.filter(x => !known.has(keyOf(x)));
+          fixtures = fixtures.concat(extra);
+          if (extra.length) fixtureProvider += ' + Sportmonks';
+        }
+        console.info(`[Moteur] Sportmonks complément : ${sportmonksFixtures.length} rencontre(s), ${fixtures.length} au total.`);
+      } catch (error) {
+        console.warn('[Moteur] Sportmonks indisponible, les autres sources restent actives :', error.message);
+        await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status='error',last_message=$1,updated_at=NOW() WHERE id='sportmonks'`, [String(error.message || error).slice(0,240)]).catch(() => {});
+        await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,message) VALUES('sportmonks',FALSE,$1)`, [String(error.message || error).slice(0,240)]).catch(() => {});
+      }
+    }
     if (!fixtures.length) { try { fixtures = await getOpenLigaTodayFixtures(); if (fixtures.length) fixtureProvider = 'OpenLigaDB'; console.info(`[Moteur] OpenLigaDB : ${fixtures.length} rencontre(s) reçue(s).`); } catch (error) { console.warn('[Moteur] OpenLigaDB fixtures en erreur :', error.message); } }
     if (!fixtures.length && process.env.SPORTSCORE_ENABLED === 'true') { try { fixtures = await getSportScoreTodayFixtures(); if (fixtures.length) fixtureProvider = 'SportScore'; console.info(`[Moteur] SportScore : ${fixtures.length} rencontre(s) reçue(s).`); } catch (error) { console.warn('[Moteur] SportScore fixtures en erreur :', error.message); } }
     if (!fixtures.length) {
@@ -1606,7 +1525,6 @@ async function runAutomaticPredictionEngine() {
       .filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short))
       .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
     console.info(`[Moteur] Filtrage calendrier : ${fixtures.length} rencontre(s) brutes, ${upcoming.length} rencontre(s) future(s) admissible(s).`);
-    const publicSignals = await loadPublicPredictionSignals();
     const [pendingIds, scannedIds] = await Promise.all([
       pool.query("SELECT fixture_id FROM auto_prediction_reviews"),
       // Une rencontre écartée faute de statistiques n'est pas bloquée pour toute la journée :
@@ -1645,11 +1563,6 @@ async function runAutomaticPredictionEngine() {
       }
       console.info(`[Moteur] Forme ${fixtureId} : ${item.teams.home.name}=${homeForm?.played || 0}/5 ; ${item.teams.away.name}=${awayForm?.played || 0}/5.`);
       let rawMarkets = buildMarketCandidates(homeForm, awayForm, item.teams.home.name, item.teams.away.name);
-      const publicConsensus = getPublicConsensusForFixture(item, publicSignals);
-      if (rawMarkets.length && publicConsensus) {
-        rawMarkets = blendPublicConsensus(rawMarkets, publicConsensus);
-        console.info(`[Consensus] Fixture ${fixtureId} : ${publicConsensus.sources.join(', ')} ; ${Object.keys(publicConsensus.probabilities).length} marché(s) comparé(s).`);
-      }
       if (!rawMarkets.length) {
         await markAutoFixtureScanned(fixtureId, 'insufficient_stats');
         console.log(`[Moteur] Fixture ${fixtureId} écartée : historique insuffisant (5 matchs terminés minimum par équipe). Nouvelle tentative possible après 6 h.`);
@@ -1693,9 +1606,7 @@ async function runAutomaticPredictionEngine() {
       const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${item.source || 'API-FOOTBALL'}. Ces indicateurs sont dérivés des scores observés ; ils ne constituent pas des xG ni des statistiques de tirs.`;
       const marketSummary = reliableMarkets.slice(0,3).map(m => `${m.label}: ${m.probability.toFixed(1)}%, cote ${m.odds.toFixed(2)}, probabilité bookmaker ${m.oddsProbability.toFixed(1)}%, avantage ${m.edge.toFixed(1)} points`).join(' • ');
       const modelDetail = buildIndependentModel(homeForm, awayForm);
-      const externalCredits = publicConsensus ? publicConsensus.sources.map(source => source === 'TipsAudit' ? 'Data: TipsAudit' : 'predict.game (CC BY 4.0)').join(' ; ') : '';
-      const externalNote = publicConsensus ? ` Avis externes comparés : ${publicConsensus.sources.join(' + ')} ; probabilité externe du marché retenu : ${publicConsensus.probabilities[best.market] !== undefined ? publicConsensus.probabilities[best.market].toFixed(1)+'%' : 'non fournie'} ; pondération cumulée plafonnée à 20 %, le modèle indépendant reste majoritaire. Sources : ${publicConsensus.urls.join(' ; ')}. Attribution : ${externalCredits}.` : ' Aucun avis externe exploitable sur cette rencontre ; le moteur conserve son modèle indépendant.';
-      const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : modèle indépendant de Poisson majoritaire, complété par les avis publics disponibles et 20% maximum de probabilité bookmaker normalisée. ${externalNote} Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
+      const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
       candidates.push({ item, fixtureId, best, analysis, markets: [best] });
       await markAutoFixtureScanned(fixtureId, 'candidate');
     }
@@ -1926,7 +1837,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'openFootball', name:'OpenFootball (CC0)', configured:true, roles:['historical fixtures','historical results'], engineUse:'jeu de données historique ouvert ; pas un flux temps réel' },
       { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'intégré au calendrier de secours et à l’historique des équipes ; pas de cotes fournies' },
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'préparé — pas encore branché au calcul' },
-      { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','statistics','odds'], engineUse:'préparé — pas encore branché au calcul' },
+      { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'source complémentaire de calendrier ; forfait gratuit limité à 4 ligues et 180 requêtes/heure ; statistiques avancées, xG, cotes et prédictions non incluses gratuitement' },
       { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'source de cotes du moteur classique' }
     ];
     res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API','API-FOOTBALL']:['API-FOOTBALL'],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
