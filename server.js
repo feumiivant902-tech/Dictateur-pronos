@@ -235,6 +235,24 @@ async function initDatabase() {
     INSERT INTO consensus_sources(id,name,source_type,status,enabled)
       VALUES('footystats','FootyStats','statistics','prepared',FALSE)
       ON CONFLICT(id) DO NOTHING;
+    CREATE TABLE IF NOT EXISTS consensus_footystats_leagues (
+      league_id TEXT NOT NULL, season_id TEXT NOT NULL, league_name TEXT NOT NULL DEFAULT '',
+      country TEXT NOT NULL DEFAULT '', season_name TEXT NOT NULL DEFAULT '',
+      raw_data JSONB NOT NULL DEFAULT '{}'::jsonb, imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(league_id,season_id)
+    );
+    CREATE TABLE IF NOT EXISTS consensus_footystats_teams (
+      season_id TEXT NOT NULL, team_id TEXT NOT NULL, team_name TEXT NOT NULL DEFAULT '',
+      raw_data JSONB NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(season_id,team_id)
+    );
+    CREATE TABLE IF NOT EXISTS consensus_footystats_matches (
+      season_id TEXT NOT NULL, match_id TEXT NOT NULL, match_date TIMESTAMPTZ,
+      home_name TEXT NOT NULL DEFAULT '', away_name TEXT NOT NULL DEFAULT '',
+      match_status TEXT NOT NULL DEFAULT '', raw_data JSONB NOT NULL,
+      imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(season_id,match_id)
+    );
+    CREATE INDEX IF NOT EXISTS consensus_footystats_matches_date_idx ON consensus_footystats_matches(match_date);
     CREATE INDEX IF NOT EXISTS consensus_checks_source_date_idx ON consensus_source_checks(source_id,checked_at DESC);
     CREATE INDEX IF NOT EXISTS auto_engine_scans_date_idx ON auto_engine_scans(scan_date, scanned_at DESC);
     CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
@@ -1602,6 +1620,81 @@ app.get('/api/admin/consensus', admin, async (req,res) => {
     ]);
     res.json({sources:sources.rows,checks:checks.rows,footystatsKeyMode:process.env.FOOTYSTATS_API_KEY?'personal':'example'});
   } catch(e) { console.error('Consensus status:',e); res.status(500).json({error:'Impossible de charger les sources du consensus.'}); }
+});
+// Import contrôlé : catalogue d'abord, puis une saison choisie par l'administrateur.
+async function fetchFootyStats(endpoint, params = {}) {
+  const key = String(process.env.FOOTYSTATS_API_KEY || 'example').trim();
+  const url = new URL(`https://api.football-data-api.com/${endpoint}`);
+  url.searchParams.set('key', key);
+  for (const [k,v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+  const response = await fetch(url, {headers:{Accept:'application/json'}, signal:AbortSignal.timeout(20000)});
+  const raw = await response.text();
+  let payload; try { payload = JSON.parse(raw); } catch { throw new Error(`Réponse ${endpoint} non JSON (HTTP ${response.status}).`); }
+  if (!response.ok || payload?.success === false || payload?.error) throw new Error(String(payload?.message || payload?.error || `Erreur API ${response.status}`).slice(0,220));
+  const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.data?.leagues) ? payload.data.leagues : Array.isArray(payload?.data?.teams) ? payload.data.teams : Array.isArray(payload?.data?.matches) ? payload.data.matches : [];
+  return {rows,payload,httpStatus:response.status};
+}
+function fsValue(obj, keys, fallback='') { for (const k of keys) if (obj?.[k] !== undefined && obj?.[k] !== null) return String(obj[k]); return fallback; }
+app.get('/api/admin/consensus/footystats/catalog', admin, async (req,res) => {
+  try {
+    const r = await pool.query(`SELECT league_id,season_id,league_name,country,season_name,imported_at FROM consensus_footystats_leagues ORDER BY league_name,season_name LIMIT 2500`);
+    const counts = await pool.query(`SELECT (SELECT COUNT(*) FROM consensus_footystats_teams)::int AS teams,(SELECT COUNT(*) FROM consensus_footystats_matches)::int AS matches`);
+    res.json({leagues:r.rows,counts:counts.rows[0]});
+  } catch(e) { console.error('Catalogue FootyStats:',e); res.status(500).json({error:'Impossible de charger le catalogue FootyStats.'}); }
+});
+app.post('/api/admin/consensus/footystats/import-catalog', admin, async (req,res) => {
+  try {
+    const {rows,httpStatus}=await fetchFootyStats('league-list');
+    if (!rows.length) return res.status(502).json({error:'Le catalogue a répondu, mais aucune ligue/saison exploitable n’a été trouvée.'});
+    const client=await pool.connect(); let imported=0;
+    try {
+      await client.query('BEGIN');
+      for (const x of rows) {
+        const leagueId=fsValue(x,['league_id','competition_id','comp_master_id']) || fsValue(x,['league_name','name']);
+        const seasonRows=Array.isArray(x.season)?x.season:(x.season&&typeof x.season==='object'?[x.season]:[]);
+        for (const season of seasonRows) {
+          const seasonId=fsValue(season,['id']) || fsValue(x,['season_id','seasonID','id_season']);
+          if (!leagueId || !seasonId) continue;
+          await client.query(`INSERT INTO consensus_footystats_leagues(league_id,season_id,league_name,country,season_name,raw_data,imported_at)
+            VALUES($1,$2,$3,$4,$5,$6::jsonb,NOW()) ON CONFLICT(league_id,season_id) DO UPDATE SET league_name=EXCLUDED.league_name,country=EXCLUDED.country,season_name=EXCLUDED.season_name,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,
+            [leagueId,seasonId,fsValue(x,['name','league_name','competition_name']),fsValue(x,['country','country_name']),fsValue(season,['year']) || fsValue(x,['year','season_name']),JSON.stringify({league:x,season})]);
+          imported++;
+        }
+      }
+      await client.query('COMMIT');
+    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('footystats',TRUE,$1,$2,$3)`,[httpStatus,imported,`${imported} ligue(s)/saison(s) importée(s) dans le catalogue.`]);
+    res.json({ok:true,received:rows.length,imported,message:`${imported} entrée(s) ligue/saison enregistrée(s).`});
+  } catch(e) { console.error('Import catalogue FootyStats:',e); res.status(502).json({error:String(e.message||e).slice(0,240)}); }
+});
+app.post('/api/admin/consensus/footystats/import-season', admin, async (req,res) => {
+  const seasonId=String(req.body.season_id||'').trim();
+  if (!/^\d{1,12}$/.test(seasonId)) return res.status(400).json({error:'Identifiant de saison invalide.'});
+  try {
+    const [teams,matches]=await Promise.all([
+      fetchFootyStats('league-teams',{season_id:seasonId,include:'stats'}),
+      fetchFootyStats('league-matches',{season_id:seasonId,max_per_page:600})
+    ]);
+    if (!teams.rows.length && !matches.rows.length) return res.status(502).json({error:'Aucune équipe ni aucun match retourné pour cette saison. Vérifie son identifiant et les droits de ta clé API.'});
+    const client=await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const t of teams.rows) {
+        const id=fsValue(t,['id','team_id','teamID','id_team'],fsValue(t,['name','cleanName'],'unknown'));
+        await client.query(`INSERT INTO consensus_footystats_teams(season_id,team_id,team_name,raw_data,imported_at) VALUES($1,$2,$3,$4::jsonb,NOW()) ON CONFLICT(season_id,team_id) DO UPDATE SET team_name=EXCLUDED.team_name,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,[seasonId,id,fsValue(t,['name','team_name','cleanName']),JSON.stringify(t)]);
+      }
+      for (const m of matches.rows) {
+        const id=fsValue(m,['id','match_id','fixture_id']); if(!id) continue;
+        const ts=Number(m.date_unix||m.timestamp||0); const date=ts>0?new Date(ts*1000):null;
+        await client.query(`INSERT INTO consensus_footystats_matches(season_id,match_id,match_date,home_name,away_name,match_status,raw_data,imported_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,NOW()) ON CONFLICT(season_id,match_id) DO UPDATE SET match_date=EXCLUDED.match_date,home_name=EXCLUDED.home_name,away_name=EXCLUDED.away_name,match_status=EXCLUDED.match_status,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,
+          [seasonId,id,date,fsValue(m,['home_name','homeTeam','home']),fsValue(m,['away_name','awayTeam','away']),fsValue(m,['status','match_status']),JSON.stringify(m)]);
+      }
+      await client.query('COMMIT');
+    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,response_count,message) VALUES('footystats',TRUE,$1,$2)`,[teams.rows.length+matches.rows.length,`Saison ${seasonId} : ${teams.rows.length} équipe(s), ${matches.rows.length} match(s) reçus.`]);
+    res.json({ok:true,seasonId,teams:teams.rows.length,matches:matches.rows.length,message:`Import terminé : ${teams.rows.length} équipe(s) et ${matches.rows.length} match(s). Les données restent isolées du moteur de publication.`});
+  } catch(e) { console.error('Import saison FootyStats:',e); res.status(502).json({error:String(e.message||e).slice(0,240)}); }
 });
 app.post('/api/admin/consensus/footystats/test', admin, async (req,res) => {
   const key = String(process.env.FOOTYSTATS_API_KEY || 'example').trim();
