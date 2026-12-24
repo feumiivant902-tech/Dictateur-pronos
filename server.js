@@ -354,12 +354,17 @@ function summarizeRecentForm(rows, teamId) {
     away: { played: 0, goalsFor: 0, goalsAgainst: 0, points: 0, wins: 0, draws: 0, losses: 0 }
   };
   const sequence = [];
+  const matchDates = [];
+  const goalsByMatch = [];
   for (const game of games) {
     const isHome = String(game.teams?.home?.id) === String(teamId);
     const own = Number(isHome ? game.goals?.home : game.goals?.away);
     const opp = Number(isHome ? game.goals?.away : game.goals?.home);
     if (!Number.isFinite(own) || !Number.isFinite(opp)) continue;
     goalsFor += own; goalsAgainst += opp;
+    const matchDate = game.fixture?.date ? new Date(game.fixture.date) : null;
+    if (matchDate && Number.isFinite(matchDate.getTime())) matchDates.push(matchDate);
+    goalsByMatch.push(own);
     if (opp === 0) cleanSheets++;
     if (own === 0) failedToScore++;
     if (own + opp >= 2) over15++;
@@ -385,6 +390,10 @@ function summarizeRecentForm(rows, teamId) {
   }
   return {
     played:n, wins, draws, losses, sequence, goalsFor, goalsAgainst,
+    latestMatchDate: matchDates.length ? new Date(Math.max(...matchDates.map(d => d.getTime()))).toISOString() : null,
+    daysSinceLastMatch: matchDates.length ? Math.max(0, Math.floor((Date.now() - Math.max(...matchDates.map(d => d.getTime()))) / 86400000)) : null,
+    scoringConsistency: n ? +((goalsByMatch.filter(g => g > 0).length / n) * 100).toFixed(1) : null,
+    goalScoringVariance: n ? +(goalsByMatch.reduce((sum, g) => sum + Math.pow(g - goalsFor / n, 2), 0) / n).toFixed(2) : null,
     avgFor:n ? +(goalsFor/n).toFixed(2) : null,
     avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null,
     avgTotalGoals:n ? +((goalsFor+goalsAgainst)/n).toFixed(2) : null,
@@ -560,28 +569,48 @@ async function getSportScoreTeamForm(teamName) {
 }
 async function getRecentTeamForm(teamId, teamName) {
   if (!teamId && !teamName) return null;
-  if (process.env.API_FOOTBALL_KEY) {
-    try {
-      const season = currentFootballSeason();
-      const from = doualaDateOffset(-120);
-      const to = doualaDateOffset(0);
-      let rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
-      let form = summarizeRecentForm(rows, teamId);
-      if (!form.played) {
-        rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&timezone=Africa%2FDouala`);
-        form = summarizeRecentForm(rows, teamId);
-      }
-      if (form.played >= 5) return { ...form, source: 'API-FOOTBALL' };
-    } catch (error) {
-      console.warn(`API-FOOTBALL indisponible pour la forme de ${teamName || teamId}:`, error.message);
+  // Collecte parallèle des sources activées : une panne ne bloque pas les autres.
+  const attempts = [];
+  if (process.env.API_FOOTBALL_KEY) attempts.push((async () => {
+    const season = currentFootballSeason();
+    const from = doualaDateOffset(-180), to = doualaDateOffset(0);
+    let rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
+    let form = summarizeRecentForm(rows, teamId);
+    if (form.played < 5) {
+      rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&timezone=Africa%2FDouala`);
+      form = summarizeRecentForm(rows, teamId);
     }
+    return form.played >= 5 ? { ...form, source: 'API-FOOTBALL' } : null;
+  })());
+  if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(getOpenLigaTeamForm(teamName));
+  if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(getSportScoreTeamForm(teamName));
+  const settled = await Promise.allSettled(attempts);
+  const forms = settled.filter(x => x.status === 'fulfilled' && x.value && x.value.played >= 5).map(x => x.value);
+  for (const failure of settled.filter(x => x.status === 'rejected')) {
+    console.warn(`Source statistique indisponible pour ${teamName || teamId}:`, failure.reason?.message || failure.reason);
   }
-  try {
-    const openLigaForm = await getOpenLigaTeamForm(teamName);
-    if (openLigaForm) return openLigaForm;
-  } catch (error) { console.warn(`OpenLigaDB indisponible pour la forme de ${teamName || teamId}:`, error.message); }
-  try { return await getSportScoreTeamForm(teamName); }
-  catch (error) { console.warn(`SportScore indisponible pour la forme de ${teamName || teamId}:`, error.message); return null; }
+  if (!forms.length) return null;
+
+  // Comparaison sur les moyennes de buts. On ne fusionne pas les scores bruts
+  // de sources différentes : les périmètres de compétitions peuvent diverger.
+  const ranked = forms.map(form => {
+    const freshness = form.daysSinceLastMatch == null ? 0 : Math.max(0, 1 - form.daysSinceLastMatch / 45);
+    const sample = Math.min(1, form.played / 10);
+    const sourcePriority = form.source === 'API-FOOTBALL' ? 3 : form.source === 'OpenLigaDB' ? 2 : 1;
+    return { form, score: sample * 0.45 + freshness * 0.25 + sourcePriority * 0.10 + (form.played >= 5 ? 0.20 : 0) };
+  }).sort((a,b) => b.score - a.score);
+  const selected = ranked[0].form;
+  const disagreements = forms.filter(other => other !== selected &&
+    (Math.abs(other.avgFor - selected.avgFor) > 0.75 || Math.abs(other.avgAgainst - selected.avgAgainst) > 0.75));
+  return {
+    ...selected,
+    sourcesCompared: forms.map(x => x.source),
+    sourceCount: forms.length,
+    sourceDisagreement: disagreements.length > 0,
+    comparisonNote: forms.length > 1
+      ? (disagreements.length ? `Écart notable entre ${disagreements.length} source(s) et ${selected.source}; source la mieux notée retenue sans fusion.` : `${forms.length} sources cohérentes; ${selected.source} retenue.`)
+      : `Une seule source exploitable : ${selected.source}.`
+  };
 }
 // Modèle indépendant : estimation Poisson construite à partir des buts
 // réellement marqués/encaissés par les deux équipes sur leurs derniers matchs.
@@ -1102,17 +1131,13 @@ function formText(form) {
 async function getAutoDailyUsage(db = pool) {
   const today = doualaDate();
   const result = await db.query(`
-    SELECT
-      (SELECT COUNT(*)::int FROM tickets
-        WHERE source_fixture_id IS NOT NULL
-          AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date) AS published,
-      (SELECT COUNT(*)::int FROM auto_prediction_reviews
-        WHERE status='pending'
-          AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date) AS pending
+    SELECT COUNT(*)::int AS published FROM tickets
+      WHERE source_fixture_id IS NOT NULL
+        AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date
   `, [today]);
   const published = Number(result.rows[0]?.published || 0);
-  const pending = Number(result.rows[0]?.pending || 0);
-  return { published, pending, used: published + pending, remaining: Math.max(0, AUTO_DAILY_LIMIT - published - pending) };
+  // Les propositions sous 58 % sont rejetées : elles ne consomment plus de place quotidienne.
+  return { published, pending: 0, used: published, remaining: Math.max(0, AUTO_DAILY_LIMIT - published) };
 }
 
 async function markAutoFixtureScanned(fixtureId, outcome) {
@@ -1130,6 +1155,12 @@ async function runAutomaticPredictionEngine() {
   autoEngineState.running = true; autoEngineState.enabled = true; autoEngineState.lastError = null;
   let published = 0, queued = 0, analyzed = 0;
   try {
+    // Nettoyage de la file historique : aucune proposition sous 58 % ne doit rester à valider.
+    await pool.query(`UPDATE auto_prediction_reviews
+      SET status='rejected', reviewed_at=NOW(),
+          reason=CONCAT(COALESCE(reason,''), CASE WHEN COALESCE(reason,'')='' THEN '' ELSE ' ' END,
+            'Rejet automatique : probabilité inférieure au seuil de 58 %.')
+      WHERE status='pending' AND confidence < 58`);
     const usageAtStart = await getAutoDailyUsage();
     autoEngineState.dailyUsed = usageAtStart.used;
     autoEngineState.dailyRemaining = usageAtStart.remaining;
@@ -1200,18 +1231,24 @@ async function runAutomaticPredictionEngine() {
       }
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
       const reliableMarkets = markets.filter(m => m.probability >= 55);
-      const best = reliableMarkets[0] || null;
-      // Pas de marché sans cote réelle, sans avantage vérifiable ou sous 55%.
-      // Cela évite de remplir la file admin avec des analyses inexploitables.
+      const best = reliableMarkets.find(m => m.probability >= 58) || null;
+      // Seuil strict : tout marché sous 58 % est écarté automatiquement, sans file admin.
       if (!best) {
-        await markAutoFixtureScanned(fixtureId, 'no_eligible_market');
-        console.log(`Fixture ${fixtureId} ignorée : aucun marché assez solide (cote >= 1,20, edge >= 1,5 point et probabilité >= 55%).`);
+        await markAutoFixtureScanned(fixtureId, 'below_58_rejected');
+        const highest = reliableMarkets[0]?.probability;
+        console.log(`Fixture ${fixtureId} écartée : meilleure probabilité ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}, seuil minimal requis 58%.`);
         continue;
       }
-      const describeForm = (name, form) => `${name} : ${form.played} matchs ; bilan ${form.wins}V-${form.draws}N-${form.losses}D ; ${form.pointsPerGame ?? 'n.d.'} point/match ; différence de buts ${form.goalDifference >= 0 ? '+' : ''}${form.goalDifference} ; moyenne ${form.avgFor} but(s) marqué(s) et ${form.avgAgainst} encaissé(s) ; clean sheets ${form.cleanSheets}/${form.played} (${form.cleanSheetRate ?? 'n.d.'}%) ; BTTS ${form.bothScored}/${form.played} (${form.bothScoredRate ?? 'n.d.'}%) ; over 2,5 ${form.over25}/${form.played} (${form.over25Rate ?? 'n.d.'}%) ; domicile ${form.venue?.home?.played || 0} match(s), extérieur ${form.venue?.away?.played || 0} match(s) ; série ${form.sequence.join('-') || 'n.d.'} ; source ${form.source || 'non précisée'}.`;
+      const describeForm = (name, form) => {
+        const home = form.venue?.home || {}, away = form.venue?.away || {};
+        const venueText = `domicile ${home.played || 0} match(s) (moy. ${home.avgFor ?? 'n.d.'} marqué(s), ${home.avgAgainst ?? 'n.d.'} encaissé(s)); extérieur ${away.played || 0} match(s) (moy. ${away.avgFor ?? 'n.d.'} marqué(s), ${away.avgAgainst ?? 'n.d.'} encaissé(s))`;
+        const freshness = form.daysSinceLastMatch === null ? 'date du dernier match inconnue' : `dernier match il y a ${form.daysSinceLastMatch} jour(s)`;
+        return `${name} : ${form.played} matchs ; bilan ${form.wins}V-${form.draws}N-${form.losses}D ; ${form.pointsPerGame ?? 'n.d.'} point/match ; différence de buts ${form.goalDifference >= 0 ? '+' : ''}${form.goalDifference} ; moyenne ${form.avgFor} but(s) marqué(s) et ${form.avgAgainst} encaissé(s) ; marque dans ${form.scoringConsistency ?? 'n.d.'}% des matchs ; variance offensive ${form.goalScoringVariance ?? 'n.d.'} ; clean sheets ${form.cleanSheets}/${form.played} (${form.cleanSheetRate ?? 'n.d.'}%) ; BTTS ${form.bothScored}/${form.played} (${form.bothScoredRate ?? 'n.d.'}%) ; over 2,5 ${form.over25}/${form.played} (${form.over25Rate ?? 'n.d.'}%) ; ${venueText} ; ${freshness} ; série ${form.sequence.join('-') || 'n.d.'} ; source ${form.source || 'non précisée'} ; ${form.comparisonNote || 'comparaison multi-source non disponible'} ; sources comparées ${(form.sourcesCompared || []).join(', ') || 'n.d.'}.`;
+      };
       const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${item.source || 'API-FOOTBALL'}. Ces indicateurs sont dérivés des scores observés ; ils ne constituent pas des xG ni des statistiques de tirs.`;
       const marketSummary = reliableMarkets.slice(0,3).map(m => `${m.label}: ${m.probability.toFixed(1)}%, cote ${m.odds.toFixed(2)}, probabilité bookmaker ${m.oddsProbability.toFixed(1)}%, avantage ${m.edge.toFixed(1)} points`).join(' • ');
-      const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
+      const modelDetail = buildIndependentModel(homeForm, awayForm);
+      const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
       candidates.push({ item, fixtureId, best, analysis, markets: [best] });
       await markAutoFixtureScanned(fixtureId, 'candidate');
     }
@@ -1233,10 +1270,8 @@ async function runAutomaticPredictionEngine() {
             [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${best.probability.toFixed(1)}%)`,analysis,best.probability>=70,fixtureId,best.probability,JSON.stringify([best])]);
           if (inserted.rowCount) published++;
         } else {
-          const inserted = await client.query(`INSERT INTO auto_prediction_reviews(fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status,markets)
-            VALUES($1,$2,$3,$4,$5,'football',$6,$7,$8,$9,'pending',$10::jsonb) ON CONFLICT(fixture_id) DO NOTHING RETURNING id`,
-            [fixtureId,item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,best.label,best.probability,analysis,`Meilleur marché estimé à ${best.probability.toFixed(1)}%, sous le seuil automatique de 58%. À vérifier avant publication.`,JSON.stringify([best])]);
-          if (inserted.rowCount) queued++;
+          // Garde-fou : ne jamais créer de proposition administrateur sous 58 %.
+          await markAutoFixtureScanned(fixtureId, 'below_58_rejected');
         }
         await client.query('COMMIT');
       } catch (e) {

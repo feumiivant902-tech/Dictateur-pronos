@@ -88,3 +88,46 @@ VÉRIFICATIONS LOCALES
 - package.json : JSON valide.
 - Test unitaire isolé du calcul des indicateurs sur cinq matchs synthétiques : OK.
 - Aucun appel réel aux fournisseurs, test PostgreSQL ou déploiement Render n'a été effectué.
+
+ETAPE 5 — ENRICHISSEMENT DES INDICATEURS DE FORME
+
+Cette version enrichit l'analyse textuelle avec des indicateurs calculés à partir des cinq dernières rencontres terminées disponibles :
+- régularité de marquage (part des matchs avec au moins un but) ;
+- variance des buts marqués (dispersion offensive) ;
+- date du dernier match et ancienneté de cette donnée ;
+- moyennes de buts marqués/encaissés séparées domicile et extérieur ;
+- rappel explicite des buts attendus du modèle de Poisson, qui ne sont PAS des xG basés sur les tirs.
+
+Les seuils de sélection/publication, la limite quotidienne, le workflow À valider et le moteur VIP Montantes ne sont pas modifiés par cette étape.
+
+IMPORTANT :
+- Les nouveaux indicateurs enrichissent le rapport d'analyse ; ils ne constituent pas une validation de précision prédictive.
+- Les xG authentiques, tirs, tirs cadrés et occasions nécessitent une source détaillée sous licence commerciale compatible. Ils ne sont pas simulés.
+- Vérifications effectuées : node --check server.js et validation JSON de package.json.
+- Pas de test réel effectué sur Render, PostgreSQL ni sur les API externes.
+
+ÉTAPE 6 — COMPARAISON MULTI-SOURCE DES FORMES (24/12/2026)
+- Le moteur classique interroge en parallèle les sources de forme activées et disponibles : API-FOOTBALL, OpenLigaDB et SportScore.
+- Une source en erreur ne bloque pas les autres ; les erreurs sont consignées dans les logs serveur.
+- Chaque source doit fournir au moins cinq matchs terminés exploitables.
+- Le moteur compare les moyennes de buts marqués/encaissés et signale les écarts supérieurs à 0,75 but par match.
+- Il ne fusionne pas aveuglément des historiques potentiellement différents : il choisit une source selon la taille de l'échantillon, la fraîcheur et la priorité du fournisseur, puis conserve la provenance et la note de comparaison dans l'analyse.
+- Une divergence est signalée, mais n'est pas présentée comme une validation statistique indépendante. Les fournisseurs peuvent partager des données sous-jacentes.
+- Aucune nouvelle clé ni dépendance n'est nécessaire. Seules les sources activées par leurs variables existantes sont interrogées.
+- Les seuils de publication, les limites quotidiennes, la file « À valider » et le moteur VIP Montantes n'ont pas été modifiés intentionnellement.
+- Vérifications locales : node --check server.js et parsing JSON de package.json. Aucun appel réel aux fournisseurs, test PostgreSQL ou déploiement Render n'a été exécuté.
+
+
+ÉTAPE 7 — FILTRAGE STRICT À 58 %
+- Tout pronostic dont la meilleure probabilité estimée est inférieure à 58 % est écarté automatiquement.
+- Ces pronostics ne sont plus ajoutés à la file administrateur « À valider » et ne consomment plus le quota quotidien.
+- Les anciennes propositions encore en attente avec une confiance inférieure à 58 % sont automatiquement marquées comme rejetées au prochain lancement du moteur.
+- Les pronostics à 58 % ou plus conservent la publication automatique existante.
+- Les règles de la Montante VIP ne sont pas modifiées.
+
+ABSENCES ET COMPOSITIONS (préparation)
+- Aucun fournisseur d'absences, blessures, suspensions ou compositions probables n'a été techniquement et juridiquement validé dans cette étape.
+- Le moteur ne fabrique donc aucune information de joueur indisponible et ne modifie pas ses probabilités sur des données non vérifiées.
+- L'intégration d'un flux fiable sera faite après validation de son API, de ses champs et de ses conditions d'utilisation.
+
+Vérifications effectuées : syntaxe Node.js et structure JSON du package. Aucun appel réel aux fournisseurs, test PostgreSQL ni déploiement Render n'a été effectué.
