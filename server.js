@@ -27,11 +27,6 @@ const CREDIT_PRICE = Math.max(1, Number(process.env.CREDIT_PRICE_XAF || 200));
 const WA = process.env.WHATSAPP_NUMBER || '237687433745';
 const adminEmail = (process.env.ADMIN_EMAIL || 'feumiivant902@gmail.com').trim().toLowerCase();
 const adminPassword = process.env.ADMIN_PASSWORD;
-const sessionSecret = process.env.SESSION_SECRET;
-if (process.env.NODE_ENV === 'production' && (!sessionSecret || sessionSecret === 'CHANGE_THIS_SESSION_SECRET_IN_RENDER')) {
-  console.error('ERREUR : SESSION_SECRET doit être défini avec une valeur secrète forte en production.');
-  process.exit(1);
-}
 
 const FOOTBALL_LEAGUES = [
   ['eng.1','Premier League'],['eng.2','Championship'],['esp.1','La Liga'],['esp.2','La Liga 2'],
@@ -61,7 +56,7 @@ app.get('/health', (req, res) => {
 
 app.use(session({
   store: new PgSession({ pool, tableName: 'user_sessions', createTableIfMissing: true }),
-  secret: sessionSecret || 'development-only-session-secret-change-me',
+  secret: process.env.SESSION_SECRET || 'CHANGE_THIS_SESSION_SECRET_IN_RENDER',
   resave: false,
   saveUninitialized: false,
   cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 7 * 24 * 60 * 60 * 1000 }
@@ -125,6 +120,15 @@ async function initDatabase() {
       subject TEXT NOT NULL, body TEXT NOT NULL, read_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS premium_until TIMESTAMPTZ;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS result_status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS is_montante BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS sport TEXT NOT NULL DEFAULT 'football';
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source_fixture_id TEXT;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS confidence NUMERIC(5,2);
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS markets JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE auto_prediction_reviews ADD COLUMN IF NOT EXISTS markets JSONB NOT NULL DEFAULT '[]'::jsonb;
+    CREATE UNIQUE INDEX IF NOT EXISTS tickets_source_fixture_unique ON tickets(source_fixture_id) WHERE source_fixture_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS auto_prediction_reviews (
       id BIGSERIAL PRIMARY KEY, fixture_id TEXT UNIQUE NOT NULL, home TEXT NOT NULL, away TEXT NOT NULL,
       league TEXT NOT NULL, kickoff TIMESTAMPTZ, sport TEXT NOT NULL DEFAULT 'football',
@@ -203,16 +207,6 @@ async function initDatabase() {
       scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY(fixture_id, scan_date)
     );
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS premium_until TIMESTAMPTZ;
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS result_status TEXT NOT NULL DEFAULT 'pending';
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS is_montante BOOLEAN NOT NULL DEFAULT FALSE;
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS sport TEXT NOT NULL DEFAULT 'football';
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source_fixture_id TEXT;
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS confidence NUMERIC(5,2);
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS markets JSONB NOT NULL DEFAULT '[]'::jsonb;
-    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS selected_market_code TEXT;
-    ALTER TABLE auto_prediction_reviews ADD COLUMN IF NOT EXISTS markets JSONB NOT NULL DEFAULT '[]'::jsonb;
-    CREATE UNIQUE INDEX IF NOT EXISTS tickets_source_fixture_unique ON tickets(source_fixture_id) WHERE source_fixture_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS auto_engine_scans_date_idx ON auto_engine_scans(scan_date, scanned_at DESC);
     CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
   `);
@@ -223,22 +217,14 @@ async function initDatabase() {
     throw new Error('ADMIN_EMAIL est déjà utilisé par un compte utilisateur. Choisissez une adresse libre ou vérifiez le compte existant.');
   }
   if (existingAdmin.rowCount) {
-    const adminId = existingAdmin.rows[0].id;
     if (adminPassword) {
-      const current = await pool.query('SELECT password,email FROM users WHERE id=$1', [adminId]);
-      const passwordMatches = current.rowCount && await bcrypt.compare(adminPassword, current.rows[0].password);
-      if (!passwordMatches) {
-        const passwordHash = await bcrypt.hash(adminPassword, 12);
-        await pool.query('UPDATE users SET email=$1, password=$2 WHERE id=$3', [adminEmail, passwordHash, adminId]);
-      } else if (current.rows[0].email !== adminEmail) {
-        await pool.query('UPDATE users SET email=$1 WHERE id=$2', [adminEmail, adminId]);
-      }
+      await pool.query('UPDATE users SET email=$1, password=$2 WHERE id=$3', [adminEmail, bcrypt.hashSync(adminPassword, 12), existingAdmin.rows[0].id]);
     } else {
-      await pool.query('UPDATE users SET email=$1 WHERE id=$2', [adminEmail, adminId]);
+      await pool.query('UPDATE users SET email=$1 WHERE id=$2', [adminEmail, existingAdmin.rows[0].id]);
     }
   } else if (!emailOwner.rowCount) {
     if (!adminPassword) throw new Error('Définissez ADMIN_PASSWORD dans les variables d’environnement Render avant le premier démarrage.');
-    await pool.query('INSERT INTO users(name,email,password,is_admin) VALUES($1,$2,$3,TRUE)', ['Administrateur', adminEmail, await bcrypt.hash(adminPassword, 12)]);
+    await pool.query('INSERT INTO users(name,email,password,is_admin) VALUES($1,$2,$3,TRUE)', ['Administrateur', adminEmail, bcrypt.hashSync(adminPassword, 12)]);
   }
 }
 
@@ -759,12 +745,6 @@ function evaluateMarketResult(market, homeGoals, awayGoals) {
 }
 function findTicketMarket(ticket) {
   const markets = Array.isArray(ticket.markets) ? ticket.markets : [];
-  const code = String(ticket.selected_market_code || '').trim().toUpperCase();
-  if (code) {
-    const exact = markets.find(m => String(m.market || '').trim().toUpperCase() === code);
-    if (exact) return exact;
-    return { market: code, label: code, probability: ticket.confidence, odds: null };
-  }
   const prediction = String(ticket.prediction || '').trim().toLocaleLowerCase('fr');
   if (!prediction) return null;
   return markets.find(m => {
@@ -861,7 +841,7 @@ async function settleAutomaticTickets() {
   try {
     // Attendre 150 minutes après le coup d'envoi pour éviter de traiter un match encore en cours.
     const pending = await pool.query(`
-      SELECT id, source_fixture_id, home, away, league, prediction, markets, selected_market_code
+      SELECT id, source_fixture_id, home, away, league, prediction, markets
       FROM tickets
       WHERE result_status='pending'
         AND source_fixture_id IS NOT NULL
@@ -1044,10 +1024,10 @@ async function runAutomaticPredictionEngine() {
         if (!currentUsage.remaining) { await client.query('ROLLBACK'); break; }
         const { item, fixtureId, best, analysis } = candidate;
         if (best.probability >= 58) {
-          const inserted = await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets,selected_market_code)
-            VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9,$10::jsonb,$11)
+          const inserted = await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
+            VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9,$10::jsonb)
             ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING RETURNING id`,
-            [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${best.probability.toFixed(1)}%)`,analysis,best.probability>=70,fixtureId,best.probability,JSON.stringify([best]),best.market]);
+            [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${best.probability.toFixed(1)}%)`,analysis,best.probability>=70,fixtureId,best.probability,JSON.stringify([best])]);
           if (inserted.rowCount) published++;
         } else {
           const inserted = await client.query(`INSERT INTO auto_prediction_reviews(fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status,markets)
@@ -1136,10 +1116,10 @@ app.post('/api/admin/auto-engine/review/:id/approve', admin, async (req,res)=>{
       return res.status(400).json({error:'Choisissez un marché proposé avec une cote vérifiée d’au moins 1,20.'});
     }
     const selectedConfidence=Number(selectedMarket.probability||v.confidence||0);
-    await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets,selected_market_code)
-      VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending',$8,$9,$10,$11::jsonb,$12)
+    await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
+      VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending',$8,$9,$10,$11::jsonb)
       ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING`,
-      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify(v.markets||[]),String(selectedMarket.market || '')]);
+      [v.home,v.away,v.league,v.kickoff,prediction,`${v.analysis} • Publication validée manuellement par l’administrateur.`,selectedConfidence>=70,v.sport,v.fixture_id,selectedConfidence,JSON.stringify(v.markets||[])]);
     await client.query("UPDATE auto_prediction_reviews SET status='approved',reviewed_at=NOW() WHERE id=$1",[id]);
     await client.query('COMMIT');res.json({ok:true});
   }catch(e){await client.query('ROLLBACK');console.error(e);res.status(500).json({error:'Impossible de publier ce pronostic.'});}
@@ -1151,33 +1131,22 @@ app.post('/api/admin/auto-engine/review/:id/reject', admin, async (req,res)=>{
 });
 app.post('/api/admin/auto-engine/run', admin, (req,res)=>{if(autoEngineState.running)return res.status(409).json({error:'Une analyse est déjà en cours.'});res.json({ok:true,started:true,message:'Analyse démarrée. Vous pouvez suivre sa progression dans le tableau de bord.'});setImmediate(()=>runAutomaticPredictionEngine().catch(err=>console.error('Lancement manuel du moteur:',err.message)));});
 
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim().replace(/^models\//, '');
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 async function generateGemini(contents, generationConfig = {}) {
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
     body: JSON.stringify({ contents, generationConfig: { temperature: 0.2, maxOutputTokens: 2200, ...generationConfig } }),
-    signal: AbortSignal.timeout(45000)
+    signal: AbortSignal.timeout(90000)
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = payload.error?.message || `Service IA HTTP ${response.status}`;
-    if (response.status === 404) console.error(`Modèle Gemini introuvable (${GEMINI_MODEL}). Vérifiez GEMINI_MODEL dans Render.`);
     throw Object.assign(new Error(message), { status: response.status === 429 ? 429 : 502, provider: true });
   }
   const raw = payload.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
   if (!raw) throw Object.assign(new Error('Le service IA n’a pas retourné de réponse exploitable.'), { status: 502, provider: true });
   return raw;
-}
-function parseGeminiJson(raw) {
-  const text = String(raw || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  try { return JSON.parse(text); } catch {}
-  const start = text.indexOf('{'), end = text.lastIndexOf('}');
-  if (start >= 0 && end > start) {
-    const candidate = text.slice(start, end + 1).replace(/,\s*([}\]])/g, '$1');
-    try { return JSON.parse(candidate); } catch {}
-  }
-  throw Object.assign(new Error('La réponse IA ne contient pas un JSON exploitable.'), { status: 502, provider: true });
 }
 function normalizeTeamName(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\b(fc|cf|sc|ac|as|afc|club|football|de|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
@@ -1273,23 +1242,18 @@ app.post('/api/ai-coupon/analyze', user, (req, res, next) => {
   if (!reserve.rowCount) return res.status(429).json({ error: 'Vous avez utilisé vos 3 analyses gratuites aujourd’hui. Revenez demain.' });
 
   try {
-    const unifiedPrompt = `Tu es l'analyste prudent de DICTATEUR PRONOS. Lis la capture fournie et effectue dans UNE SEULE réponse : extraction fidèle des sélections, évaluation des risques, cohérence des marchés, risque global du combiné et alternative prudente hypothétique. N'invente aucune sélection, cote, statistique, blessure, classement ou donnée en direct. Si un élément est illisible, indique "illisible". Calcule la probabilité implicite uniquement si une cote numérique lisible est fournie (1/cote). Pour les statistiques non présentes dans l'image, indique "données non vérifiées". Ne prétends pas avoir consulté de source externe. Ne présente jamais un pari comme sûr.
-Réponds exclusivement en JSON strict, sans markdown, avec les clés : titre (string), selections (array d'objets {sport,match,marche,choix,cote,risque,justification,statistiques,probabilite_implicite}), cote_totale (string), niveau_global (faible|modere|eleve|indetermine), points_faibles (array), analyse (string), alternative_prudente (string), limites (string), sources (array). Risque par sélection : faible|moyen|élevé|indéterminé. L'alternative est une piste théorique, jamais une garantie. Réponds en français.`;
-    const raw = await generateGemini([{ role: 'user', parts: [{ text: unifiedPrompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], { responseMimeType: 'application/json', maxOutputTokens: 1500, temperature: 0.15 });
+    const extractionPrompt = `Lis cette capture de coupon. Extrais chaque sélection sans inventer. Réponds uniquement en JSON strict avec les clés titre, selections, cote_totale. Chaque sélection doit contenir sport (football|basketball|tennis|autre|indéterminé), match, marche, choix, cote, date (ou vide). Si illisible, écris "illisible". N'évalue pas encore les statistiques. Ne transforme pas une cote en probabilité réelle.`;
+    const extractionRaw = await generateGemini([{ role: 'user', parts: [{ text: extractionPrompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], { responseMimeType: 'application/json', maxOutputTokens: 1600 });
+    let extracted;
+    try { extracted = JSON.parse(extractionRaw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
+    catch { throw Object.assign(new Error('La capture n’a pas pu être lue correctement. Essayez une image plus nette.'), { status: 502, provider: true }); }
+    const sportsContext = await enrichCouponFootballSelections(extracted.selections || []);
+    const analysisPrompt = `Tu es un analyste sportif prudent. Analyse ce coupon en profondeur, mais ne fabrique aucune donnée. Données extraites de la capture : ${JSON.stringify(extracted)}. Données statistiques vérifiées : ${JSON.stringify(sportsContext)}.\nPour chaque sélection, évalue le marché réel, la cohérence du choix, les risques liés au type de pari, la cote et sa probabilité implicite (1/cote si cote numérique), puis compare uniquement aux statistiques réellement fournies. Les statistiques de forme portent sur les 5 derniers matchs; elles ne prouvent pas le résultat futur. Pour basketball/tennis, marchés corners/cartons, blessures, confrontations directes ou classement non documentés, indique explicitement "données non vérifiées". Si le match n'a pas été identifié, ne donne aucune statistique spécifique. Ne prétends jamais avoir consulté des données absentes. Évalue les sélections indépendamment puis le risque global du combiné, l'effet du nombre de sélections et les éventuelles corrélations évidentes. N'affirme pas qu'une sélection est sûre.\nRéponds en JSON strict avec clés: titre (string), selections (array d'objets {sport,match,marche,choix,cote,risque,justification,statistiques,probabilite_implicite}), cote_totale (string), niveau_global (faible|modere|eleve|indetermine), points_faibles (array), analyse (string), alternative_prudente (string), limites (string), sources (array de strings). Risque: faible|moyen|élevé|indéterminé. L'alternative doit être une piste hypothétique, jamais une garantie. Sources doivent mentionner uniquement les données effectivement utilisées. Réponds en français.`;
+    const finalRaw = await generateGemini([{ role: 'user', parts: [{ text: analysisPrompt }] }], { responseMimeType: 'application/json', maxOutputTokens: 2400 });
     let result;
-    try { result = parseGeminiJson(raw); }
-    catch { throw Object.assign(new Error('La capture ou la réponse IA n’a pas pu être interprétée. Essayez une image plus nette.'), { status: 502, provider: true }); }
-    if (!result || !Array.isArray(result.selections)) throw Object.assign(new Error('La réponse IA est incomplète. Réessayez avec une capture plus nette.'), { status: 502, provider: true });
-    // Enrichissement sportif factuel après extraction, sans second appel Gemini.
-    const sportsContext = await enrichCouponFootballSelections(result.selections);
+    try { result = JSON.parse(finalRaw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
+    catch { throw Object.assign(new Error('La réponse de l’analyse est illisible. Réessayez avec une capture plus nette.'), { status: 502, provider: true }); }
     result.limites = [result.limites || '', sportsContext.note].filter(Boolean).join(' ');
-    if (sportsContext.matches.length) {
-      const verifiedSummary = sportsContext.matches.map(m => m.status === 'statistiques_vérifiées'
-        ? `Données vérifiées pour ${m.match} (${m.league || 'championnat non précisé'}) : domicile — ${m.home} Extérieur — ${m.away}`
-        : `${m.match || 'Match'} : ${m.detail || 'statistiques non disponibles'}`).join('\n');
-      result.analyse = [result.analyse || '', 'Complément sportif vérifié :\n' + verifiedSummary].filter(Boolean).join('\n\n');
-    }
-    result.donnees_sportives_verifiees = sportsContext.matches;
     await pool.query('INSERT INTO ai_coupon_analyses(user_id,image_name,result) VALUES($1,$2,$3::jsonb)', [req.session.user.id, (req.file.originalname || 'capture').slice(0,180), JSON.stringify(result)]);
     const used = reserve.rows[0].analyses;
     res.json({ ok: true, result, used, remaining: Math.max(0,3-used) });
@@ -1349,11 +1313,23 @@ app.post('/api/messages/:id/read', user, async (req, res) => {
   catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de mettre à jour le message.' }); }
 });
 
-app.get('/api/history', async (req, res) => {
+app.get('/api/history', user, async (req, res) => {
   try {
-    const r = await pool.query("SELECT id,home,away,league,kickoff,is_premium,is_montante,result_status,status FROM tickets WHERE status='archived' OR result_status IN ('won','lost') ORDER BY id DESC LIMIT 300");
+    // L'administrateur consulte l'historique global ; chaque membre ne voit que ses tickets débloqués.
+    const r = req.session.user.is_admin
+      ? await pool.query("SELECT id,home,away,league,kickoff,is_premium,is_montante,result_status,status FROM tickets ORDER BY id DESC LIMIT 500")
+      : await pool.query("SELECT t.id,t.home,t.away,t.league,t.kickoff,t.is_premium,t.is_montante,t.result_status,t.status,x.created_at AS unlocked_at FROM unlocks x JOIN tickets t ON t.id=x.ticket_id WHERE x.user_id=$1 ORDER BY x.created_at DESC LIMIT 300", [req.session.user.id]);
     res.json({ tickets: r.rows });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger l’historique.' }); }
+});
+
+app.get('/api/public/stats', async (req, res) => {
+  try {
+    const r = await pool.query("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE result_status='won')::int AS won, COUNT(*) FILTER (WHERE result_status='lost')::int AS lost, COUNT(*) FILTER (WHERE result_status='pending' AND status='published')::int AS pending FROM tickets WHERE status IN ('published','archived')");
+    const s = r.rows[0];
+    const settled = s.won + s.lost;
+    res.json({ total: s.total, won: s.won, lost: s.lost, pending: s.pending, hitRate: settled ? Math.round(s.won / settled * 100) : 0 });
+  } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les statistiques publiques.' }); }
 });
 
 app.get('/api/tickets', async (req, res) => {
@@ -1361,13 +1337,20 @@ app.get('/api/tickets', async (req, res) => {
     const u = req.session.user;
     const isAdmin = !!u?.is_admin;
     const uid = u?.id || 0;
+    // Un abonnement actif constitue un accès acheté : on mémorise les tickets Premium/Montantes effectivement proposés au membre.
+    if (u && !isAdmin) {
+      const active = await pool.query('SELECT 1 FROM users WHERE id=$1 AND premium_until>NOW()', [uid]);
+      if (active.rowCount) {
+        await pool.query("INSERT INTO unlocks(user_id,ticket_id) SELECT $1,id FROM tickets WHERE status='published' AND result_status='pending' AND (is_premium=TRUE OR is_montante=TRUE) ON CONFLICT DO NOTHING", [uid]);
+      }
+    }
     const result = await pool.query(`
       SELECT t.*,
         CASE WHEN t.is_montante THEN ($1::boolean OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=$2 AND pu.premium_until>NOW()))
              WHEN NOT t.is_premium OR $1::boolean OR EXISTS(SELECT 1 FROM unlocks x WHERE x.user_id=$2 AND x.ticket_id=t.id)
                   OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=$2 AND pu.premium_until>NOW()) THEN TRUE ELSE FALSE END AS unlocked
       FROM tickets t
-      WHERE t.status='published' AND (NOT t.is_montante OR $1::boolean OR EXISTS(SELECT 1 FROM users mu WHERE mu.id=$2 AND mu.premium_until>NOW()))
+      WHERE t.status='published' AND t.result_status='pending' AND (NOT t.is_montante OR $1::boolean OR EXISTS(SELECT 1 FROM users mu WHERE mu.id=$2 AND mu.premium_until>NOW()))
       ORDER BY t.id DESC`, [isAdmin, uid]);
     res.json({ tickets: result.rows.map(t => ({ ...t, id: Number(t.id), prediction: t.unlocked ? t.prediction : null, analysis: t.unlocked ? t.analysis : null })) });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les pronostics.' }); }
@@ -1456,11 +1439,11 @@ app.post('/api/admin/messages', admin, async (req,res)=>{
 
 app.post('/api/admin/tickets', admin, async (req, res) => {
   try {
-    const { home, away, league, kickoff, prediction, analysis, is_premium, is_montante, selected_market_code } = req.body;
+    const { home, away, league, kickoff, prediction, analysis, is_premium, is_montante } = req.body;
     if (!home || !away || !league || !prediction) return res.status(400).json({ error: 'Tous les champs obligatoires doivent être remplis.' });
     const montante = !!is_montante;
-    const result = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,selected_market_code)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'published',$9) RETURNING id`, [String(home).trim(), String(away).trim(), String(league).trim(), kickoff || null, String(prediction).trim(), analysis || '', montante ? true : !!is_premium, montante, String(selected_market_code || '').trim().toUpperCase() || null]);
+    const result = await pool.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'published') RETURNING id`, [String(home).trim(), String(away).trim(), String(league).trim(), kickoff || null, String(prediction).trim(), analysis || '', montante ? true : !!is_premium, montante]);
     res.json({ ok: true, id: Number(result.rows[0].id) });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de publier le pronostic.' }); }
 });
@@ -1484,35 +1467,12 @@ app.post('/api/admin/tickets/:id/restore', admin, async (req, res) => {
     res.json({ ok: true });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de restaurer ce ticket.' }); }
 });
-async function learnManualResultIfPossible(ticketId, resultStatus) {
-  if (!process.env.API_FOOTBALL_KEY || !['won','lost'].includes(resultStatus)) return;
-  const found = await pool.query(`SELECT id,source_fixture_id,home,away,league,prediction,markets,selected_market_code,confidence
-    FROM tickets WHERE id=$1`, [ticketId]);
-  const ticket = found.rows[0];
-  if (!ticket?.source_fixture_id) return; // Pas de score officiel lié : ne pas inventer de buts.
-  const rows = await apiFootball(`/fixtures?id=${encodeURIComponent(ticket.source_fixture_id)}&timezone=Africa%2FDouala`);
-  const fixture = rows[0];
-  if (!fixture || !['FT','AET','PEN'].includes(fixture.fixture?.status?.short)) return;
-  const hg = Number(fixture.score?.fulltime?.home ?? fixture.goals?.home);
-  const ag = Number(fixture.score?.fulltime?.away ?? fixture.goals?.away);
-  if (!Number.isInteger(hg) || !Number.isInteger(ag)) return;
-  const market = findTicketMarket(ticket);
-  if (!market) return;
-  const actualWon = evaluateMarketResult(market.market, hg, ag);
-  if (actualWon === null || (actualWon ? 'won' : 'lost') !== resultStatus) return;
-  await recordLearningFromSettledTicket(ticket, market, hg, ag, actualWon);
-}
-
 app.post('/api/admin/tickets/:id/result', admin, async (req, res) => {
   try {
     const result = req.body.result_status;
     if (!['pending', 'won', 'lost'].includes(result)) return res.status(400).json({ error: 'Résultat invalide.' });
     const r = await pool.query("UPDATE tickets SET result_status=$1 WHERE id=$2 AND status='published'", [result, Number(req.params.id)]);
     if (!r.rowCount) return res.status(404).json({ error: 'Pronostic introuvable.' });
-    if (result === 'won' || result === 'lost') {
-      try { await learnManualResultIfPossible(Number(req.params.id), result); }
-      catch (learningError) { console.warn('Apprentissage après validation manuelle indisponible :', learningError.message); }
-    }
     res.json({ ok: true });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de modifier le résultat.' }); }
 });
