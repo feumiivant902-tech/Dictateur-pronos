@@ -1,16 +1,13 @@
-DICTATEUR PRONOS — Analyse étendue du moteur classique
+CORRECTION AFFICHAGE DU CATALOGUE FOOTYSTATS
 
-Modification ciblée :
-- Le moteur classique peut examiner jusqu'à 10 rencontres par cycle au lieu de 6.
-- Il examine les rencontres encore non traitées disponibles, dans la limite de 10.
-- La limite quotidienne de 5 publications est conservée.
-- Les seuils de fiabilité, le seuil VIP de 70 %, la validation manuelle dans « À valider » et les critères des Montantes VIP ne sont pas modifiés.
-- L'analyse des Montantes VIP conserve sa limite séparée de 6 rencontres.
+Le catalogue était bien récupéré côté serveur, mais l'interface n'affichait que les 80 premières saisons.
+Cette version ajoute une recherche par nom de championnat, pays, saison ou identifiant et affiche toutes les entrées renvoyées par le serveur (jusqu'à la limite de 2500 déjà configurée).
 
-Installation :
-1. Faites une copie de sauvegarde de votre server.js actuel.
-2. Remplacez uniquement server.js par celui de cette archive.
-3. Ne modifiez aucune variable d'environnement.
-4. Déployez manuellement sur Render et attendez le statut Live.
+INSTALLATION RENDER :
+1. Remplacer uniquement index.html par celui de cette archive.
+2. Ne pas remplacer server.js ni package.json.
+3. Enregistrer puis déployer sur Render.
+4. Se reconnecter comme administrateur, ouvrir Consensus Intelligence, puis Actualiser le catalogue.
+5. Rechercher par exemple Premier League, Espagne, Italie, Allemagne ou France.
 
-Remarque : l'analyse de davantage de rencontres peut augmenter les appels aux fournisseurs de données. La disponibilité dépend de leurs quotas et limites d'accès.
+Aucune réimportation du catalogue n'est normalement nécessaire. Cette correction ne modifie pas le moteur de pronostics.
