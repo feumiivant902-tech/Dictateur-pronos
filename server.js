@@ -1608,11 +1608,21 @@ async function runAutomaticPredictionEngine() {
       const modelDetail = buildIndependentModel(homeForm, awayForm);
       const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
       candidates.push({ item, fixtureId, best, analysis, markets: [best] });
-      await markAutoFixtureScanned(fixtureId, 'candidate');
     }
 
     candidates.sort((a,b) => b.best.edge - a.best.edge || b.best.probability - a.best.probability || new Date(a.item.fixture.date)-new Date(b.item.fixture.date));
-    const selected = candidates.slice(0, usageAtStart.remaining);
+    // Contrôle Gemini obligatoire pour TOUS les pronostics classiques et VIP.
+    // L'IA peut refuser un dossier, mais ne peut jamais modifier les chiffres calculés.
+    const reviewBatch = candidates.slice(0, usageAtStart.remaining);
+    const aiRejected = reviewBatch.length ? await reviewStandardPredictionCandidatesWithGemini(reviewBatch) : [];
+    const rejectedIds = new Set(aiRejected.map(x => String(x.fixture_id)));
+    for (const rejected of aiRejected) {
+      const candidate = reviewBatch.find(c => String(c.fixtureId) === String(rejected.fixture_id));
+      if (candidate) await markAutoFixtureScanned(candidate.fixtureId, 'ai_rejected');
+      console.warn(`[Moteur] Candidat écarté par Gemini ${rejected.fixture_id}: ${rejected.reason}`);
+    }
+    const approved = reviewBatch.filter(c => !rejectedIds.has(String(c.fixtureId)));
+    const selected = approved;
     for (const candidate of selected) {
       const client = await pool.connect();
       try {
@@ -1621,24 +1631,23 @@ async function runAutomaticPredictionEngine() {
         const currentUsage = await getAutoDailyUsage(client);
         if (!currentUsage.remaining) { await client.query('ROLLBACK'); break; }
         const { item, fixtureId, best, analysis } = candidate;
-        if (best.probability >= 55) {
-          const inserted = await client.query(`INSERT INTO auto_prediction_reviews
-            (fixture_id,home,away,league,kickoff,sport,suggested_prediction,confidence,analysis,reason,status,markets)
-            VALUES($1,$2,$3,$4,$5,'football',$6,$7,$8,'En attente de validation manuelle par l’administrateur.','pending',$9::jsonb)
-            ON CONFLICT (fixture_id) DO NOTHING RETURNING id`,
-            [fixtureId,item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,
-             `${best.label} (${best.probability.toFixed(1)}%)`,best.probability,analysis,JSON.stringify([best])]);
-          if (inserted.rowCount) queued++;
-        } else {
-          // Garde-fou : ne jamais créer de proposition administrateur sous 55 %.
-          await markAutoFixtureScanned(fixtureId, 'below_55_rejected');
-        }
+        const premium = Number(best.probability) >= 70;
+        const aiNote = 'Contrôle Gemini effectué après validation statistique : dossier jugé cohérent. Gemini n’a modifié aucune cote ni probabilité.';
+        const inserted = await client.query(`INSERT INTO tickets
+          (home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
+          VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9,$10::jsonb)
+          ON CONFLICT DO NOTHING RETURNING id`,
+          [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,
+           `${best.label} (${best.probability.toFixed(1)}%)`,`${analysis} ${aiNote}`,premium,fixtureId,best.probability,JSON.stringify([best])]);
+        if (inserted.rowCount) published++;
+        await client.query(`INSERT INTO auto_engine_scans(fixture_id,scan_date,outcome) VALUES($1,$2,$3) ON CONFLICT(fixture_id,scan_date) DO UPDATE SET outcome=EXCLUDED.outcome,scanned_at=NOW()`, [String(fixtureId), doualaDate(), inserted.rowCount ? 'published' : 'duplicate']);
         await client.query('COMMIT');
       } catch (e) {
         await client.query('ROLLBACK').catch(()=>{});
         throw e;
       } finally { client.release(); }
     }
+    // Les dossiers approuvés mais au-delà du quota restent réessayables au prochain cycle.
 
     const finalUsage = await getAutoDailyUsage();
     autoEngineState.dailyUsed = finalUsage.used;
@@ -1896,12 +1905,119 @@ app.post('/api/admin/auto-engine/run', admin, (req,res)=>{if(autoEngineState.run
 
 // Moteur distinct des Montantes VIP : sélection renforcée, une publication maximum par jour.
 let montanteRunning = false;
+
+// Collecte de calendrier multi-sources pour la montante VIP.
+// API-Football n'est plus obligatoire : les sources alternatives sont essayées
+// une par une. Les sélections restent bloquées si les statistiques ou les cotes
+// vérifiables ne sont pas disponibles.
+async function getMontanteFixtures(day) {
+  const providers = [];
+  if (process.env.API_FOOTBALL_KEY) providers.push(['API-FOOTBALL', async () => await apiFootball(`/fixtures?date=${day}&timezone=Africa%2FDouala`)]);
+  if (process.env.SPORTMONKS_API_TOKEN) providers.push(['Sportmonks', getSportmonksTodayFixtures]);
+  providers.push(['OpenLigaDB', getOpenLigaTodayFixtures]);
+  if (process.env.SPORTSCORE_ENABLED === 'true') providers.push(['SportScore', getSportScoreTodayFixtures]);
+  providers.push(['ESPN', getEspnTodayFootballFixtures]);
+  if (footballDataToken()) providers.push(['Football-Data.org', getFootballDataTodayFixtures]);
+  providers.push(['TheSportsDB', getTheSportsDbTodayFixtures]);
+
+  const all = [];
+  const seen = new Set();
+  for (const [name, load] of providers) {
+    try {
+      const rows = await load();
+      for (const row of (Array.isArray(rows) ? rows : [])) {
+        const home = String(row.teams?.home?.name || '').trim();
+        const away = String(row.teams?.away?.name || '').trim();
+        const date = String(row.fixture?.date || '').slice(0, 16);
+        const key = `${normalizeOddsText(home)}|${normalizeOddsText(away)}|${date}`;
+        if (!home || !away || !row.fixture?.date || seen.has(key)) continue;
+        seen.add(key);
+        all.push({ ...row, source: row.source || name });
+      }
+      console.info(`[Montante] ${name}: ${Array.isArray(rows) ? rows.length : 0} rencontre(s).`);
+    } catch (error) {
+      console.warn(`[Montante] Source calendrier ${name} indisponible:`, error.message);
+    }
+  }
+  return all;
+}
+
+async function reviewStandardPredictionCandidatesWithGemini(candidates) {
+  if (!process.env.GEMINI_API_KEY) throw new Error('Publication suspendue : GEMINI_API_KEY est absente, contrôle IA obligatoire.');
+  if (!Array.isArray(candidates) || !candidates.length) return [];
+  const dossier = candidates.map(c => ({
+    fixture_id: String(c.fixtureId), match: `${c.item.teams.home.name} — ${c.item.teams.away.name}`,
+    league: c.item.league?.name || 'Football', kickoff: c.item.fixture.date,
+    selection: c.best.label, market: c.best.market, probability_percent: c.best.probability,
+    decimal_odds: c.best.odds, bookmaker_probability_percent: c.best.oddsProbability,
+    edge_points: c.best.edge, expected_value: c.best.expectedValue,
+    bookmaker: c.best.bookmaker || null, analysis: String(c.analysis || '').slice(0,1800)
+  }));
+  const raw = await generateGemini([{ role:'user', parts:[{ text:
+    `Tu es l'auditeur qualité et risque de DICTATEUR PRONOS. Examine chaque pronostic calculé par le moteur statistique. Vérifie la cohérence entre match, marché, sélection, statistiques décrites et chiffres fournis. Tu ne dois JAMAIS recalculer, inventer ou modifier les probabilités, cotes, équipes ou statistiques. Tu ne dois pas proposer un autre pari. Rejette seulement les dossiers manifestement incohérents, contradictoires ou insuffisamment documentés. Pour chaque identifiant, donne exactement une décision. Réponds uniquement en JSON strict : {"rejected":[{"fixture_id":"identifiant exact","reason":"motif bref"}],"approved_fixture_ids":["identifiant exact"]}. Chaque identifiant reçu doit apparaître dans une seule des deux listes. Aucun identifiant supplémentaire. Si aucun problème manifeste, approuve le candidat.
+DOSSIERS : ${JSON.stringify(dossier)}` }] }], { responseMimeType:'application/json', maxOutputTokens:1400 }, 40000);
+  const cleaned = String(raw).replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
+  let parsed;
+  try { parsed = JSON.parse(cleaned); } catch { throw new Error('Contrôle Gemini des pronostics impossible : réponse JSON invalide. Aucun pronostic ne sera publié.'); }
+  if (!parsed || !Array.isArray(parsed.rejected) || !Array.isArray(parsed.approved_fixture_ids)) throw new Error('Contrôle Gemini incomplet : format invalide. Aucun pronostic ne sera publié.');
+  const validIds = new Set(candidates.map(c=>String(c.fixtureId)));
+  const rejected = new Map();
+  for (const item of parsed.rejected) {
+    const id = String(item?.fixture_id ?? '');
+    if (!validIds.has(id) || rejected.has(id)) throw new Error('Contrôle Gemini invalide : identifiant rejeté inconnu ou dupliqué. Aucun pronostic ne sera publié.');
+    rejected.set(id,String(item.reason || 'Risque ou incohérence signalé par Gemini').slice(0,240));
+  }
+  const approved = new Set();
+  for (const value of parsed.approved_fixture_ids) {
+    const id=String(value);
+    if (!validIds.has(id) || approved.has(id) || rejected.has(id)) throw new Error('Contrôle Gemini invalide : identifiant approuvé inconnu ou dupliqué. Aucun pronostic ne sera publié.');
+    approved.add(id);
+  }
+  for (const id of validIds) if (!approved.has(id) && !rejected.has(id)) throw new Error('Contrôle Gemini incomplet : tous les pronostics doivent être évalués. Aucun pronostic ne sera publié.');
+  return [...rejected].map(([fixture_id,reason])=>({fixture_id,reason}));
+}
+
+async function reviewMontanteCandidatesWithGemini(candidates) {
+  if (!process.env.GEMINI_API_KEY) throw new Error('Montante suspendue : GEMINI_API_KEY est absente, contrôle IA impossible.');
+  if (!Array.isArray(candidates) || !candidates.length) return [];
+  const dossier = candidates.map(c => ({
+    fixture_id: c.fixture_id, match: `${c.home} — ${c.away}`, league: c.league,
+    kickoff: c.kickoff, market: c.market.market, selection: c.market.label,
+    probability_percent: c.market.probability, decimal_odds: c.market.odds,
+    edge_points: c.market.edge, expected_value: c.market.expectedValue,
+    odds_source: c.market.oddsSource || c.market.bookmaker || null,
+    statistics_source: c.statisticsSource || null,
+    data_quality: c.dataQuality || null
+  }));
+  const raw = await generateGemini([{
+    role: 'user',
+    parts: [{ text: `Tu es un auditeur de risque football. Contrôle les candidats calculés par un moteur statistique indépendant. Tu ne dois JAMAIS recalculer, inventer ou modifier les probabilités, cotes ou statistiques. Rejette uniquement un candidat présentant une incohérence manifeste, des données insuffisantes/contradictoires, un marché mal associé au match, ou un risque évident. Ne rejette pas simplement parce que le pari est incertain. Réponds uniquement en JSON strict sous la forme {"rejected":[{"fixture_id":"...","reason":"..."}],"approved_fixture_ids":["..."]}. Les identifiants doivent être repris exactement. Si aucun problème manifeste, rejected doit être [].
+CANDIDATS : ${JSON.stringify(dossier)}` }]
+  }], { maxOutputTokens: 700 }, 35000);
+  const cleaned = String(raw).replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  let parsed;
+  try { parsed = JSON.parse(cleaned); } catch { throw new Error('Contrôle IA de la montante impossible : réponse Gemini non conforme au JSON attendu.'); }
+  if (!parsed || !Array.isArray(parsed.rejected) || !Array.isArray(parsed.approved_fixture_ids)) {
+    throw new Error('Contrôle IA de la montante impossible : format de réponse invalide.');
+  }
+  const validIds = new Set(candidates.map(c => String(c.fixture_id)));
+  const rejectedIds = new Set(parsed.rejected.filter(x => x && validIds.has(String(x.fixture_id))).map(x => String(x.fixture_id)));
+  const approvedIds = new Set(parsed.approved_fixture_ids.map(String).filter(id => validIds.has(id)));
+  for (const id of validIds) {
+    if (!rejectedIds.has(id) && !approvedIds.has(id)) throw new Error('Contrôle IA incomplet : un ou plusieurs candidats n’ont pas été évalués. Aucun pari ne sera publié.');
+  }
+  return parsed.rejected
+    .filter(x => x && validIds.has(String(x.fixture_id)))
+    .map(x => ({ fixture_id: String(x.fixture_id), reason: String(x.reason || 'Risque signalé par le contrôle IA').slice(0, 240) }));
+}
+
 async function getMontanteAutomationState() {
   const r = await pool.query(`SELECT *, (enabled AND ends_at > NOW()) AS active FROM montante_automation WHERE id=1`);
   return r.rows[0];
 }
 async function runAutomaticMontanteEngine() {
-  if (montanteRunning || !process.env.API_FOOTBALL_KEY) return { skipped:true, reason:montanteRunning?'Analyse montante déjà en cours':'API_FOOTBALL_KEY manquante' };
+  if (montanteRunning) return { skipped:true, reason:'Analyse montante déjà en cours' };
+  if (!process.env.GEMINI_API_KEY) return { skipped:true, reason:'GEMINI_API_KEY manquante : contrôle IA obligatoire avant publication VIP.' };
   montanteRunning = true;
   try {
     const state = await getMontanteAutomationState();
@@ -1917,8 +2033,8 @@ async function runAutomaticMontanteEngine() {
     try {
       const existing = await pool.query(`SELECT id FROM montante_automation_runs WHERE run_date=$1::date`,[day]);
       if (existing.rowCount) return { skipped:true, reason:'Analyse du jour déjà enregistrée' };
-      const fixtures = await apiFootball(`/fixtures?date=${day}&timezone=Africa%2FDouala`);
-      const upcoming = (Array.isArray(fixtures)?fixtures:[]).filter(x=>x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date)>new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short)).slice(0,6);
+      const fixtures = await getMontanteFixtures(day);
+      const upcoming = (Array.isArray(fixtures)?fixtures:[]).filter(x=>x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date)>new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short)).sort((a,b)=>new Date(a.fixture.date)-new Date(b.fixture.date)).slice(0,20);
       const candidates=[];
       for (const item of upcoming) {
         let homeForm, awayForm;
@@ -1929,23 +2045,34 @@ async function runAutomaticMontanteEngine() {
         try { const lc=await getLearningContext(item.teams.home.name,item.teams.away.name,item.league?.name||'Football'); raw=applyLearningToMarkets(raw,lc); } catch(e) {}
         let odds=[];
         if (process.env.THE_ODDS_API_KEY) { try { odds=odds.concat(await getOddsApiRowsForFixture(item)); } catch(e) { console.warn('Cotes montante The Odds API:',e.message); } }
-        try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) {}
+        if (process.env.API_FOOTBALL_KEY && !String(item.fixture.id).startsWith('sportmonks:')) {
+          try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) { console.warn('Cotes API-FOOTBALL montante:', e.message); }
+        }
         const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=65 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
         if (!eligible.length) continue;
         const best=eligible[0];
-        candidates.push({fixture_id:String(item.fixture.id),home:item.teams.home.name,away:item.teams.away.name,league:item.league?.name||'Football',kickoff:item.fixture.date,market:best});
+        candidates.push({fixture_id:String(item.fixture.id),home:item.teams.home.name,away:item.teams.away.name,league:item.league?.name||'Football',kickoff:item.fixture.date,market:best,statisticsSource:[homeForm.source,awayForm.source].filter(Boolean).join(' / '),dataQuality:homeForm.comparisonNote||awayForm.comparisonNote||null});
       }
       candidates.sort((a,b)=>b.market.probability-a.market.probability || b.market.edge-a.market.edge || b.market.expectedValue-a.market.expectedValue);
+      // Gemini intervient après le calcul statistique : il peut seulement écarter
+      // un candidat incohérent, jamais créer une sélection ni modifier les chiffres.
+      let aiRejected = [];
+      if (candidates.length) {
+        aiRejected = await reviewMontanteCandidatesWithGemini(candidates);
+        const rejectedIds = new Set(aiRejected.map(x => x.fixture_id));
+        for (const rejected of aiRejected) console.warn(`[Montante] Candidat écarté par Gemini ${rejected.fixture_id}: ${rejected.reason}`);
+      }
+      const approvedCandidates = candidates.filter(c => !aiRejected.some(x => x.fixture_id === String(c.fixture_id)));
       let choice=null;
       // D'abord le simple, si sa cote atteint déjà 1,50.
-      const singles=candidates.filter(c=>c.market.odds>=1.50);
+      const singles=approvedCandidates.filter(c=>c.market.odds>=1.50);
       if (singles.length) choice={legs:[singles[0]],odds:singles[0].market.odds,probability:singles[0].market.probability};
       // Sinon, essayer des combinés de 2 ou 3 matchs distincts, sans sélection corrélée du même match.
       if (!choice) {
         const combinations=[];
-        for (let i=0;i<candidates.length;i++) for (let j=i+1;j<candidates.length;j++) {
-          combinations.push([candidates[i],candidates[j]]);
-          for (let k=j+1;k<candidates.length;k++) combinations.push([candidates[i],candidates[j],candidates[k]]);
+        for (let i=0;i<approvedCandidates.length;i++) for (let j=i+1;j<approvedCandidates.length;j++) {
+          combinations.push([approvedCandidates[i],approvedCandidates[j]]);
+          for (let k=j+1;k<approvedCandidates.length;k++) combinations.push([approvedCandidates[i],approvedCandidates[j],approvedCandidates[k]]);
         }
         const eligibleCombos=combinations.map(legs=>({legs,odds:legs.reduce((v,x)=>v*Number(x.market.odds),1),probability:legs.reduce((v,x)=>v*(Number(x.market.probability)/100),1)*100}))
           .filter(c=>c.odds>=1.50 && c.probability>=25)
@@ -1953,8 +2080,8 @@ async function runAutomaticMontanteEngine() {
         if(eligibleCombos.length){const bestCombo=eligibleCombos[0];choice={legs:bestCombo.legs,odds:Number(bestCombo.odds.toFixed(2)),probability:Number(bestCombo.probability.toFixed(1))};}
       }
       if (!choice) {
-        const message=`Aucune montante publiée : ${candidates.length} sélection(s) répondant aux critères renforcés, mais aucune cote totale ≥ 1,50 avec un dossier suffisant.`;
-        await pool.query(`INSERT INTO montante_automation_runs(run_date,outcome,message,details) VALUES($1::date,'no_pick',$2,$3::jsonb) ON CONFLICT(run_date) DO NOTHING`,[day,message,JSON.stringify(candidates.map(c=>({fixture_id:c.fixture_id,probability:c.market.probability,odds:c.market.odds})))]);
+        const message=`Aucune montante publiée : ${approvedCandidates.length} sélection(s) restantes après contrôle statistique et IA (${aiRejected.length} écartée(s)). Cotes et dossier insuffisants pour atteindre une cote totale ≥ 1,50.`;
+        await pool.query(`INSERT INTO montante_automation_runs(run_date,outcome,message,details) VALUES($1::date,'no_pick',$2,$3::jsonb) ON CONFLICT(run_date) DO NOTHING`,[day,message,JSON.stringify({approved:approvedCandidates.map(c=>({fixture_id:c.fixture_id,probability:c.market.probability,odds:c.market.odds})),rejected:aiRejected})]);
         await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message=$1,updated_at=NOW() WHERE id=1`,[message]);
         return {ok:true,published:0,message};
       }
@@ -1984,11 +2111,11 @@ async function runAutomaticMontanteEngine() {
   } finally { montanteRunning=false; }
 }
 app.get('/api/admin/montante-automation',admin,async(req,res)=>{
-  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!process.env.API_FOOTBALL_KEY,oddsConfigured:!!process.env.THE_ODDS_API_KEY}); }
+  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.API_FOOTBALL_KEY||process.env.SPORTMONKS_API_TOKEN||process.env.THE_ODDS_API_KEY),oddsConfigured:!!(process.env.THE_ODDS_API_KEY||process.env.API_FOOTBALL_KEY),aiConfigured:!!process.env.GEMINI_API_KEY}); }
   catch(e){res.status(500).json({error:'Impossible de charger l’automatisation des montantes.'});}
 });
 app.post('/api/admin/montante-automation/start',admin,async(req,res)=>{
-  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.API_FOOTBALL_KEY)return res.status(400).json({error:'API_FOOTBALL_KEY est nécessaire.'});
+  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY&&!process.env.API_FOOTBALL_KEY)return res.status(400).json({error:'Une source de cotes vérifiables est nécessaire : configure The Odds API ou API-Football.'});
     const r=await pool.query(`UPDATE montante_automation SET enabled=TRUE,starts_at=NOW(),ends_at=NOW()+($1::int * INTERVAL '1 day'),last_publish_date=NULL,last_message=$2,updated_at=NOW() WHERE id=1 RETURNING *`,[days,`Automatisation activée pour ${days} jour(s).`]); res.json({ok:true,state:r.rows[0],message:`Automatisation activée pour ${days} jour(s).`}); setImmediate(()=>runAutomaticMontanteEngine());
   }catch(e){res.status(500).json({error:'Impossible de démarrer l’automatisation.'});}
 });
