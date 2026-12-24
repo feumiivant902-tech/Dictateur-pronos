@@ -738,7 +738,7 @@ async function getTheSportsDbTeamForm(teamName) {
   return form.played >= 5 ? { ...form, source: 'TheSportsDB' } : null;
 }
 
-async function getRecentTeamForm(teamId, teamName, leagueName = '') {
+async function getRecentTeamForm(teamId, teamName) {
   if (!teamId && !teamName) return null;
   // Collecte parallèle des sources activées : une panne ne bloque pas les autres.
   const attempts = [];
@@ -775,16 +775,14 @@ async function getRecentTeamForm(teamId, teamName, leagueName = '') {
   const selected = ranked[0].form;
   const disagreements = forms.filter(other => other !== selected &&
     (Math.abs(other.avgFor - selected.avgFor) > 0.75 || Math.abs(other.avgAgainst - selected.avgAgainst) > 0.75));
-  const footyStats = await getFootyStatsTeamSeasonStats(teamName, leagueName);
   return {
     ...selected,
-    footyStats,
-    sourcesCompared: [...forms.map(x => x.source), ...(footyStats ? ['FootyStats'] : [])],
-    sourceCount: forms.length + (footyStats ? 1 : 0),
+    sourcesCompared: forms.map(x => x.source),
+    sourceCount: forms.length,
     sourceDisagreement: disagreements.length > 0,
     comparisonNote: forms.length > 1
       ? (disagreements.length ? `Écart notable entre ${disagreements.length} source(s) et ${selected.source}; source la mieux notée retenue sans fusion.` : `${forms.length} sources cohérentes; ${selected.source} retenue.`)
-      : `Forme récente : ${selected.source}.${footyStats ? ' Statistiques de saison FootyStats ajoutées comme indicateurs complémentaires.' : ''}`
+      : `Une seule source exploitable : ${selected.source}.`
   };
 }
 // Modèle indépendant : estimation Poisson construite à partir des buts
@@ -798,17 +796,9 @@ function poissonDistribution(lambda, maxGoals = 12) {
 function buildIndependentModel(homeForm, awayForm) {
   if (!homeForm || !awayForm || homeForm.played < 5 || awayForm.played < 5) return null;
   const safe = n => Number.isFinite(Number(n)) ? Number(n) : null;
-  let hFor = safe(homeForm.avgFor), hAgainst = safe(homeForm.avgAgainst);
-  let aFor = safe(awayForm.avgFor), aAgainst = safe(awayForm.avgAgainst);
+  const hFor = safe(homeForm.avgFor), hAgainst = safe(homeForm.avgAgainst);
+  const aFor = safe(awayForm.avgFor), aAgainst = safe(awayForm.avgAgainst);
   if ([hFor,hAgainst,aFor,aAgainst].some(v => v === null)) return null;
-  // Les xG FootyStats complètent la forme récente, sans remplacer les résultats observés.
-  const footySafe = value => value === null || value === undefined || value === '' ? null : safe(value);
-  const hXgFor = footySafe(homeForm.footyStats?.xgFor), hXgAgainst = footySafe(homeForm.footyStats?.xgAgainst);
-  const aXgFor = footySafe(awayForm.footyStats?.xgFor), aXgAgainst = footySafe(awayForm.footyStats?.xgAgainst);
-  if (hXgFor !== null) hFor = hFor * 0.75 + hXgFor * 0.25;
-  if (hXgAgainst !== null) hAgainst = hAgainst * 0.75 + hXgAgainst * 0.25;
-  if (aXgFor !== null) aFor = aFor * 0.75 + aXgFor * 0.25;
-  if (aXgAgainst !== null) aAgainst = aAgainst * 0.75 + aXgAgainst * 0.25;
   // Régression prudente vers une moyenne générale de 1,35 but par équipe :
   // les cinq derniers matchs ne doivent pas, seuls, produire des probabilités extrêmes.
   const baseline = 1.35;
@@ -833,32 +823,19 @@ function buildIndependentModel(homeForm, awayForm) {
     }
   }
   const over = threshold => total.reduce((sum, p, goals) => sum + (goals > threshold ? p : 0), 0);
-  const probabilities = {
-    '1': home * 100, 'N': draw * 100, '2': away * 100,
-    '1X': (home + draw) * 100, 'X2': (draw + away) * 100, '12': (home + away) * 100,
-    'OVER_0_5': over(0) * 100, 'UNDER_0_5': (1-over(0)) * 100,
-    'OVER_1_5': over(1) * 100, 'UNDER_1_5': (1-over(1)) * 100,
-    'OVER_2_5': over(2) * 100, 'UNDER_2_5': (1-over(2)) * 100,
-    'OVER_3_5': over(3) * 100, 'UNDER_3_5': (1-over(3)) * 100,
-    'OVER_4_5': over(4) * 100, 'UNDER_4_5': (1-over(4)) * 100,
-    'BTTS_YES': bttsYes * 100, 'BTTS_NO': (1-bttsYes) * 100
+  return {
+    expectedGoalsHome: lambdaHome, expectedGoalsAway: lambdaAway,
+    probabilities: {
+      '1': home * 100, 'N': draw * 100, '2': away * 100,
+      '1X': (home + draw) * 100, 'X2': (draw + away) * 100, '12': (home + away) * 100,
+      'OVER_0_5': over(0) * 100, 'UNDER_0_5': (1-over(0)) * 100,
+      'OVER_1_5': over(1) * 100, 'UNDER_1_5': (1-over(1)) * 100,
+      'OVER_2_5': over(2) * 100, 'UNDER_2_5': (1-over(2)) * 100,
+      'OVER_3_5': over(3) * 100, 'UNDER_3_5': (1-over(3)) * 100,
+      'OVER_4_5': over(4) * 100, 'UNDER_4_5': (1-over(4)) * 100,
+      'BTTS_YES': bttsYes * 100, 'BTTS_NO': (1-bttsYes) * 100
+    }
   };
-  // Les taux FootyStats sont saisonniers : pondération limitée à 20 %.
-  const seasonRates = (key) => {
-    const values = [footySafe(homeForm.footyStats?.[key]), footySafe(awayForm.footyStats?.[key])].filter(v => v !== null && v >= 0 && v <= 100);
-    return values.length ? values.reduce((sum,v)=>sum+v,0)/values.length : null;
-  };
-  const over25 = seasonRates('over25Rate');
-  const btts = seasonRates('bttsRate');
-  if (over25 !== null) {
-    probabilities.OVER_2_5 = probabilities.OVER_2_5 * 0.8 + over25 * 0.2;
-    probabilities.UNDER_2_5 = 100 - probabilities.OVER_2_5;
-  }
-  if (btts !== null) {
-    probabilities.BTTS_YES = probabilities.BTTS_YES * 0.8 + btts * 0.2;
-    probabilities.BTTS_NO = 100 - probabilities.BTTS_YES;
-  }
-  return { expectedGoalsHome: lambdaHome, expectedGoalsAway: lambdaAway, probabilities };
 }
 function buildMarketCandidates(homeForm, awayForm, homeName, awayName) {
   const model = buildIndependentModel(homeForm, awayForm);
@@ -1579,7 +1556,7 @@ async function runAutomaticPredictionEngine() {
       let homeForm = null, awayForm = null;
       try {
         [homeForm, awayForm] = await Promise.all([
-          getRecentTeamForm(item.teams.home.id, item.teams.home.name, item.league?.name || ''), getRecentTeamForm(item.teams.away.id, item.teams.away.name, item.league?.name || '')
+          getRecentTeamForm(item.teams.home.id, item.teams.home.name), getRecentTeamForm(item.teams.away.id, item.teams.away.name)
         ]);
       } catch (formError) {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
@@ -1626,7 +1603,7 @@ async function runAutomaticPredictionEngine() {
         const freshness = form.daysSinceLastMatch === null ? 'date du dernier match inconnue' : `dernier match il y a ${form.daysSinceLastMatch} jour(s)`;
         return `${name} : ${form.played} matchs ; bilan ${form.wins}V-${form.draws}N-${form.losses}D ; ${form.pointsPerGame ?? 'n.d.'} point/match ; différence de buts ${form.goalDifference >= 0 ? '+' : ''}${form.goalDifference} ; moyenne ${form.avgFor} but(s) marqué(s) et ${form.avgAgainst} encaissé(s) ; marque dans ${form.scoringConsistency ?? 'n.d.'}% des matchs ; variance offensive ${form.goalScoringVariance ?? 'n.d.'} ; clean sheets ${form.cleanSheets}/${form.played} (${form.cleanSheetRate ?? 'n.d.'}%) ; BTTS ${form.bothScored}/${form.played} (${form.bothScoredRate ?? 'n.d.'}%) ; over 2,5 ${form.over25}/${form.played} (${form.over25Rate ?? 'n.d.'}%) ; ${venueText} ; ${freshness} ; série ${form.sequence.join('-') || 'n.d.'} ; source ${form.source || 'non précisée'} ; ${form.comparisonNote || 'comparaison multi-source non disponible'} ; sources comparées ${(form.sourcesCompared || []).join(', ') || 'n.d.'}.`;
       };
-      const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${item.source || 'API-FOOTBALL'}. Les xG et taux saisonniers FootyStats, lorsqu'ils sont disponibles, complètent la forme récente avec une pondération limitée ; les xG ne sont pas déduits des scores.`;
+      const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${item.source || 'API-FOOTBALL'}. Ces indicateurs sont dérivés des scores observés ; ils ne constituent pas des xG ni des statistiques de tirs.`;
       const marketSummary = reliableMarkets.slice(0,3).map(m => `${m.label}: ${m.probability.toFixed(1)}%, cote ${m.odds.toFixed(2)}, probabilité bookmaker ${m.oddsProbability.toFixed(1)}%, avantage ${m.edge.toFixed(1)} points`).join(' • ');
       const modelDetail = buildIndependentModel(homeForm, awayForm);
       const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
@@ -1693,7 +1670,18 @@ app.get('/api/admin/learning' , admin, async (req,res)=>{
     res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows});
   } catch(error) { console.error('Tableau apprentissage:',error); res.status(500).json({error:'Impossible de charger la mémoire du moteur.'}); }
 });
-// FootyStats : récupération interne appelée par le moteur de pronostics.
+// CONSENSUS INTELLIGENCE — première connexion statistique FootyStats.
+// La clé de test officielle est utilisée tant qu'aucune clé personnelle n'est configurée.
+app.get('/api/admin/consensus', admin, async (req,res) => {
+  try {
+    const [sources, checks] = await Promise.all([
+      pool.query(`SELECT id,name,source_type,status,enabled,last_checked_at,last_status,last_message FROM consensus_sources ORDER BY name`),
+      pool.query(`SELECT source_id,ok,http_status,response_count,message,checked_at FROM consensus_source_checks ORDER BY checked_at DESC LIMIT 12`)
+    ]);
+    res.json({sources:sources.rows,checks:checks.rows,footystatsKeyMode:process.env.FOOTYSTATS_API_KEY?'personal':'example'});
+  } catch(e) { console.error('Consensus status:',e); res.status(500).json({error:'Impossible de charger les sources du consensus.'}); }
+});
+// Import contrôlé : catalogue d'abord, puis une saison choisie par l'administrateur.
 async function fetchFootyStats(endpoint, params = {}) {
   const key = String(process.env.FOOTYSTATS_API_KEY || 'example').trim();
   const url = new URL(`https://api.football-data-api.com/${endpoint}`);
@@ -1707,6 +1695,132 @@ async function fetchFootyStats(endpoint, params = {}) {
   return {rows,payload,httpStatus:response.status};
 }
 function fsValue(obj, keys, fallback='') { for (const k of keys) if (obj?.[k] !== undefined && obj?.[k] !== null) return String(obj[k]); return fallback; }
+app.get('/api/admin/consensus/footystats/catalog', admin, async (req,res) => {
+  try {
+    const r = await pool.query(`SELECT league_id,season_id,league_name,country,season_name,imported_at FROM consensus_footystats_leagues ORDER BY league_name,season_name LIMIT 2500`);
+    const counts = await pool.query(`SELECT (SELECT COUNT(*) FROM consensus_footystats_teams)::int AS teams,(SELECT COUNT(*) FROM consensus_footystats_matches)::int AS matches`);
+    res.json({leagues:r.rows,counts:counts.rows[0]});
+  } catch(e) { console.error('Catalogue FootyStats:',e); res.status(500).json({error:'Impossible de charger le catalogue FootyStats.'}); }
+});
+app.post('/api/admin/consensus/footystats/import-catalog', admin, async (req,res) => {
+  const startedAt = Date.now();
+  try {
+    const {rows,httpStatus}=await fetchFootyStats('league-list');
+    if (!rows.length) return res.status(502).json({error:'FootyStats a répondu, mais aucune ligue exploitable n’a été trouvée.'});
+
+    // Préparer toutes les saisons en mémoire puis les enregistrer par lots,
+    // au lieu d'exécuter une requête SQL séquentielle pour chaque saison.
+    const records=[];
+    for (const x of rows) {
+      const leagueId=fsValue(x,['league_id','competition_id','comp_master_id','id']) || fsValue(x,['league_name','name']);
+      const seasonRows=Array.isArray(x.season)?x.season:(x.season&&typeof x.season==='object'?[x.season]:[]);
+      for (const season of seasonRows) {
+        const seasonId=fsValue(season,['id','season_id','seasonID']) || fsValue(x,['season_id','seasonID','id_season']);
+        if (!leagueId || !seasonId) continue;
+        records.push({
+          league_id:leagueId,
+          season_id:seasonId,
+          league_name:fsValue(x,['name','league_name','competition_name']),
+          country:fsValue(x,['country','country_name']),
+          season_name:fsValue(season,['year','name','season_name']) || fsValue(x,['year','season_name']),
+          raw_data:{league:x,season}
+        });
+      }
+    }
+    if (!records.length) {
+      return res.status(502).json({error:`${rows.length} ligue(s) reçue(s), mais aucune saison avec identifiant exploitable. Le catalogue n’a pas été modifié.`});
+    }
+
+    const client=await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Une seule requête d'upsert pour tout le catalogue : évite les milliers
+      // d'allers-retours PostgreSQL qui bloquaient l'import sur Render.
+      await client.query(`
+        INSERT INTO consensus_footystats_leagues
+          (league_id,season_id,league_name,country,season_name,raw_data,imported_at)
+        SELECT x.league_id,x.season_id,x.league_name,x.country,x.season_name,x.raw_data,NOW()
+        FROM jsonb_to_recordset($1::jsonb) AS x(
+          league_id TEXT, season_id TEXT, league_name TEXT, country TEXT,
+          season_name TEXT, raw_data JSONB
+        )
+        ON CONFLICT(league_id,season_id) DO UPDATE SET
+          league_name=EXCLUDED.league_name,
+          country=EXCLUDED.country,
+          season_name=EXCLUDED.season_name,
+          raw_data=EXCLUDED.raw_data,
+          imported_at=NOW()
+      `,[JSON.stringify(records)]);
+      await client.query('COMMIT');
+    } catch(e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally { client.release(); }
+
+    const elapsedMs=Date.now()-startedAt;
+    await pool.query(
+      `INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('footystats',TRUE,$1,$2,$3)`,
+      [httpStatus,records.length,`${records.length} ligue(s)/saison(s) importée(s) en ${elapsedMs} ms.`]
+    );
+    res.json({ok:true,received:rows.length,imported:records.length,elapsedMs,message:`Import terminé : ${records.length} ligue(s)/saison(s) enregistrée(s).`});
+  } catch(e) {
+    console.error('Import catalogue FootyStats:',e);
+    res.status(502).json({error:String(e.message||e).slice(0,240)});
+  }
+});
+app.post('/api/admin/consensus/footystats/import-season', admin, async (req,res) => {
+  const seasonId=String(req.body.season_id||'').trim();
+  if (!/^\d{1,12}$/.test(seasonId)) return res.status(400).json({error:'Identifiant de saison invalide.'});
+  try {
+    const [teams,matches]=await Promise.all([
+      fetchFootyStats('league-teams',{season_id:seasonId,include:'stats'}),
+      fetchFootyStats('league-matches',{season_id:seasonId,max_per_page:600})
+    ]);
+    if (!teams.rows.length && !matches.rows.length) return res.status(502).json({error:'Aucune équipe ni aucun match retourné pour cette saison. Vérifie son identifiant et les droits de ta clé API.'});
+    const client=await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const t of teams.rows) {
+        const id=fsValue(t,['id','team_id','teamID','id_team'],fsValue(t,['name','cleanName'],'unknown'));
+        await client.query(`INSERT INTO consensus_footystats_teams(season_id,team_id,team_name,raw_data,imported_at) VALUES($1,$2,$3,$4::jsonb,NOW()) ON CONFLICT(season_id,team_id) DO UPDATE SET team_name=EXCLUDED.team_name,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,[seasonId,id,fsValue(t,['name','team_name','cleanName']),JSON.stringify(t)]);
+      }
+      for (const m of matches.rows) {
+        const id=fsValue(m,['id','match_id','fixture_id']); if(!id) continue;
+        const ts=Number(m.date_unix||m.timestamp||0); const date=ts>0?new Date(ts*1000):null;
+        await client.query(`INSERT INTO consensus_footystats_matches(season_id,match_id,match_date,home_name,away_name,match_status,raw_data,imported_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,NOW()) ON CONFLICT(season_id,match_id) DO UPDATE SET match_date=EXCLUDED.match_date,home_name=EXCLUDED.home_name,away_name=EXCLUDED.away_name,match_status=EXCLUDED.match_status,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,
+          [seasonId,id,date,fsValue(m,['home_name','homeTeam','home']),fsValue(m,['away_name','awayTeam','away']),fsValue(m,['status','match_status']),JSON.stringify(m)]);
+      }
+      await client.query('COMMIT');
+    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,response_count,message) VALUES('footystats',TRUE,$1,$2)`,[teams.rows.length+matches.rows.length,`Saison ${seasonId} : ${teams.rows.length} équipe(s), ${matches.rows.length} match(s) reçus.`]);
+    res.json({ok:true,seasonId,teams:teams.rows.length,matches:matches.rows.length,message:`Import terminé : ${teams.rows.length} équipe(s) et ${matches.rows.length} match(s). Les données restent isolées du moteur de publication.`});
+  } catch(e) { console.error('Import saison FootyStats:',e); res.status(502).json({error:String(e.message||e).slice(0,240)}); }
+});
+app.post('/api/admin/consensus/footystats/test', admin, async (req,res) => {
+  const key = String(process.env.FOOTYSTATS_API_KEY || 'example').trim();
+  const url = `https://api.football-data-api.com/league-list?key=${encodeURIComponent(key)}`;
+  const started = Date.now();
+  try {
+    const response = await fetch(url, {headers:{'Accept':'application/json'},signal:AbortSignal.timeout(15000)});
+    const raw = await response.text();
+    let payload; try { payload = JSON.parse(raw); } catch { payload = null; }
+    const apiOk = response.ok && !!payload && (payload.success !== false) && !payload.error;
+    const data = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload?.data?.leagues) ? payload.data.leagues : []);
+    const message = apiOk
+      ? `Réponse API reçue en ${Date.now()-started} ms. ${data.length ? data.length+' entrée(s) de ligue détectée(s).' : 'Réponse valide ; le format détaillé sera confirmé avant import.'}`
+      : `Réponse API non validée (HTTP ${response.status}). ${String(payload?.message || payload?.error || raw || 'Réponse vide').slice(0,220)}`;
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('footystats',$1,$2,$3,$4)`,[apiOk,response.status,data.length,message]);
+    await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status=$1,last_message=$2,status=$3,updated_at=NOW() WHERE id='footystats'`,[apiOk?'connected':'error',message,apiOk?'connected':'prepared']);
+    if (!apiOk) return res.status(502).json({ok:false,message,keyMode:key==='example'?'example':'personal',httpStatus:response.status});
+    res.json({ok:true,message,keyMode:key==='example'?'example':'personal',httpStatus:response.status,elapsedMs:Date.now()-started,leagueCount:data.length,imported:false});
+  } catch(e) {
+    const message = `Connexion impossible : ${String(e.message||e).slice(0,180)}`;
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,message) VALUES('footystats',FALSE,$1)`,[message]).catch(()=>{});
+    await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status='error',last_message=$1,updated_at=NOW() WHERE id='footystats'`,[message]).catch(()=>{});
+    res.status(502).json({ok:false,message,keyMode:key==='example'?'example':'personal'});
+  }
+});
 
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
@@ -1885,17 +1999,21 @@ app.post('/api/admin/montante-automation/stop',admin,async(req,res)=>{
 app.post('/api/admin/montante-automation/run',admin,async(req,res)=>{ if(montanteRunning)return res.status(409).json({error:'Une analyse des montantes est déjà en cours.'}); res.json({ok:true,message:'Analyse lancée.'}); setImmediate(()=>runAutomaticMontanteEngine()); });
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-async function generateGemini(contents, generationConfig = {}) {
-  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+async function generateGemini(contents, generationConfig = {}, timeoutMs = 45000) {
+  let response;
+  try { response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
     body: JSON.stringify({ contents, generationConfig: { temperature: 0.2, maxOutputTokens: 2200, ...generationConfig } }),
-    signal: AbortSignal.timeout(90000)
-  });
+    signal: AbortSignal.timeout(timeoutMs)
+  }); } catch (error) {
+    const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
+    throw Object.assign(new Error(timedOut ? `Gemini n’a pas répondu dans le délai de ${Math.round(timeoutMs/1000)} secondes.` : `Connexion à Gemini impossible : ${String(error.message || error).slice(0,180)}`), { status: 504, provider: true });
+  }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = payload.error?.message || `Service IA HTTP ${response.status}`;
-    throw Object.assign(new Error(message), { status: response.status === 429 ? 429 : 502, provider: true });
+    throw Object.assign(new Error(message.slice(0,300)), { status: response.status === 429 ? 429 : (response.status >= 500 ? 503 : 502), provider: true });
   }
   const raw = payload.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
   if (!raw) throw Object.assign(new Error('Le service IA n’a pas retourné de réponse exploitable.'), { status: 502, provider: true });
@@ -1905,7 +2023,7 @@ function normalizeTeamName(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\b(fc|cf|sc|ac|as|afc|club|football|de|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
 }
 async function enrichCouponFootballSelections(selections) {
-  if (!process.env.API_FOOTBALL_KEY) return { note: 'API sportive non configurée : aucune statistique de forme en direct n’a été vérifiée.', matches: [] };
+  if (!process.env.API_FOOTBALL_KEY) return { note: 'Aucune source de statistiques de forme en direct n’est actuellement disponible pour vérifier ces sélections. L’analyse IA se limite aux informations lisibles sur la capture ; aucune statistique n’est inventée.', matches: [] };
   const football = (selections || []).filter(s => String(s.sport || '').toLowerCase().includes('foot') || String(s.match || '').includes('—') || String(s.match || '').includes(' vs ')).slice(0, 2);
   if (!football.length) return { note: 'Aucune sélection de football clairement identifiable. Les données sportives en direct ne sont pas disponibles pour les autres sports dans cette version.', matches: [] };
   try {
@@ -1951,12 +2069,12 @@ app.post('/api/assistant/chat', user, async (req, res) => {
     const history = Array.isArray(req.body.history) ? req.body.history.slice(-8).map(item => ({ role: item.role === 'model' ? 'model' : 'user', parts: [{ text: String(item.text || '').slice(0, 1200) }] })).filter(item => item.parts[0].text) : [];
     const systemPrompt = `Tu es l'assistant sportif de DICTATEUR PRONOS. Réponds en français, clairement et sans exagération. Utilise uniquement le contexte de l'application ci-dessous pour les faits concernant ses pronostics. Si une donnée manque, dis-le explicitement et ne l'invente pas. Ne prétends pas consulter des statistiques en direct si elles ne figurent pas dans le contexte. N'expose jamais les noms de fournisseurs techniques. N'encourage pas à miser davantage; rappelle qu'aucun pari n'est sûr. CONTEXTE APPLICATION : ${JSON.stringify(context)}`;
     const contents = [{ role: 'user', parts: [{ text: systemPrompt }] }, ...history, { role: 'user', parts: [{ text: message }] }];
-    const raw = await generateGemini(contents, { maxOutputTokens: 900 });
+    const raw = await generateGemini(contents, { maxOutputTokens: 700 }, 40000);
     res.json({ ok: true, answer: raw, remaining: Math.max(0, 20 - Number(reserved.rows[0].messages)) });
   } catch (error) {
     if (chatReserved && chatUsageDay) await pool.query('UPDATE ai_chat_daily_usage SET messages=GREATEST(0,messages-1) WHERE user_id=$1 AND usage_day=$2', [req.session.user.id, chatUsageDay]).catch(e => console.error('Assistant quota rollback:', e));
     console.error('Assistant utilisateur:', error.message);
-    res.status(error.status || 502).json({ error: error.status === 429 ? 'L’assistant est temporairement très sollicité. Réessayez dans un instant.' : 'Impossible de répondre pour le moment. Réessayez plus tard.' });
+    res.status(error.status || 502).json({ error: error.status === 429 ? 'Gemini est temporairement saturé (limite de requêtes). Réessayez dans une minute.' : error.status === 504 ? 'Le délai de réponse de Gemini est dépassé. Votre quota a été restitué ; réessayez.' : `Erreur IA : ${String(error.message || 'service indisponible').slice(0,220)}. Votre quota a été restitué.` });
   }
 });
 
@@ -1996,13 +2114,13 @@ app.post('/api/ai-coupon/analyze', user, (req, res, next) => {
 
   try {
     const extractionPrompt = `Lis cette capture de coupon. Extrais chaque sélection sans inventer. Réponds uniquement en JSON strict avec les clés titre, selections, cote_totale. Chaque sélection doit contenir sport (football|basketball|tennis|autre|indéterminé), match, marche, choix, cote, date (ou vide). Si illisible, écris "illisible". N'évalue pas encore les statistiques. Ne transforme pas une cote en probabilité réelle.`;
-    const extractionRaw = await generateGemini([{ role: 'user', parts: [{ text: extractionPrompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], { responseMimeType: 'application/json', maxOutputTokens: 1600 });
+    const extractionRaw = await generateGemini([{ role: 'user', parts: [{ text: extractionPrompt }, { inline_data: { mime_type: mime, data: req.file.buffer.toString('base64') } }] }], { responseMimeType: 'application/json', maxOutputTokens: 1200 }, 55000);
     let extracted;
     try { extracted = JSON.parse(extractionRaw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
     catch { throw Object.assign(new Error('La capture n’a pas pu être lue correctement. Essayez une image plus nette.'), { status: 502, provider: true }); }
     const sportsContext = await enrichCouponFootballSelections(extracted.selections || []);
     const analysisPrompt = `Tu es un analyste sportif prudent. Analyse ce coupon en profondeur, mais ne fabrique aucune donnée. Données extraites de la capture : ${JSON.stringify(extracted)}. Données statistiques vérifiées : ${JSON.stringify(sportsContext)}.\nPour chaque sélection, évalue le marché réel, la cohérence du choix, les risques liés au type de pari, la cote et sa probabilité implicite (1/cote si cote numérique), puis compare uniquement aux statistiques réellement fournies. Les statistiques de forme portent sur les 5 derniers matchs; elles ne prouvent pas le résultat futur. Pour basketball/tennis, marchés corners/cartons, blessures, confrontations directes ou classement non documentés, indique explicitement "données non vérifiées". Si le match n'a pas été identifié, ne donne aucune statistique spécifique. Ne prétends jamais avoir consulté des données absentes. Évalue les sélections indépendamment puis le risque global du combiné, l'effet du nombre de sélections et les éventuelles corrélations évidentes. N'affirme pas qu'une sélection est sûre.\nRéponds en JSON strict avec clés: titre (string), selections (array d'objets {sport,match,marche,choix,cote,risque,justification,statistiques,probabilite_implicite}), cote_totale (string), niveau_global (faible|modere|eleve|indetermine), points_faibles (array), analyse (string), alternative_prudente (string), limites (string), sources (array de strings). Risque: faible|moyen|élevé|indéterminé. L'alternative doit être une piste hypothétique, jamais une garantie. Sources doivent mentionner uniquement les données effectivement utilisées. Réponds en français.`;
-    const finalRaw = await generateGemini([{ role: 'user', parts: [{ text: analysisPrompt }] }], { responseMimeType: 'application/json', maxOutputTokens: 2400 });
+    const finalRaw = await generateGemini([{ role: 'user', parts: [{ text: analysisPrompt }] }], { responseMimeType: 'application/json', maxOutputTokens: 1800 }, 55000);
     let result;
     try { result = JSON.parse(finalRaw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
     catch { throw Object.assign(new Error('La réponse de l’analyse est illisible. Réessayez avec une capture plus nette.'), { status: 502, provider: true }); }
@@ -2014,7 +2132,7 @@ app.post('/api/ai-coupon/analyze', user, (req, res, next) => {
     // En cas d'échec du fournisseur, restituer l'analyse réservée.
     await pool.query('UPDATE ai_coupon_daily_usage SET analyses=GREATEST(0,analyses-1) WHERE user_id=$1 AND usage_day=$2', [req.session.user.id, usageDay]).catch(e => console.error('Quota rollback:', e));
     console.error('Analyse coupon IA:', error.message);
-    res.status(error.status || 502).json({ error: error.status === 429 ? 'Le service d’analyse est momentanément limité. Réessayez plus tard ; votre analyse n’a pas été comptée.' : 'L’analyse a échoué. Réessayez plus tard avec une capture plus nette. Votre quota n’a pas été consommé.' });
+    res.status(error.status || 502).json({ error: error.status === 429 ? 'Gemini est temporairement saturé. Réessayez plus tard ; votre quota a été restitué.' : error.status === 504 ? 'L’analyse IA a dépassé le délai autorisé. Votre quota a été restitué ; réessayez.' : `Analyse IA impossible : ${String(error.message || 'erreur inconnue').slice(0,200)}. Votre quota a été restitué.` });
   }
 });
 
