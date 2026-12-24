@@ -95,7 +95,6 @@ main>section.view-active{display:block!important}
 <div class="drawer-label">NAVIGATION</div>
 <nav class="drawer-nav">
 <button onclick="goTo('publicStats')"><span>⌂</span> Accueil / Statistiques <i>›</i></button>
-<button onclick="goTo('matchesToday')"><span>⚽</span> Matchs du jour <i>›</i></button>
 <button onclick="goTo('pronostics')"><span>✦</span> Pronostics <i>›</i></button>
 <button onclick="goTo('aiCoupon')"><span>🧠</span> Analyseur de coupons <i>›</i></button>
 <button onclick="goTo('aiAssistant')"><span>💬</span> Assistant IA <i>›</i></button>
@@ -110,7 +109,6 @@ main>section.view-active{display:block!important}
 <main><div class="hero"><div class="eyebrow">PLATEFORME MULTISPORT • DATA • PRONOSTICS</div><h1>Visez juste.<br/><span style="color:var(--gold)">Jouez informé.</span></h1><p class="muted">Pronostics gratuits, tickets Premium et crédits à l'unité. Des analyses à titre informatif, sans promesse de gain.</p><div class="row"><button onclick="document.getElementById('pronostics').scrollIntoView()">Voir les pronostics</button><button class="alt" onclick="document.getElementById('offres').scrollIntoView()">Offres Premium</button></div></div>
 <section class="panel view-active" id="publicStats"><div class="eyebrow">BILAN PUBLIC</div><h2>Statistiques DICTATEUR PRONOS</h2><p class="muted">Bilan global des pronostics publiés et archivés. Les tickets personnels restent privés.</p><div class="grid" id="publicStatsGrid"><p class="muted">Chargement des statistiques…</p></div></section>
 <section class="hidden" id="publicAnnouncements"><div class="eyebrow">INFORMATIONS OFFICIELLES</div><h2>Communiqués</h2><div class="grid" id="announcementFeed"></div></section>
-<section class="match-center" id="matchesToday"><div class="section-head"><div><div class="eyebrow">CENTRE DES RENCONTRES</div><h2>Matchs du jour</h2><p class="muted">Football, basketball et tennis • Horaires du Cameroun</p></div><div class="live-indicator"><i></i> ACTUALISATION AUTO <span id="matchUpdated">Chargement…</span></div></div><div class="match-toolbar"><div class="match-filters"><button class="filter-chip active" data-match-filter="all" onclick="setMatchFilter('all',this)">Tous <b id="matchCount">0</b></button><button class="filter-chip" data-match-filter="football" onclick="setMatchFilter('football',this)">⚽ Football</button><button class="filter-chip" data-match-filter="basketball" onclick="setMatchFilter('basketball',this)">🏀 Basketball</button><button class="filter-chip" data-match-filter="tennis" onclick="setMatchFilter('tennis',this)">🎾 Tennis</button><button class="filter-chip" data-match-filter="live" onclick="setMatchFilter('live',this)">En direct</button><button class="filter-chip" data-match-filter="upcoming" onclick="setMatchFilter('upcoming',this)">À venir</button></div><button class="refresh-match alt" onclick="loadTodayMatches(true)">↻ Actualiser</button></div><div class="match-grid" id="todayMatches"><div class="match-loading">Récupération des rencontres du jour…</div></div><p class="match-source">Calendriers multisports actualisés toutes les 5 minutes. Les rencontres affichées dépendent des flux disponibles chez le fournisseur de calendrier. Les sources de pronostics servent à notre propre analyse : aucun pronostic tiers n’est recopié.</p></section>
 <section class="hidden" id="aiCoupon">
 <div class="eyebrow">INTELLIGENCE ARTIFICIELLE • ANALYSE VISUELLE</div><h2>Analyseur de coupons</h2>
 <p class="muted">Importez une capture de votre coupon. L’IA lit les sélections, évalue les risques et propose une piste plus prudente. 3 analyses gratuites par jour, sans utiliser vos crédits VIP.</p>
@@ -155,24 +153,6 @@ async function authSubmit(mode){
  finally{if(submit){submit.disabled=false;submit.textContent=mode==='login'?'Se connecter':'Créer mon compte'}}
 }
 async function logout(){await api('/api/logout',{method:'POST'});await refresh()}
-
-let matchRefreshTimer=null, todayMatchesData=[], currentMatchFilter='all';
-function matchDateLabel(value){try{return new Date(value).toLocaleTimeString('fr-FR',{timeZone:'Africa/Douala',hour:'2-digit',minute:'2-digit'})}catch{return ''}}
-function isLiveMatch(m){return /live|in progress|half|1st|2nd|overtime|en cours|mi-temps/i.test(m.status||'')}
-function setMatchFilter(filter,button){currentMatchFilter=filter;document.querySelectorAll('[data-match-filter]').forEach(b=>b.classList.toggle('active',b===button));renderTodayMatches()}
-function renderTodayMatches(){
- const box=document.getElementById('todayMatches');
- const matches=todayMatchesData.filter(m=>currentMatchFilter==='all'||(currentMatchFilter==='live'?isLiveMatch(m):currentMatchFilter==='upcoming'?!isLiveMatch(m):m.sport===currentMatchFilter));
- document.getElementById('matchCount').textContent=todayMatchesData.length;
- if(!matches.length){box.innerHTML=`<div class="match-empty">${todayMatchesData.length?'Aucune rencontre dans cette catégorie pour le moment.':'Aucune rencontre disponible dans les flux consultés pour aujourd’hui.'}</div>`;return}
- box.innerHTML=matches.map(m=>{const live=isLiveMatch(m);const status=live?'EN DIRECT':(/final|ended|full time|terminé/i.test(m.status||'')?'TERMINÉ':'À VENIR');const score=m.homeScore!==null&&m.homeScore!==undefined&&m.awayScore!==null&&m.awayScore!==undefined?`${esc(m.homeScore)} : ${esc(m.awayScore)}`:'VS';return `<article class="match-card"><div class="match-league"><span>${m.sport==='basketball'?'🏀 BASKETBALL':m.sport==='tennis'?'🎾 TENNIS':'⚽ FOOTBALL'} · ${esc(m.league||'')}</span><span>${esc(m.dateLabel||'')}</span></div><div class="match-teams"><div class="team-unit"><span class="club-crest home" aria-label="${esc(m.home)}">${esc(teamAbbr(m.home))}</span><span class="club-name">${esc(m.home)}</span></div><div class="versus">${score}</div><div class="team-unit"><span class="club-crest" aria-label="${esc(m.away)}">${esc(teamAbbr(m.away))}</span><span class="club-name">${esc(m.away)}</span></div></div><div class="match-meta"><span>${esc(m.time||matchDateLabel(m.date))}</span><span class="match-state ${live?'live':''}">${status}</span></div></article>`}).join('');
-}
-async function loadTodayMatches(manual=false){
- const box=document.getElementById('todayMatches');if(manual)box.innerHTML='<div class="match-loading">Actualisation des calendriers…</div>';
- try{const data=await api('/api/matches/today');todayMatchesData=data.matches||[];document.getElementById('matchUpdated').textContent='Mis à jour '+new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});renderTodayMatches();}
- catch(e){if(!todayMatchesData.length)box.innerHTML='<div class="match-empty">Les calendriers sont momentanément indisponibles. Réessayez dans quelques minutes.</div>';document.getElementById('matchUpdated').textContent='Indisponible'}
-}
-function startMatchAutoRefresh(){loadTodayMatches();if(matchRefreshTimer)clearInterval(matchRefreshTimer);matchRefreshTimer=setInterval(()=>loadTodayMatches(),5*60*1000)}
 function toggleMenu(open){document.body.classList.toggle('menu-open',!!open);document.getElementById('sideMenu').setAttribute('aria-hidden',String(!open))}
 
 function showAdminModule(id){const allowed=['adminOverview','adminEngine','adminMontanteModule','adminPublishModule','adminResultsModule','adminCreditsModule','adminRequestsModule','adminTicketsModule','adminArchiveModule','adminUsersModule','adminPaymentHistoryModule','adminCommsModule','adminStatsModule'];if(!allowed.includes(id))id='adminOverview';document.querySelectorAll('#admin .admin-module').forEach(el=>el.classList.toggle('admin-module-active',el.id===id));const select=document.getElementById('adminModuleSelect');if(select)select.value=id;window.scrollTo({top:0,behavior:'smooth'});}
@@ -371,5 +351,4 @@ async function loadAdminCommunications(){try{const d=await api('/api/admin/commu
 
 document.addEventListener('keydown',e=>{if(e.key==='Escape')toggleMenu(false)});
 refresh().catch(console.error);
-startMatchAutoRefresh();
 </script></body></html>
