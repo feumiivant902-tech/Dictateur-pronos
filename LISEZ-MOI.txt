@@ -29,3 +29,47 @@ INSTALLATION PRUDENTE
 5. Se connecter comme administrateur, ouvrir Administration puis « Automatisation des Montantes VIP », choisir la durée et lancer.
 
 Aucune nouvelle variable d'environnement n'est requise. API_FOOTBALL_KEY est nécessaire ; THE_ODDS_API_KEY améliore la couverture des cotes lorsqu'elle est configurée.
+
+
+AJOUT MULTI-SOURCE — OPENLIGADB (24/12/2026)
+- OpenLigaDB est intégré techniquement comme source de secours pour les rencontres du jour et la forme récente des équipes.
+- Aucun compte ni clé API n'est nécessaire. Les données sont mises en cache 6 heures ; les requêtes restent limitées et l'API ne doit pas être sollicitée excessivement.
+- IMPORTANT : la licence des données ODbL 1.0 autorise l'usage commercial avec attribution et obligations Share-Alike si la base est redistribuée. Toutefois, les conditions d'accès gratuit à l'API indiquent que cet accès est destiné aux projets non commerciaux de loisir ; pour un site VIP commercial, il faut contacter le fournisseur et obtenir son accord d'accès avant activation. La source est donc désactivée par défaut.
+- Attribution ajoutée au pied du site : données OpenLigaDB sous licence ODbL 1.0. Si une base de données dérivée est redistribuée, les obligations Share-Alike de l'ODbL s'appliquent.
+- Le moteur tente d'abord API-FOOTBALL ; si la source échoue ou ne fournit pas assez de données, il tente OpenLigaDB. Les cotes restent obligatoires pour qu'un pronostic soit admissible : The Odds API et/ou les cotes API-FOOTBALL doivent fournir un marché vérifiable.
+- Couverture limitée : OpenLigaDB ne couvre pas tous les championnats ni toutes les rencontres. Les matchs provenant de cette source ne sont pas supposés être complets.
+- Variable Render OPENLIGADB_ENABLED=true pour activer cette source uniquement après accord du fournisseur ; sans cette variable, elle reste désactivée. Variable facultative OPENLIGADB_LEAGUES pour définir les raccourcis de ligues séparés par des virgules (maximum 20). La liste par défaut est intégrée au code.
+- Le fournisseur apparaît dans le tableau admin comme non activé tant que l'accord commercial n'a pas été obtenu et OPENLIGADB_ENABLED=true n'a pas été défini ; une activation ne garantit pas que son API répond à chaque exécution. Les erreurs restent consignées dans les logs Render.
+- Le moteur VIP Montantes n'a pas été modifié intentionnellement.
+- Vérifications locales : node --check server.js et validation JSON de package.json. Aucun test réel de l'API, de PostgreSQL ou de Render n'a été effectué.
+
+INSTALLATION
+1. Sauvegarder les fichiers actuellement déployés.
+2. Remplacer server.js et index.html par les versions de cette archive. package.json est inclus sans changement de dépendances.
+3. Déployer sur Render.
+4. Dans Administration > moteur automatique, vérifier que OpenLigaDB apparaît dans les sources.
+5. Vérifier les logs après un lancement manuel. Si aucun match n'est trouvé dans les ligues couvertes, le moteur ne doit rien inventer.
+
+
+ETAPE 3 — SPORTScore (source complémentaire)
+-------------------------------------------
+Nouvelle source intégrée : SportScore (https://sportscore.com/).
+- API REST sans clé, selon la documentation publique du fournisseur.
+- Fonctions utilisées : liste de matchs et calendrier récent/à venir par équipe.
+- Le moteur classique l'interroge en secours après API-FOOTBALL et OpenLigaDB.
+- Les réponses sont mises en cache côté serveur.
+- Un lien visible « Powered by SportScore » est ajouté au pied de page, conformément à la condition d'attribution publiée par le fournisseur.
+
+Activation Render : ajouter la variable SPORTSCORE_ENABLED avec la valeur true.
+Aucune clé API n'est nécessaire. Pour désactiver : supprimer la variable ou mettre false.
+
+OpenFootball (CC0) est ajouté au registre des sources historiques possibles. Il s'agit de fichiers de saisons et non d'un flux temps réel ; cette source n'est pas encore utilisée pour générer la forme des équipes.
+
+IMPORTANT :
+- Les réponses réelles de SportScore n'ont pas pu être testées depuis cet environnement. L'adaptateur accepte plusieurs variantes de champs documentées/usuellement rencontrées et ignore les lignes non normalisables.
+- L'état « configuré » signifie que SPORTSCORE_ENABLED=true ; le dernier succès/erreur n'apparaît qu'après une requête réelle du moteur.
+- Ne pas considérer SportScore comme fournisseur de cotes : les cotes vérifiées continuent de venir de The Odds API et/ou API-FOOTBALL.
+- OpenLigaDB reste désactivé par défaut tant que l'autorisation d'accès commercial à l'API n'est pas confirmée.
+- OpenFootball : https://github.com/openfootball/football.json (CC0-1.0), données historiques mises à jour selon le rythme du dépôt, pas garantie de direct.
+- SportScore exige une attribution visible : https://sportscore.com/developers/
+- VIP Montantes, ses seuils et sa logique n'ont pas été modifiés.
