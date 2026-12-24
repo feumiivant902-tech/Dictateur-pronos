@@ -131,3 +131,13 @@ ABSENCES ET COMPOSITIONS (préparation)
 - L'intégration d'un flux fiable sera faite après validation de son API, de ses champs et de ses conditions d'utilisation.
 
 Vérifications effectuées : syntaxe Node.js et structure JSON du package. Aucun appel réel aux fournisseurs, test PostgreSQL ni déploiement Render n'a été effectué.
+
+
+ÉTAPE 8 — SECOURS ESPN POUR LES RENCONTRES
+- Ajout d'ESPN comme quatrième source de secours des rencontres du moteur classique, après API-FOOTBALL, OpenLigaDB et SportScore.
+- ESPN est interrogé sans clé API pour les rencontres de football du jour, avec recherche par compétitions si le flux global est vide.
+- Cette source fournit des rencontres et des scores, mais ne remplace pas une source de forme récente ni un fournisseur de cotes.
+- Le moteur conserve donc ses garde-fous : au moins cinq matchs récents exploitables par équipe, cotes bookmaker vérifiables, avantage statistique positif et seuils de publication existants.
+- Si les statistiques ou les cotes ne sont pas disponibles, le match peut être détecté mais aucun pronostic n'est créé.
+- Cette intégration n'active pas OpenLigaDB ni SportScore et ne nécessite aucune nouvelle variable d'environnement.
+- Vérifications locales : syntaxe JavaScript et intégrité de l'archive. Aucun appel réel aux API ni test Render n'a été effectué.
