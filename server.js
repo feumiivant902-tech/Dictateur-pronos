@@ -644,6 +644,63 @@ async function getSportScoreTeamForm(teamName) {
   const form = summarizeRecentForm(rows, teamName);
   return form.played >= 5 ? { ...form, source: 'SportScore' } : null;
 }
+// TheSportsDB peut aussi fournir un historique de résultats par équipe.
+// Le cache évite de répéter les recherches et respecte les limites de la clé gratuite.
+const theSportsDbTeamCache = new Map();
+async function theSportsDbJson(pathname, ttlMs = 12 * 60 * 60 * 1000) {
+  const cacheKey = `history:${pathname}`;
+  const cached = theSportsDbTeamCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const response = await fetch(`https://www.thesportsdb.com/api/v1/json/123/${pathname}`, {
+    headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0' },
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error(`TheSportsDB historique HTTP ${response.status}`);
+  const data = await response.json();
+  theSportsDbTeamCache.set(cacheKey, { data, expiresAt: Date.now() + ttlMs });
+  return data;
+}
+function normalizeTheSportsDbPastEvent(event) {
+  const homeId = event?.idHomeTeam || event?.id_home_team || event?.homeTeam?.id;
+  const awayId = event?.idAwayTeam || event?.id_away_team || event?.awayTeam?.id;
+  const homeName = event?.strHomeTeam || event?.homeTeam?.strTeam || event?.homeTeam?.name;
+  const awayName = event?.strAwayTeam || event?.awayTeam?.strTeam || event?.awayTeam?.name;
+  const dateText = event?.strTimestamp || event?.dateEvent || event?.strDate;
+  const date = dateText ? new Date(dateText) : null;
+  const rawHomeScore = event?.intHomeScore ?? event?.homeScore;
+  const rawAwayScore = event?.intAwayScore ?? event?.awayScore;
+  if (rawHomeScore === null || rawHomeScore === undefined || rawHomeScore === '' || rawAwayScore === null || rawAwayScore === undefined || rawAwayScore === '') return null;
+  const homeScore = Number(rawHomeScore);
+  const awayScore = Number(rawAwayScore);
+  if (!homeId || !awayId || !homeName || !awayName || !date || !Number.isFinite(date.getTime()) ||
+      !Number.isInteger(homeScore) || !Number.isInteger(awayScore) || homeScore < 0 || awayScore < 0) return null;
+  return {
+    fixture: { id: `thesportsdb:${event.idEvent || event.id || `${homeId}-${awayId}-${date.toISOString()}`}`, date: date.toISOString(), status: { short: 'FT' } },
+    teams: { home: { id: String(homeId), name: homeName }, away: { id: String(awayId), name: awayName } },
+    goals: { home: homeScore, away: awayScore },
+    league: { name: event.strLeague || 'Football' },
+    source: 'TheSportsDB'
+  };
+}
+async function getTheSportsDbTeamForm(teamName) {
+  if (!teamName) return null;
+  const search = await theSportsDbJson(`searchteams.php?t=${encodeURIComponent(teamName)}`);
+  const teams = Array.isArray(search?.teams) ? search.teams : [];
+  const wanted = normalizeOddsText(teamName);
+  const team = teams.find(row => normalizeOddsText(row.strTeam) === wanted) ||
+    teams.find(row => normalizeOddsText(row.strTeam || '').includes(wanted) || wanted.includes(normalizeOddsText(row.strTeam || '')));
+  if (!team?.idTeam) {
+    console.info(`[TheSportsDB] Équipe introuvable pour les statistiques : ${teamName}.`);
+    return null;
+  }
+  const history = await theSportsDbJson(`eventslast.php?id=${encodeURIComponent(team.idTeam)}`);
+  const events = Array.isArray(history?.results) ? history.results : Array.isArray(history?.results?.event) ? history.results.event : Array.isArray(history?.events) ? history.events : [];
+  const rows = events.map(normalizeTheSportsDbPastEvent).filter(Boolean);
+  const form = summarizeRecentForm(rows, String(team.idTeam));
+  console.info(`[TheSportsDB] Historique ${teamName} : ${form.played}/5 résultat(s) terminé(s) exploitables.`);
+  return form.played >= 5 ? { ...form, source: 'TheSportsDB' } : null;
+}
+
 async function getRecentTeamForm(teamId, teamName) {
   if (!teamId && !teamName) return null;
   // Collecte parallèle des sources activées : une panne ne bloque pas les autres.
@@ -661,6 +718,7 @@ async function getRecentTeamForm(teamId, teamName) {
   })());
   if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(getOpenLigaTeamForm(teamName));
   if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(getSportScoreTeamForm(teamName));
+  attempts.push(getTheSportsDbTeamForm(teamName));
   const settled = await Promise.allSettled(attempts);
   const forms = settled.filter(x => x.status === 'fulfilled' && x.value && x.value.played >= 5).map(x => x.value);
   for (const failure of settled.filter(x => x.status === 'rejected')) {
@@ -673,7 +731,7 @@ async function getRecentTeamForm(teamId, teamName) {
   const ranked = forms.map(form => {
     const freshness = form.daysSinceLastMatch == null ? 0 : Math.max(0, 1 - form.daysSinceLastMatch / 45);
     const sample = Math.min(1, form.played / 10);
-    const sourcePriority = form.source === 'API-FOOTBALL' ? 3 : form.source === 'OpenLigaDB' ? 2 : 1;
+    const sourcePriority = form.source === 'API-FOOTBALL' ? 3 : form.source === 'OpenLigaDB' ? 2 : form.source === 'TheSportsDB' ? 1.5 : 1;
     return { form, score: sample * 0.45 + freshness * 0.25 + sourcePriority * 0.10 + (form.played >= 5 ? 0.20 : 0) };
   }).sort((a,b) => b.score - a.score);
   const selected = ranked[0].form;

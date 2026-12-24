@@ -150,3 +150,5 @@ AJOUT SOURCE DE SECOURS — THESPORTSDB
 - Le moteur n'accepte que les événements avec identifiant, équipes et horodatage exploitable ; il ne fabrique pas d'heure si elle manque.
 - Cette source sert uniquement à découvrir des rencontres. Elle ne fournit pas les statistiques récentes ni les cotes bookmaker requises pour publier un pronostic. La couverture réelle des championnats africains et la disponibilité des événements doivent être vérifiées dans les logs après déploiement.
 - Vérifications locales : node --check server.js et validation JSON package.json. Aucun appel réseau réel à TheSportsDB ni test Render n'a été effectué ici.
+
+- TheSportsDB est aussi interrogé pour l’historique des équipes via searchteams.php et eventslast.php (clé publique 123) ; la clé gratuite peut limiter les résultats. Le moteur exige toujours au moins cinq matchs terminés exploitables par équipe et n’invente aucune statistique.
