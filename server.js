@@ -1497,7 +1497,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'espn', name:'ESPN public scoreboard', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit pour les rencontres ; statistiques de forme et cotes à vérifier séparément' },
       { id:'theSportsDb', name:'TheSportsDB', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit de calendrier ; disponibilité et couverture à vérifier ; ne fournit pas les cotes nécessaires' },
       { id:'openFootball', name:'OpenFootball (CC0)', configured:true, roles:['historical fixtures','historical results'], engineUse:'jeu de données historique ouvert ; pas un flux temps réel' },
-      { id:'footballData', name:'Football-Data.org', configured:!!process.env.FOOTBALL_DATA_API_TOKEN, roles:['fixtures','results'], engineUse:'préparé — pas encore branché au calcul' },
+      { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'clé détectée ; intégration au calcul à effectuer à l’étape suivante' },
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'préparé — pas encore branché au calcul' },
       { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','statistics','odds'], engineUse:'préparé — pas encore branché au calcul' },
       { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'source de cotes du moteur classique' }
