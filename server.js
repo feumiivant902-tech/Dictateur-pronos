@@ -1999,25 +1999,57 @@ app.post('/api/admin/montante-automation/stop',admin,async(req,res)=>{
 app.post('/api/admin/montante-automation/run',admin,async(req,res)=>{ if(montanteRunning)return res.status(409).json({error:'Une analyse des montantes est déjà en cours.'}); res.json({ok:true,message:'Analyse lancée.'}); setImmediate(()=>runAutomaticMontanteEngine()); });
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-async function generateGemini(contents, generationConfig = {}, timeoutMs = 45000) {
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+const GEMINI_TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function requestGeminiModel(model, contents, generationConfig, timeoutMs) {
   let response;
-  try { response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-    body: JSON.stringify({ contents, generationConfig: { temperature: 0.2, maxOutputTokens: 2200, ...generationConfig } }),
-    signal: AbortSignal.timeout(timeoutMs)
-  }); } catch (error) {
+  try {
+    response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+      // Gemini 3.8 Flash n'accepte plus le paramètre temperature.
+      body: JSON.stringify({ contents, generationConfig }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
     const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
-    throw Object.assign(new Error(timedOut ? `Gemini n’a pas répondu dans le délai de ${Math.round(timeoutMs/1000)} secondes.` : `Connexion à Gemini impossible : ${String(error.message || error).slice(0,180)}`), { status: 504, provider: true });
+    throw Object.assign(new Error(timedOut ? `Gemini (${model}) n’a pas répondu dans le délai autorisé.` : `Connexion à Gemini impossible : ${String(error.message || error).slice(0,160)}`), { status: 504, provider: true, transient: true });
   }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = payload.error?.message || `Service IA HTTP ${response.status}`;
-    throw Object.assign(new Error(message.slice(0,300)), { status: response.status === 429 ? 429 : (response.status >= 500 ? 503 : 502), provider: true });
+    throw Object.assign(new Error(message.slice(0,240)), { status: response.status, provider: true, transient: GEMINI_TRANSIENT_STATUSES.has(response.status) });
   }
   const raw = payload.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
-  if (!raw) throw Object.assign(new Error('Le service IA n’a pas retourné de réponse exploitable.'), { status: 502, provider: true });
+  if (!raw) throw Object.assign(new Error('Le service IA n’a pas retourné de réponse exploitable.'), { status: 502, provider: true, transient: true });
   return raw;
+}
+async function generateGemini(contents, generationConfig = {}, timeoutMs = 45000) {
+  if (!process.env.GEMINI_API_KEY) throw Object.assign(new Error('GEMINI_API_KEY n’est pas configurée.'), { status: 503, provider: true });
+  const config = { maxOutputTokens: 2200, ...generationConfig };
+  const models = [GEMINI_MODEL, GEMINI_FALLBACK_MODEL].filter((model, index, list) => model && list.indexOf(model) === index);
+  const started = Date.now();
+  const perAttemptTimeout = Math.max(8000, Math.floor((timeoutMs - 700) / 3));
+  let lastError;
+  for (let modelIndex = 0; modelIndex < models.length; modelIndex++) {
+    // Deux essais sur le modèle principal, puis un essai sur le modèle de secours.
+    const attempts = modelIndex === 0 ? 2 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const remaining = timeoutMs - (Date.now() - started);
+      if (remaining < 3000) break;
+      try {
+        return await requestGeminiModel(models[modelIndex], contents, config, Math.min(perAttemptTimeout, remaining - 500));
+      } catch (error) {
+        lastError = error;
+        if (!error.transient) throw Object.assign(error, { status: error.status === 401 || error.status === 403 || error.status === 400 ? 502 : error.status });
+        console.warn(`Gemini indisponible (${models[modelIndex]}, essai ${attempt + 1}) : ${String(error.message || error).slice(0,180)}`);
+        if (attempt < attempts - 1 || modelIndex < models.length - 1) await sleep(500);
+      }
+    }
+  }
+  if (Date.now() - started >= timeoutMs - 1000) throw Object.assign(new Error('Gemini n’a pas répondu après les tentatives automatiques. Votre quota a été restitué ; réessayez dans quelques instants.'), { status: 504, provider: true });
+  throw Object.assign(new Error(`Gemini est temporairement indisponible après plusieurs tentatives. ${String(lastError?.message || 'Réessayez plus tard.').slice(0,180)}`), { status: lastError?.status === 429 ? 429 : 503, provider: true });
 }
 function normalizeTeamName(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\b(fc|cf|sc|ac|as|afc|club|football|de|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
