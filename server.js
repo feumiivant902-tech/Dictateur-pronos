@@ -802,8 +802,9 @@ function teamNamesMatch(a,b) {
 }
 async function getOddsApiRowsForFixture(fixture) {
   if (!process.env.THE_ODDS_API_KEY) return [];
-  const sportKey = await getOddsApiSportKey(fixture.league?.name || '');
-  if (!sportKey) return [];
+  const leagueName = fixture.league?.name || '';
+  const sportKey = await getOddsApiSportKey(leagueName);
+  if (!sportKey) { console.info(`[The Odds API] Aucun sport actif correspondant au championnat « ${leagueName} » (${fixture.teams?.home?.name || '?'} - ${fixture.teams?.away?.name || '?'}).`); return []; }
   let events = oddsApiEventsCache.get(sportKey);
   if (!events || events.expiresAt <= Date.now()) {
     // The Odds API attend un timestamp UTC sans millisecondes : YYYY-MM-DDTHH:MM:SSZ.
@@ -814,10 +815,11 @@ async function getOddsApiRowsForFixture(fixture) {
     const data = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events?${qs}`);
     events = { data: Array.isArray(data) ? data : [], expiresAt: Date.now()+20*60*1000 };
     oddsApiEventsCache.set(sportKey, events);
+    console.info(`[The Odds API] ${sportKey}: ${events.data.length} événement(s) récupéré(s).`);
   }
   const kickoff = new Date(fixture.fixture.date).getTime();
   const event = events.data.find(e => teamNamesMatch(e.home_team, fixture.teams.home.name) && teamNamesMatch(e.away_team, fixture.teams.away.name) && Math.abs(new Date(e.commence_time).getTime()-kickoff) <= 18*60*60*1000);
-  if (!event) return [];
+  if (!event) { console.info(`[The Odds API] Aucun événement correspondant à ${fixture.teams.home.name} - ${fixture.teams.away.name} (${leagueName}); ${events.data.length} événement(s) disponibles dans ${sportKey}.`); return []; }
   const cacheKey = `${sportKey}:${event.id}`;
   const cached = oddsApiEventOddsCache.get(cacheKey);
   let eventOdds;
@@ -827,7 +829,8 @@ async function getOddsApiRowsForFixture(fixture) {
     eventOdds = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events/${encodeURIComponent(event.id)}/odds?${qs}`, { reserveCredits: 3 });
     oddsApiEventOddsCache.set(cacheKey, { data: eventOdds, expiresAt: Date.now()+20*60*1000 });
   }
-  if (!eventOdds || !Array.isArray(eventOdds.bookmakers)) return [];
+  if (!eventOdds || !Array.isArray(eventOdds.bookmakers)) { console.info(`[The Odds API] Événement ${event.id} trouvé, mais aucune liste de bookmakers exploitable.`); return []; }
+  console.info(`[The Odds API] ${fixture.teams.home.name} - ${fixture.teams.away.name}: ${eventOdds.bookmakers.length} bookmaker(s) reçu(s).`);
   const bookmakers = eventOdds.bookmakers.map(book => ({
     name: book.title || book.key || 'Bookmaker',
     bets: (book.markets || []).map(market => ({
@@ -1172,12 +1175,15 @@ async function runAutomaticPredictionEngine() {
     }
 
     let fixtures = [];
+    let fixtureProvider = 'aucune';
     if (process.env.API_FOOTBALL_KEY) {
-      try { fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`); }
-      catch (error) { console.warn('API-FOOTBALL fixtures indisponibles, bascule OpenLigaDB :', error.message); }
-    }
-    if (!fixtures.length) { try { fixtures = await getOpenLigaTodayFixtures(); } catch (error) { console.warn('OpenLigaDB fixtures indisponibles :', error.message); } }
-    if (!fixtures.length && process.env.SPORTSCORE_ENABLED === 'true') { try { fixtures = await getSportScoreTodayFixtures(); } catch (error) { console.warn('SportScore fixtures indisponibles :', error.message); } }
+      try { fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`); if (fixtures.length) fixtureProvider = 'API-FOOTBALL'; console.info(`[Moteur] API-FOOTBALL : ${fixtures.length} rencontre(s) reçue(s).`); }
+      catch (error) { console.warn('[Moteur] API-FOOTBALL fixtures en erreur, tentative OpenLigaDB :', error.message); }
+    } else console.info('[Moteur] API_FOOTBALL_KEY absente.');
+    if (!fixtures.length) { try { fixtures = await getOpenLigaTodayFixtures(); if (fixtures.length) fixtureProvider = 'OpenLigaDB'; console.info(`[Moteur] OpenLigaDB : ${fixtures.length} rencontre(s) reçue(s).`); } catch (error) { console.warn('[Moteur] OpenLigaDB fixtures en erreur :', error.message); } }
+    if (!fixtures.length && process.env.SPORTSCORE_ENABLED === 'true') { try { fixtures = await getSportScoreTodayFixtures(); if (fixtures.length) fixtureProvider = 'SportScore'; console.info(`[Moteur] SportScore : ${fixtures.length} rencontre(s) reçue(s).`); } catch (error) { console.warn('[Moteur] SportScore fixtures en erreur :', error.message); } }
+    if (!fixtures.length) console.warn('[Moteur] Aucune rencontre reçue des sources activées.');
+    console.info(`[Moteur] Source retenue : ${fixtureProvider}; rencontres brutes : ${fixtures.length}.`);
     const upcoming = fixtures
       .filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short))
       .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
@@ -1220,9 +1226,9 @@ async function runAutomaticPredictionEngine() {
       }
       let oddsRows = [];
       if (process.env.THE_ODDS_API_KEY) {
-        try { oddsRows = oddsRows.concat(await getOddsApiRowsForFixture(item)); }
-        catch (e) { console.warn(`The Odds API indisponible pour fixture ${fixtureId}:`, e.message); }
-      }
+        try { const before = oddsRows.length; const received = await getOddsApiRowsForFixture(item); oddsRows = oddsRows.concat(received); console.info(`[Cotes] Fixture ${fixtureId}: The Odds API a fourni ${oddsRows.length-before} ligne(s) de bookmaker.`); }
+        catch (e) { console.warn(`[Cotes] The Odds API en erreur pour fixture ${fixtureId}:`, e.message); }
+      } else console.warn('[Cotes] THE_ODDS_API_KEY absente du processus Render.');
       if (!String(fixtureId).startsWith('openligadb:') && process.env.API_FOOTBALL_KEY) {
         try {
           const apiFootballRows = await apiFootball(`/odds?fixture=${encodeURIComponent(fixtureId)}`);
@@ -1230,6 +1236,7 @@ async function runAutomaticPredictionEngine() {
         } catch (e) { console.warn(`Cotes API-FOOTBALL indisponibles pour fixture ${fixtureId}:`, e.message); }
       }
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
+      console.info(`[Cotes] Fixture ${fixtureId}: ${oddsRows.length} ligne(s) reçue(s), ${markets.length} marché(s) associé(s) après rapprochement.`);
       const reliableMarkets = markets.filter(m => m.probability >= 55);
       const best = reliableMarkets.find(m => m.probability >= 58) || null;
       // Seuil strict : tout marché sous 58 % est écarté automatiquement, sans file admin.
