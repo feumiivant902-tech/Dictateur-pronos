@@ -220,6 +220,22 @@ async function initDatabase() {
       total_odds NUMERIC(8,2), combined_probability NUMERIC(6,2), details JSONB NOT NULL DEFAULT '[]'::jsonb,
       message TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(run_date)
     );
+    -- Registre extensible des sources externes de CONSENSUS INTELLIGENCE.
+    CREATE TABLE IF NOT EXISTS consensus_sources (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, source_type TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'prepared', enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      last_checked_at TIMESTAMPTZ, last_status TEXT, last_message TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS consensus_source_checks (
+      id BIGSERIAL PRIMARY KEY, source_id TEXT NOT NULL REFERENCES consensus_sources(id) ON DELETE CASCADE,
+      ok BOOLEAN NOT NULL, http_status INTEGER, response_count INTEGER,
+      message TEXT NOT NULL DEFAULT '', checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    INSERT INTO consensus_sources(id,name,source_type,status,enabled)
+      VALUES('footystats','FootyStats','statistics','prepared',FALSE)
+      ON CONFLICT(id) DO NOTHING;
+    CREATE INDEX IF NOT EXISTS consensus_checks_source_date_idx ON consensus_source_checks(source_id,checked_at DESC);
     CREATE INDEX IF NOT EXISTS auto_engine_scans_date_idx ON auto_engine_scans(scan_date, scanned_at DESC);
     CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
   `);
@@ -1576,6 +1592,42 @@ app.get('/api/admin/learning' , admin, async (req,res)=>{
     res.json({summary:summary.rows[0],markets:markets.rows,teams:teams.rows,recent:recent.rows});
   } catch(error) { console.error('Tableau apprentissage:',error); res.status(500).json({error:'Impossible de charger la mémoire du moteur.'}); }
 });
+// CONSENSUS INTELLIGENCE — première connexion statistique FootyStats.
+// La clé de test officielle est utilisée tant qu'aucune clé personnelle n'est configurée.
+app.get('/api/admin/consensus', admin, async (req,res) => {
+  try {
+    const [sources, checks] = await Promise.all([
+      pool.query(`SELECT id,name,source_type,status,enabled,last_checked_at,last_status,last_message FROM consensus_sources ORDER BY name`),
+      pool.query(`SELECT source_id,ok,http_status,response_count,message,checked_at FROM consensus_source_checks ORDER BY checked_at DESC LIMIT 12`)
+    ]);
+    res.json({sources:sources.rows,checks:checks.rows,footystatsKeyMode:process.env.FOOTYSTATS_API_KEY?'personal':'example'});
+  } catch(e) { console.error('Consensus status:',e); res.status(500).json({error:'Impossible de charger les sources du consensus.'}); }
+});
+app.post('/api/admin/consensus/footystats/test', admin, async (req,res) => {
+  const key = String(process.env.FOOTYSTATS_API_KEY || 'example').trim();
+  const url = `https://api.football-data-api.com/league-list?key=${encodeURIComponent(key)}`;
+  const started = Date.now();
+  try {
+    const response = await fetch(url, {headers:{'Accept':'application/json'},signal:AbortSignal.timeout(15000)});
+    const raw = await response.text();
+    let payload; try { payload = JSON.parse(raw); } catch { payload = null; }
+    const apiOk = response.ok && !!payload && (payload.success !== false) && !payload.error;
+    const data = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload?.data?.leagues) ? payload.data.leagues : []);
+    const message = apiOk
+      ? `Réponse API reçue en ${Date.now()-started} ms. ${data.length ? data.length+' entrée(s) de ligue détectée(s).' : 'Réponse valide ; le format détaillé sera confirmé avant import.'}`
+      : `Réponse API non validée (HTTP ${response.status}). ${String(payload?.message || payload?.error || raw || 'Réponse vide').slice(0,220)}`;
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('footystats',$1,$2,$3,$4)`,[apiOk,response.status,data.length,message]);
+    await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status=$1,last_message=$2,status=$3,updated_at=NOW() WHERE id='footystats'`,[apiOk?'connected':'error',message,apiOk?'connected':'prepared']);
+    if (!apiOk) return res.status(502).json({ok:false,message,keyMode:key==='example'?'example':'personal',httpStatus:response.status});
+    res.json({ok:true,message,keyMode:key==='example'?'example':'personal',httpStatus:response.status,elapsedMs:Date.now()-started,leagueCount:data.length,imported:false});
+  } catch(e) {
+    const message = `Connexion impossible : ${String(e.message||e).slice(0,180)}`;
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,message) VALUES('footystats',FALSE,$1)`,[message]).catch(()=>{});
+    await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status='error',last_message=$1,updated_at=NOW() WHERE id='footystats'`,[message]).catch(()=>{});
+    res.status(502).json({ok:false,message,keyMode:key==='example'?'example':'personal'});
+  }
+});
+
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
     const [counts, daily] = await Promise.all([
