@@ -73,3 +73,18 @@ IMPORTANT :
 - OpenFootball : https://github.com/openfootball/football.json (CC0-1.0), données historiques mises à jour selon le rythme du dépôt, pas garantie de direct.
 - SportScore exige une attribution visible : https://sportscore.com/developers/
 - VIP Montantes, ses seuils et sa logique n'ont pas été modifiés.
+
+ETAPE 4 — ENRICHISSEMENT DES INDICATEURS DE FORME
+-------------------------------------------------
+- Le résumé des cinq dernières rencontres terminées calcule désormais aussi : points par match, différence de buts, taux de victoire/nul/défaite, moyenne de buts totaux, taux de clean sheets, taux de matchs sans marquer, taux BTTS et taux over 1,5 / 2,5 / 3,5.
+- Les performances domicile et extérieur sont détaillées séparément (matchs joués, buts pour/contre, points par match et bilan).
+- Ces indicateurs sont ajoutés au texte d'analyse pour rendre les dossiers plus lisibles et auditables.
+- Les probabilités du modèle, le seuil automatique de 58 %, la limite de 5 publications quotidiennes, le rythme de 6 heures et le moteur VIP Montantes ne sont pas modifiés.
+- Les indicateurs sont calculés uniquement à partir des scores disponibles. Ils ne sont pas des xG, des tirs ou des occasions créées. Aucune valeur manquante n'est inventée.
+- Les indicateurs enrichis ne sont pas encore utilisés pour modifier les probabilités : cette étape évite de changer la calibration sans validation historique.
+
+VÉRIFICATIONS LOCALES
+- node --check server.js : OK.
+- package.json : JSON valide.
+- Test unitaire isolé du calcul des indicateurs sur cinq matchs synthétiques : OK.
+- Aucun appel réel aux fournisseurs, test PostgreSQL ou déploiement Render n'a été effectué.

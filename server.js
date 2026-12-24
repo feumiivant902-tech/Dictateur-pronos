@@ -348,7 +348,11 @@ function summarizeRecentForm(rows, teamId) {
     .sort((a, b) => new Date(b.fixture?.date || 0) - new Date(a.fixture?.date || 0))
     .slice(0, 5);
   let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
-  let cleanSheets = 0, failedToScore = 0, over15 = 0, over25 = 0, over35 = 0, bothScored = 0, homePlayed = 0, awayPlayed = 0;
+  let cleanSheets = 0, failedToScore = 0, over15 = 0, over25 = 0, over35 = 0, bothScored = 0;
+  const venue = {
+    home: { played: 0, goalsFor: 0, goalsAgainst: 0, points: 0, wins: 0, draws: 0, losses: 0 },
+    away: { played: 0, goalsFor: 0, goalsAgainst: 0, points: 0, wins: 0, draws: 0, losses: 0 }
+  };
   const sequence = [];
   for (const game of games) {
     const isHome = String(game.teams?.home?.id) === String(teamId);
@@ -356,21 +360,43 @@ function summarizeRecentForm(rows, teamId) {
     const opp = Number(isHome ? game.goals?.away : game.goals?.home);
     if (!Number.isFinite(own) || !Number.isFinite(opp)) continue;
     goalsFor += own; goalsAgainst += opp;
-    if (isHome) homePlayed++; else awayPlayed++;
     if (opp === 0) cleanSheets++;
     if (own === 0) failedToScore++;
     if (own + opp >= 2) over15++;
     if (own + opp >= 3) over25++;
     if (own + opp >= 4) over35++;
     if (own > 0 && opp > 0) bothScored++;
-    if (own > opp) { wins++; sequence.push('V'); }
-    else if (own === opp) { draws++; sequence.push('N'); }
-    else { losses++; sequence.push('D'); }
+    const side = venue[isHome ? 'home' : 'away'];
+    side.played++; side.goalsFor += own; side.goalsAgainst += opp;
+    if (own > opp) {
+      wins++; sequence.push('V'); side.wins++; side.points += 3;
+    } else if (own === opp) {
+      draws++; sequence.push('N'); side.draws++; side.points++;
+    } else {
+      losses++; sequence.push('D'); side.losses++;
+    }
   }
   const n = wins + draws + losses;
-  return { played:n, wins, draws, losses, sequence, goalsFor, goalsAgainst,
-    avgFor:n ? +(goalsFor/n).toFixed(2) : null, avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null,
-    points:n ? wins*3+draws : 0, cleanSheets, failedToScore, over15, over25, over35, bothScored, homePlayed, awayPlayed };
+  const pct = count => n ? +(count * 100 / n).toFixed(1) : null;
+  for (const side of Object.values(venue)) {
+    side.avgFor = side.played ? +(side.goalsFor / side.played).toFixed(2) : null;
+    side.avgAgainst = side.played ? +(side.goalsAgainst / side.played).toFixed(2) : null;
+    side.pointsPerGame = side.played ? +(side.points / side.played).toFixed(2) : null;
+  }
+  return {
+    played:n, wins, draws, losses, sequence, goalsFor, goalsAgainst,
+    avgFor:n ? +(goalsFor/n).toFixed(2) : null,
+    avgAgainst:n ? +(goalsAgainst/n).toFixed(2) : null,
+    avgTotalGoals:n ? +((goalsFor+goalsAgainst)/n).toFixed(2) : null,
+    goalDifference:goalsFor-goalsAgainst,
+    points:n ? wins*3+draws : 0,
+    pointsPerGame:n ? +((wins*3+draws)/n).toFixed(2) : null,
+    winRate:pct(wins), drawRate:pct(draws), lossRate:pct(losses),
+    cleanSheets, cleanSheetRate:pct(cleanSheets), failedToScore,
+    over15, over25, over35, bothScored,
+    over15Rate:pct(over15), over25Rate:pct(over25), over35Rate:pct(over35), bothScoredRate:pct(bothScored),
+    homePlayed:venue.home.played, awayPlayed:venue.away.played, venue
+  };
 }
 function doualaDateOffset(days) {
   const date = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
@@ -1182,7 +1208,8 @@ async function runAutomaticPredictionEngine() {
         console.log(`Fixture ${fixtureId} ignorée : aucun marché assez solide (cote >= 1,20, edge >= 1,5 point et probabilité >= 55%).`);
         continue;
       }
-      const formNote = `Forme récente : ${item.teams.home.name} (${homeForm.played} matchs, ${homeForm.goalsFor} buts marqués, ${homeForm.goalsAgainst} encaissés ; source ${homeForm.source || 'non précisée'}) ; ${item.teams.away.name} (${awayForm.played} matchs, ${awayForm.goalsFor} buts marqués, ${awayForm.goalsAgainst} encaissés ; source ${awayForm.source || 'non précisée'}). Match : ${item.source || 'API-FOOTBALL'}.`;
+      const describeForm = (name, form) => `${name} : ${form.played} matchs ; bilan ${form.wins}V-${form.draws}N-${form.losses}D ; ${form.pointsPerGame ?? 'n.d.'} point/match ; différence de buts ${form.goalDifference >= 0 ? '+' : ''}${form.goalDifference} ; moyenne ${form.avgFor} but(s) marqué(s) et ${form.avgAgainst} encaissé(s) ; clean sheets ${form.cleanSheets}/${form.played} (${form.cleanSheetRate ?? 'n.d.'}%) ; BTTS ${form.bothScored}/${form.played} (${form.bothScoredRate ?? 'n.d.'}%) ; over 2,5 ${form.over25}/${form.played} (${form.over25Rate ?? 'n.d.'}%) ; domicile ${form.venue?.home?.played || 0} match(s), extérieur ${form.venue?.away?.played || 0} match(s) ; série ${form.sequence.join('-') || 'n.d.'} ; source ${form.source || 'non précisée'}.`;
+      const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${item.source || 'API-FOOTBALL'}. Ces indicateurs sont dérivés des scores observés ; ils ne constituent pas des xG ni des statistiques de tirs.`;
       const marketSummary = reliableMarkets.slice(0,3).map(m => `${m.label}: ${m.probability.toFixed(1)}%, cote ${m.odds.toFixed(2)}, probabilité bookmaker ${m.oddsProbability.toFixed(1)}%, avantage ${m.edge.toFixed(1)} points`).join(' • ');
       const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
       candidates.push({ item, fixtureId, best, analysis, markets: [best] });
