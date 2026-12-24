@@ -743,6 +743,17 @@ async function getRecentTeamForm(teamId, teamName) {
   // Collecte parallèle des sources activées : une panne ne bloque pas les autres.
   const attempts = [];
   if (String(teamId || '').startsWith('football-data-team:')) attempts.push(getFootballDataTeamForm(teamId));
+  if (process.env.API_FOOTBALL_KEY && !String(teamId || '').startsWith('football-data-team:')) attempts.push((async () => {
+    const season = currentFootballSeason();
+    const from = doualaDateOffset(-180), to = doualaDateOffset(0);
+    let rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
+    let form = summarizeRecentForm(rows, teamId);
+    if (form.played < 5) {
+      rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&timezone=Africa%2FDouala`);
+      form = summarizeRecentForm(rows, teamId);
+    }
+    return form.played >= 5 ? { ...form, source: 'API-FOOTBALL' } : null;
+  })());
   if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(getOpenLigaTeamForm(teamName));
   if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(getSportScoreTeamForm(teamName));
   attempts.push(getTheSportsDbTeamForm(teamName));
@@ -1455,7 +1466,10 @@ async function runAutomaticPredictionEngine() {
 
     let fixtures = [];
     let fixtureProvider = 'aucune';
-    console.info('[Moteur] API-FOOTBALL désactivé dans le moteur de pronostics ; utilisation des sources alternatives.');
+    if (process.env.API_FOOTBALL_KEY) {
+      try { fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`); if (fixtures.length) fixtureProvider = 'API-FOOTBALL'; console.info(`[Moteur] API-FOOTBALL : ${fixtures.length} rencontre(s) reçue(s).`); }
+      catch (error) { console.warn('[Moteur] API-FOOTBALL fixtures en erreur, tentative OpenLigaDB :', error.message); }
+    } else console.info('[Moteur] API_FOOTBALL_KEY absente.');
     if (process.env.SPORTMONKS_API_TOKEN) {
       try {
         const sportmonksFixtures = await getSportmonksTodayFixtures();
@@ -1566,6 +1580,12 @@ async function runAutomaticPredictionEngine() {
         try { const before = oddsRows.length; const received = await getOddsApiRowsForFixture(item); oddsRows = oddsRows.concat(received); console.info(`[Cotes] Fixture ${fixtureId}: The Odds API a fourni ${oddsRows.length-before} ligne(s) de bookmaker.`); }
         catch (e) { console.warn(`[Cotes] The Odds API en erreur pour fixture ${fixtureId}:`, e.message); }
       } else console.warn('[Cotes] THE_ODDS_API_KEY absente du processus Render.');
+      if (!String(fixtureId).startsWith('openligadb:') && process.env.API_FOOTBALL_KEY) {
+        try {
+          const apiFootballRows = await apiFootball(`/odds?fixture=${encodeURIComponent(fixtureId)}`);
+          oddsRows = oddsRows.concat(apiFootballRows.map(row => ({ ...row, source: 'API-FOOTBALL' })));
+        } catch (e) { console.warn(`Cotes API-FOOTBALL indisponibles pour fixture ${fixtureId}:`, e.message); }
+      }
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
       console.info(`[Cotes] Fixture ${fixtureId}: ${oddsRows.length} ligne(s) reçue(s), ${markets.length} marché(s) associé(s) après rapprochement.`);
       const reliableMarkets = markets.filter(m => m.probability >= 55);
@@ -1818,7 +1838,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       getAutoDailyUsage()
     ]);
     const providers = [
-      { id:'apiFootball', name:'API-FOOTBALL', configured:false, roles:['fixtures','statistics','odds'], engineUse:'désactivé dans le moteur : compte fournisseur suspendu' },
+      { id:'apiFootball', name:'API-FOOTBALL', configured:!!process.env.API_FOOTBALL_KEY, roles:['fixtures','statistics','odds'], engineUse:'source prioritaire ; secours si OpenLigaDB est disponible' },
       { id:'openLigaDB', name:'OpenLigaDB', configured:process.env.OPENLIGADB_ENABLED === 'true', roles:['fixtures','results','recent form'], engineUse:'secours intégré ; accès commercial à confirmer auprès du fournisseur' },
       { id:'sportScore', name:'SportScore', configured:process.env.SPORTSCORE_ENABLED === 'true', roles:['fixtures','live scores','recent form','standings','player stats'], engineUse:'secours intégré ; attribution visible Powered by SportScore requise', lastSuccess:sportScoreHealth.lastSuccess, lastError:sportScoreHealth.lastError },
       { id:'espn', name:'ESPN public scoreboard', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit pour les rencontres ; statistiques de forme et cotes à vérifier séparément' },
@@ -1829,7 +1849,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'source complémentaire de calendrier ; forfait gratuit limité à 4 ligues et 180 requêtes/heure ; statistiques avancées, xG, cotes et prédictions non incluses gratuitement' },
       { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'source de cotes du moteur classique' }
     ];
-    res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:false,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API']:[],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
+    res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API','API-FOOTBALL']:['API-FOOTBALL'],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
 app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
@@ -1892,6 +1912,7 @@ let montanteRunning = false;
 // vérifiables ne sont pas disponibles.
 async function getMontanteFixtures(day) {
   const providers = [];
+  if (process.env.API_FOOTBALL_KEY) providers.push(['API-FOOTBALL', async () => await apiFootball(`/fixtures?date=${day}&timezone=Africa%2FDouala`)]);
   if (process.env.SPORTMONKS_API_TOKEN) providers.push(['Sportmonks', getSportmonksTodayFixtures]);
   providers.push(['OpenLigaDB', getOpenLigaTodayFixtures]);
   if (process.env.SPORTSCORE_ENABLED === 'true') providers.push(['SportScore', getSportScoreTodayFixtures]);
@@ -2002,6 +2023,7 @@ async function runAutomaticMontanteEngine() {
     const state = await getMontanteAutomationState();
     if (!state || !state.enabled || !state.ends_at || new Date(state.ends_at).getTime() <= Date.now()) {
       await pool.query(`UPDATE montante_automation SET enabled=FALSE,last_message='Période terminée ou automatisation inactive',updated_at=NOW() WHERE id=1 AND enabled=TRUE AND ends_at<=NOW()`);
+      console.warn(`${trace} Arrêt : automatisation inactive ou expirée.`);
       return { skipped:true, reason:'Automatisation inactive ou expirée' };
     }
     const day = doualaDate();
@@ -2024,17 +2046,23 @@ async function runAutomaticMontanteEngine() {
         try { const lc=await getLearningContext(item.teams.home.name,item.teams.away.name,item.league?.name||'Football'); raw=applyLearningToMarkets(raw,lc); } catch(e) {}
         let odds=[];
         if (process.env.THE_ODDS_API_KEY) { try { odds=odds.concat(await getOddsApiRowsForFixture(item)); } catch(e) { console.warn('Cotes montante The Odds API:',e.message); } }
+        if (process.env.API_FOOTBALL_KEY && !String(item.fixture.id).startsWith('sportmonks:')) {
+          try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) { console.warn('Cotes API-FOOTBALL montante:', e.message); }
+        }
         const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=65 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
         if (!eligible.length) continue;
         const best=eligible[0];
         candidates.push({fixture_id:String(item.fixture.id),home:item.teams.home.name,away:item.teams.away.name,league:item.league?.name||'Football',kickoff:item.fixture.date,market:best,statisticsSource:[homeForm.source,awayForm.source].filter(Boolean).join(' / '),dataQuality:homeForm.comparisonNote||awayForm.comparisonNote||null});
       }
+      console.log(`${trace} Candidats après contrôle statistique et cotes : ${candidates.length}.`);
       candidates.sort((a,b)=>b.market.probability-a.market.probability || b.market.edge-a.market.edge || b.market.expectedValue-a.market.expectedValue);
       // Gemini intervient après le calcul statistique : il peut seulement écarter
       // un candidat incohérent, jamais créer une sélection ni modifier les chiffres.
       let aiRejected = [];
       if (candidates.length) {
+        console.log(`${trace} Envoi de ${candidates.length} candidat(s) à Gemini pour audit.`);
         aiRejected = await reviewMontanteCandidatesWithGemini(candidates);
+        console.log(`${trace} Contrôle Gemini terminé : ${aiRejected.length} rejet(s).`);
         const rejectedIds = new Set(aiRejected.map(x => x.fixture_id));
         for (const rejected of aiRejected) console.warn(`[Montante] Candidat écarté par Gemini ${rejected.fixture_id}: ${rejected.reason}`);
       }
@@ -2057,6 +2085,7 @@ async function runAutomaticMontanteEngine() {
       }
       if (!choice) {
         const message=`Aucune montante publiée : ${approvedCandidates.length} sélection(s) restantes après contrôle statistique et IA (${aiRejected.length} écartée(s)). Cotes et dossier insuffisants pour atteindre une cote totale ≥ 1,50.`;
+        console.warn(`${trace} Aucun ticket éligible. ${message}`);
         await pool.query(`INSERT INTO montante_automation_runs(run_date,outcome,message,details) VALUES($1::date,'no_pick',$2,$3::jsonb) ON CONFLICT(run_date) DO NOTHING`,[day,message,JSON.stringify({approved:approvedCandidates.map(c=>({fixture_id:c.fixture_id,probability:c.market.probability,odds:c.market.odds})),rejected:aiRejected})]);
         await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message=$1,updated_at=NOW() WHERE id=1`,[message]);
         return {ok:true,published:0,message};
@@ -2081,17 +2110,17 @@ async function runAutomaticMontanteEngine() {
       } catch(e) { await client.query('ROLLBACK').catch(()=>{}); throw e; } finally { client.release(); }
     } finally { await lockClient.query('SELECT pg_advisory_unlock(58492024)').catch(()=>{}); lockClient.release(); }
   } catch(error) {
-    console.error('Moteur Montantes VIP:',error.message);
+    console.error('[MONTANTE VIP] Erreur moteur:',error.stack||error.message);
     await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message=$1,updated_at=NOW() WHERE id=1`,[`Erreur moteur : ${String(error.message).slice(0,350)}`]).catch(()=>{});
     return {ok:false,error:error.message};
   } finally { montanteRunning=false; }
 }
 app.get('/api/admin/montante-automation',admin,async(req,res)=>{
-  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.SPORTMONKS_API_TOKEN||process.env.THE_ODDS_API_KEY||footballDataToken()||process.env.SPORTSCORE_ENABLED==='true'),oddsConfigured:!!process.env.THE_ODDS_API_KEY,aiConfigured:!!process.env.GEMINI_API_KEY}); }
+  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.API_FOOTBALL_KEY||process.env.SPORTMONKS_API_TOKEN||process.env.THE_ODDS_API_KEY),oddsConfigured:!!(process.env.THE_ODDS_API_KEY||process.env.API_FOOTBALL_KEY),aiConfigured:!!process.env.GEMINI_API_KEY}); }
   catch(e){res.status(500).json({error:'Impossible de charger l’automatisation des montantes.'});}
 });
 app.post('/api/admin/montante-automation/start',admin,async(req,res)=>{
-  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY)return res.status(400).json({error:'THE_ODDS_API_KEY est nécessaire : sans source de cotes vérifiables, aucune montante ne peut être publiée.'});
+  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY&&!process.env.API_FOOTBALL_KEY)return res.status(400).json({error:'Une source de cotes vérifiables est nécessaire : configure The Odds API ou API-Football.'});
     const r=await pool.query(`UPDATE montante_automation SET enabled=TRUE,starts_at=NOW(),ends_at=NOW()+($1::int * INTERVAL '1 day'),last_publish_date=NULL,last_message=$2,updated_at=NOW() WHERE id=1 RETURNING *`,[days,`Automatisation activée pour ${days} jour(s).`]); res.json({ok:true,state:r.rows[0],message:`Automatisation activée pour ${days} jour(s).`}); setImmediate(()=>runAutomaticMontanteEngine());
   }catch(e){res.status(500).json({error:'Impossible de démarrer l’automatisation.'});}
 });
@@ -2099,7 +2128,36 @@ app.post('/api/admin/montante-automation/stop',admin,async(req,res)=>{
   try { const r=await pool.query(`UPDATE montante_automation SET enabled=FALSE,last_message='Arrêt manuel par l’administrateur',updated_at=NOW() WHERE id=1 RETURNING *`); res.json({ok:true,state:r.rows[0],message:'Automatisation arrêtée. Les tickets déjà publiés sont conservés.'}); }
   catch(e){res.status(500).json({error:'Impossible d’arrêter l’automatisation.'});}
 });
-app.post('/api/admin/montante-automation/run',admin,async(req,res)=>{ if(montanteRunning)return res.status(409).json({error:'Une analyse des montantes est déjà en cours.'}); res.json({ok:true,message:'Analyse lancée.'}); setImmediate(()=>runAutomaticMontanteEngine()); });
+app.post('/api/admin/montante-automation/run',admin,async(req,res)=>{
+  const trace='[MONTANTE VIP]';
+  console.log(`${trace} Demande manuelle reçue.`);
+  if(montanteRunning){console.warn(`${trace} Refus : une analyse est déjà en cours.`);return res.status(409).json({error:'Une analyse des montantes est déjà en cours.'});}
+  try {
+    const day=doualaDate();
+    const previous=await pool.query(`SELECT outcome FROM montante_automation_runs WHERE run_date=$1::date`,[day]);
+    if(previous.rows[0]?.outcome==='published'){
+      console.log(`${trace} Analyse ignorée : une montante est déjà publiée aujourd’hui.`);
+      return res.status(409).json({error:'Une montante a déjà été publiée aujourd’hui. Aucune seconde publication ne sera créée.'});
+    }
+    if(previous.rows[0]?.outcome==='no_pick'){
+      await pool.query(`DELETE FROM montante_automation_runs WHERE run_date=$1::date AND outcome='no_pick'`,[day]);
+      console.log(`${trace} Ancienne analyse sans sélection supprimée : nouvelle tentative autorisée.`);
+    }
+    res.json({ok:true,started:true,message:'Analyse lancée. Consultez les journaux Render pour suivre les étapes.'});
+    setImmediate(async()=>{
+      console.log(`${trace} Démarrage du moteur manuel.`);
+      try {
+        const result=await runAutomaticMontanteEngine();
+        console.log(`${trace} Fin du moteur : ${JSON.stringify(result)}`);
+      } catch(error) {
+        console.error(`${trace} Échec inattendu :`,error?.stack||error);
+      }
+    });
+  } catch(error) {
+    console.error(`${trace} Impossible de préparer l’analyse :`,error?.stack||error);
+    if(!res.headersSent)return res.status(500).json({error:'Impossible de préparer l’analyse des montantes.'});
+  }
+});
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
