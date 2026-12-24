@@ -2042,12 +2042,23 @@ async function getMontanteAutomationState() {
   return r.rows[0];
 }
 async function runAutomaticMontanteEngine() {
-  if (montanteRunning) return { skipped:true, reason:'Analyse montante déjà en cours' };
-  if (!process.env.GEMINI_API_KEY) return { skipped:true, reason:'GEMINI_API_KEY manquante : contrôle IA obligatoire avant publication VIP.' };
+  const diagnosticDay = doualaDate();
+  console.info(`[Montante][Diagnostic] Tentative moteur • date Douala=${diagnosticDay} • Gemini=${!!process.env.GEMINI_API_KEY} • Sportmonks=${!!process.env.SPORTMONKS_API_TOKEN} • TheOddsAPI=${!!process.env.THE_ODDS_API_KEY} • API-Football=${!!process.env.API_FOOTBALL_KEY} • Football-Data=${!!footballDataToken()} • OpenLigaDB=${process.env.OPENLIGADB_ENABLED === 'true'} • SportScore=${process.env.SPORTSCORE_ENABLED === 'true'}`);
+  if (montanteRunning) {
+    console.warn('[Montante][Diagnostic] Analyse ignorée : une autre analyse est déjà en cours.');
+    return { skipped:true, reason:'Analyse montante déjà en cours' };
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    console.error('[Montante][Diagnostic] ARRÊT : GEMINI_API_KEY absente. Aucun calendrier ne sera interrogé tant que cette clé manque.');
+    await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message='Diagnostic : GEMINI_API_KEY absente, contrôle IA obligatoire.',updated_at=NOW() WHERE id=1`).catch(()=>{});
+    return { skipped:true, reason:'GEMINI_API_KEY manquante : contrôle IA obligatoire avant publication VIP.' };
+  }
   montanteRunning = true;
   try {
     const state = await getMontanteAutomationState();
+    console.info(`[Montante][Diagnostic] Automatisation en base : enabled=${!!state?.enabled} • active=${!!state?.active} • ends_at=${state?.ends_at || 'non défini'} • message=${state?.last_message || 'aucun'}`);
     if (!state || !state.enabled || !state.ends_at || new Date(state.ends_at).getTime() <= Date.now()) {
+      console.warn('[Montante][Diagnostic] ARRÊT : automatisation inactive ou période expirée. Active-la dans Administration > Montantes VIP.');
       await pool.query(`UPDATE montante_automation SET enabled=FALSE,last_message='Période terminée ou automatisation inactive',updated_at=NOW() WHERE id=1 AND enabled=TRUE AND ends_at<=NOW()`);
       return { skipped:true, reason:'Automatisation inactive ou expirée' };
     }
@@ -2085,8 +2096,16 @@ async function runAutomaticMontanteEngine() {
       const candidates=[];
       for (const item of upcoming) {
         let homeForm, awayForm;
-        try { [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id,item.teams.home.name),getRecentTeamForm(item.teams.away.id,item.teams.away.name)]); } catch(e) { continue; }
-        if (!homeForm || !awayForm || Number(homeForm.played)<5 || Number(awayForm.played)<5) continue;
+        try {
+          [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id,item.teams.home.name),getRecentTeamForm(item.teams.away.id,item.teams.away.name)]);
+        } catch(e) {
+          console.warn(`[Montante][Diagnostic] Statistiques en erreur • ${item.teams.home.name} — ${item.teams.away.name} : ${e.message}`);
+          continue;
+        }
+        if (!homeForm || !awayForm || Number(homeForm.played)<5 || Number(awayForm.played)<5) {
+          console.info(`[Montante][Diagnostic] Match écarté : historique insuffisant • ${item.teams.home.name} (${homeForm?.played || 0}/5) — ${item.teams.away.name} (${awayForm?.played || 0}/5).`);
+          continue;
+        }
         let raw=buildMarketCandidates(homeForm,awayForm,item.teams.home.name,item.teams.away.name);
         if (!raw.length) continue;
         try { const lc=await getLearningContext(item.teams.home.name,item.teams.away.name,item.league?.name||'Football'); raw=applyLearningToMarkets(raw,lc); } catch(e) {}
@@ -2096,7 +2115,10 @@ async function runAutomaticMontanteEngine() {
           try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) { console.warn('Cotes API-FOOTBALL montante:', e.message); }
         }
         const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=65 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
-        if (!eligible.length) continue;
+        if (!eligible.length) {
+          console.info(`[Montante][Diagnostic] Match écarté : aucune sélection ne respecte les seuils/cotes • ${item.teams.home.name} — ${item.teams.away.name} • historiques disponibles • cotes reçues=${odds.length}.`);
+          continue;
+        }
         const best=eligible[0];
         candidates.push({fixture_id:String(item.fixture.id),home:item.teams.home.name,away:item.teams.away.name,league:item.league?.name||'Football',kickoff:item.fixture.date,market:best,statisticsSource:[homeForm.source,awayForm.source].filter(Boolean).join(' / '),dataQuality:homeForm.comparisonNote||awayForm.comparisonNote||null});
       }
@@ -2617,6 +2639,7 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 (async () => {
   try {
     await initDatabase();
+    console.info(`[Montante][Diagnostic] Serveur prêt • Gemini=${!!process.env.GEMINI_API_KEY} • Sportmonks=${!!process.env.SPORTMONKS_API_TOKEN} • TheOddsAPI=${!!process.env.THE_ODDS_API_KEY} • API-Football=${!!process.env.API_FOOTBALL_KEY} • date Douala=${doualaDate()}`);
     if (process.env.API_FOOTBALL_KEY) {
       // Le règlement des tickets reste actif même si la publication automatique est désactivée.
       setTimeout(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 60000);
