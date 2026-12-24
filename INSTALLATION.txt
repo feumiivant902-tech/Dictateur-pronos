@@ -1,0 +1,39 @@
+DICTATEUR PRONOS — Intégration de sources de pronostics sans clé API
+
+FICHIER À REMPLACER
+- server.js uniquement
+
+AUCUNE CONFIGURATION SUPPLÉMENTAIRE
+- Aucune clé API à créer.
+- Aucune variable d'environnement à ajouter dans Render.
+- Aucun changement de index.html ou package.json.
+
+SOURCES CONNECTÉES AU MOTEUR
+1) TipsAudit : probabilités 1N2 sans marge, API publique sans clé.
+   Attribution visible ajoutée dans l'analyse : « Data: TipsAudit ».
+2) predict.game : prévisions de plusieurs modèles, données publiques CC BY 4.0.
+   Attribution incluse dans l'analyse des pronostics lorsqu'une donnée est utilisée.
+
+FONCTIONNEMENT
+- Le moteur récupère les flux côté serveur, avec cache local de 8 minutes.
+- Il associe les matchs par équipes et vérifie la proximité de la date du match.
+- Il compare les probabilités disponibles et pondère le consensus public à 20 % maximum.
+- Le moteur statistique DICTATEUR PRONOS reste majoritaire.
+- Si aucune source ne propose le match, le moteur continue avec ses propres calculs.
+- Aucune source n'est copiée comme pronostic final.
+
+IMPORTANT
+- La couverture des sources peut varier selon les championnats et les matchs.
+- Les sources externes n'apparaissent dans l'analyse que lorsqu'un match est correctement associé.
+- Cette version ne demande ni clé Betminer, ni clé TipsAudit, ni clé predict.game.
+
+DÉPLOIEMENT
+1) Dans Render, ouvre le service DICTATEUR PRONOS.
+2) Remplace le fichier server.js par celui de cette archive.
+3) Enregistre et lance un déploiement manuel.
+4) Attends le statut Live puis vérifie les logs du moteur.
+
+VÉRIFICATIONS EFFECTUÉES
+- node --check server.js : réussi.
+- Test isolé du rapprochement de deux sources et de la pondération : réussi.
+- Les appels réels aux API depuis l'environnement de développement n'ont pas pu être exécutés ici ; le premier test réseau réel aura lieu après déploiement sur Render.
