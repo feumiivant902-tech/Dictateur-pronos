@@ -152,3 +152,20 @@ AJOUT SOURCE DE SECOURS — THESPORTSDB
 - Vérifications locales : node --check server.js et validation JSON package.json. Aucun appel réseau réel à TheSportsDB ni test Render n'a été effectué ici.
 
 - TheSportsDB est aussi interrogé pour l’historique des équipes via searchteams.php et eventslast.php (clé publique 123) ; la clé gratuite peut limiter les résultats. Le moteur exige toujours au moins cinq matchs terminés exploitables par équipe et n’invente aucune statistique.
+
+
+ÉTAPE 7 — REPRISE DES RENCONTRES ET JOURNAL DE PROGRESSION
+----------------------------------------------------------
+- Les rencontres écartées uniquement parce que les historiques statistiques étaient insuffisants ne sont plus bloquées pour toute la journée : elles peuvent être réessayées après un délai de 6 heures.
+- Les rencontres déjà publiées ou déjà en attente restent protégées contre les doublons. Les rejets sous 58 % restent écartés conformément à la règle existante.
+- Les logs affichent maintenant le nombre de rencontres brutes, futures admissibles, déjà traitées, à examiner, puis le nombre de matchs historiques disponibles par équipe.
+- Le seuil de cinq matchs terminés par équipe, l'exigence de cotes réelles, le seuil de publication de 58 %, la limite de cinq publications par jour et le moteur VIP Montantes ne sont pas modifiés.
+- Cette correction améliore la reprise et le diagnostic ; elle ne crée pas de données historiques manquantes et ne garantit pas que TheSportsDB fournisse l'historique des saisons récentes avec sa clé gratuite.
+- Vérifications locales : node --check server.js, validation JSON de package.json et intégrité de l'archive. Aucun appel réel aux API ni test Render/PostgreSQL effectué.
+
+INSTALLATION DE CETTE ÉTAPE
+1. Sauvegarder les fichiers actuels.
+2. Remplacer les quatre fichiers par ceux de l'archive.
+3. Déployer manuellement sur Render.
+4. Dans Logs, rechercher les lignes [Moteur] contenant « Filtrage calendrier », « déjà traitée(s) », « Analyse lancée » et « Forme ».
+Aucune nouvelle variable d'environnement n'est nécessaire.

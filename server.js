@@ -1340,20 +1340,33 @@ async function runAutomaticPredictionEngine() {
     const upcoming = fixtures
       .filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short))
       .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
+    console.info(`[Moteur] Filtrage calendrier : ${fixtures.length} rencontre(s) brutes, ${upcoming.length} rencontre(s) future(s) admissible(s).`);
     const [pendingIds, scannedIds] = await Promise.all([
       pool.query("SELECT fixture_id FROM auto_prediction_reviews"),
-      pool.query('SELECT fixture_id FROM auto_engine_scans WHERE scan_date=$1::date', [doualaDate()])
+      // Une rencontre écartée faute de statistiques n'est pas bloquée pour toute la journée :
+      // elle peut être réessayée après 6 h, lorsque les caches/sources ont pu évoluer.
+      pool.query(`SELECT fixture_id, outcome, scanned_at FROM auto_engine_scans
+        WHERE scan_date=$1::date
+          AND (outcome <> 'insufficient_stats' OR scanned_at > NOW() - INTERVAL '6 hours')`, [doualaDate()])
     ]);
     const known = new Set(pendingIds.rows.map(x => String(x.fixture_id)));
     for (const row of scannedIds.rows) known.add(String(row.fixture_id));
     const existing = await pool.query('SELECT source_fixture_id FROM tickets WHERE source_fixture_id IS NOT NULL');
     for (const row of existing.rows) known.add(String(row.source_fixture_id));
 
+    // Traces de progression : distinguer l'absence de matchs, les matchs déjà traités
+    // et les rencontres réellement envoyées à l'analyse statistique.
+    const unseen = upcoming.filter(x => !known.has(String(x.fixture.id)));
+    const skippedKnown = Math.max(0, upcoming.length - unseen.length);
+    console.info(`[Moteur] ${upcoming.length} rencontre(s) future(s) valides après filtrage ; ${skippedKnown} déjà traitée(s)/en attente ; ${unseen.length} à examiner.`);
+
     // Examiner légèrement plus de matchs que de places disponibles, puis ne garder
     // que les meilleurs dossiers selon l'avantage estimé face au marché bookmaker.
     const scanLimit = Math.min(AUTO_SCAN_LIMIT, usageAtStart.remaining + 1);
+    const toAnalyze = unseen.slice(0, scanLimit);
+    console.info(`[Moteur] Analyse lancée sur ${toAnalyze.length} rencontre(s) (limite technique : ${scanLimit}).`);
     const candidates = [];
-    for (const item of upcoming.filter(x => !known.has(String(x.fixture.id))).slice(0, scanLimit)) {
+    for (const item of toAnalyze) {
       analyzed++;
       const fixtureId = String(item.fixture.id);
       let homeForm = null, awayForm = null;
@@ -1364,10 +1377,11 @@ async function runAutomaticPredictionEngine() {
       } catch (formError) {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
       }
+      console.info(`[Moteur] Forme ${fixtureId} : ${item.teams.home.name}=${homeForm?.played || 0}/5 ; ${item.teams.away.name}=${awayForm?.played || 0}/5.`);
       let rawMarkets = buildMarketCandidates(homeForm, awayForm, item.teams.home.name, item.teams.away.name);
       if (!rawMarkets.length) {
         await markAutoFixtureScanned(fixtureId, 'insufficient_stats');
-        console.log(`Fixture ${fixtureId} ignorée : moins de cinq matchs récents exploitables par équipe.`);
+        console.log(`[Moteur] Fixture ${fixtureId} écartée : historique insuffisant (5 matchs terminés minimum par équipe). Nouvelle tentative possible après 6 h.`);
         continue;
       }
       let learningContext = { home: null, away: null, markets: [] };
