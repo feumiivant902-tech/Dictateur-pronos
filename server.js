@@ -1643,29 +1643,70 @@ app.get('/api/admin/consensus/footystats/catalog', admin, async (req,res) => {
   } catch(e) { console.error('Catalogue FootyStats:',e); res.status(500).json({error:'Impossible de charger le catalogue FootyStats.'}); }
 });
 app.post('/api/admin/consensus/footystats/import-catalog', admin, async (req,res) => {
+  const startedAt = Date.now();
   try {
     const {rows,httpStatus}=await fetchFootyStats('league-list');
-    if (!rows.length) return res.status(502).json({error:'Le catalogue a répondu, mais aucune ligue/saison exploitable n’a été trouvée.'});
-    const client=await pool.connect(); let imported=0;
+    if (!rows.length) return res.status(502).json({error:'FootyStats a répondu, mais aucune ligue exploitable n’a été trouvée.'});
+
+    // Préparer toutes les saisons en mémoire puis les enregistrer par lots,
+    // au lieu d'exécuter une requête SQL séquentielle pour chaque saison.
+    const records=[];
+    for (const x of rows) {
+      const leagueId=fsValue(x,['league_id','competition_id','comp_master_id','id']) || fsValue(x,['league_name','name']);
+      const seasonRows=Array.isArray(x.season)?x.season:(x.season&&typeof x.season==='object'?[x.season]:[]);
+      for (const season of seasonRows) {
+        const seasonId=fsValue(season,['id','season_id','seasonID']) || fsValue(x,['season_id','seasonID','id_season']);
+        if (!leagueId || !seasonId) continue;
+        records.push({
+          league_id:leagueId,
+          season_id:seasonId,
+          league_name:fsValue(x,['name','league_name','competition_name']),
+          country:fsValue(x,['country','country_name']),
+          season_name:fsValue(season,['year','name','season_name']) || fsValue(x,['year','season_name']),
+          raw_data:{league:x,season}
+        });
+      }
+    }
+    if (!records.length) {
+      return res.status(502).json({error:`${rows.length} ligue(s) reçue(s), mais aucune saison avec identifiant exploitable. Le catalogue n’a pas été modifié.`});
+    }
+
+    const client=await pool.connect();
     try {
       await client.query('BEGIN');
-      for (const x of rows) {
-        const leagueId=fsValue(x,['league_id','competition_id','comp_master_id']) || fsValue(x,['league_name','name']);
-        const seasonRows=Array.isArray(x.season)?x.season:(x.season&&typeof x.season==='object'?[x.season]:[]);
-        for (const season of seasonRows) {
-          const seasonId=fsValue(season,['id']) || fsValue(x,['season_id','seasonID','id_season']);
-          if (!leagueId || !seasonId) continue;
-          await client.query(`INSERT INTO consensus_footystats_leagues(league_id,season_id,league_name,country,season_name,raw_data,imported_at)
-            VALUES($1,$2,$3,$4,$5,$6::jsonb,NOW()) ON CONFLICT(league_id,season_id) DO UPDATE SET league_name=EXCLUDED.league_name,country=EXCLUDED.country,season_name=EXCLUDED.season_name,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,
-            [leagueId,seasonId,fsValue(x,['name','league_name','competition_name']),fsValue(x,['country','country_name']),fsValue(season,['year']) || fsValue(x,['year','season_name']),JSON.stringify({league:x,season})]);
-          imported++;
-        }
-      }
+      // Une seule requête d'upsert pour tout le catalogue : évite les milliers
+      // d'allers-retours PostgreSQL qui bloquaient l'import sur Render.
+      await client.query(`
+        INSERT INTO consensus_footystats_leagues
+          (league_id,season_id,league_name,country,season_name,raw_data,imported_at)
+        SELECT x.league_id,x.season_id,x.league_name,x.country,x.season_name,x.raw_data,NOW()
+        FROM jsonb_to_recordset($1::jsonb) AS x(
+          league_id TEXT, season_id TEXT, league_name TEXT, country TEXT,
+          season_name TEXT, raw_data JSONB
+        )
+        ON CONFLICT(league_id,season_id) DO UPDATE SET
+          league_name=EXCLUDED.league_name,
+          country=EXCLUDED.country,
+          season_name=EXCLUDED.season_name,
+          raw_data=EXCLUDED.raw_data,
+          imported_at=NOW()
+      `,[JSON.stringify(records)]);
       await client.query('COMMIT');
-    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('footystats',TRUE,$1,$2,$3)`,[httpStatus,imported,`${imported} ligue(s)/saison(s) importée(s) dans le catalogue.`]);
-    res.json({ok:true,received:rows.length,imported,message:`${imported} entrée(s) ligue/saison enregistrée(s).`});
-  } catch(e) { console.error('Import catalogue FootyStats:',e); res.status(502).json({error:String(e.message||e).slice(0,240)}); }
+    } catch(e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally { client.release(); }
+
+    const elapsedMs=Date.now()-startedAt;
+    await pool.query(
+      `INSERT INTO consensus_source_checks(source_id,ok,http_status,response_count,message) VALUES('footystats',TRUE,$1,$2,$3)`,
+      [httpStatus,records.length,`${records.length} ligue(s)/saison(s) importée(s) en ${elapsedMs} ms.`]
+    );
+    res.json({ok:true,received:rows.length,imported:records.length,elapsedMs,message:`Import terminé : ${records.length} ligue(s)/saison(s) enregistrée(s).`});
+  } catch(e) {
+    console.error('Import catalogue FootyStats:',e);
+    res.status(502).json({error:String(e.message||e).slice(0,240)});
+  }
 });
 app.post('/api/admin/consensus/footystats/import-season', admin, async (req,res) => {
   const seasonId=String(req.body.season_id||'').trim();
