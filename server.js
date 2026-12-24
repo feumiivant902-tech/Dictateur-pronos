@@ -207,6 +207,19 @@ async function initDatabase() {
       scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY(fixture_id, scan_date)
     );
+    CREATE TABLE IF NOT EXISTS montante_automation (
+      id INTEGER PRIMARY KEY CHECK(id=1), enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      starts_at TIMESTAMPTZ, ends_at TIMESTAMPTZ, last_publish_date DATE,
+      last_run_at TIMESTAMPTZ, last_message TEXT NOT NULL DEFAULT 'Automatisation inactive',
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    INSERT INTO montante_automation(id) VALUES(1) ON CONFLICT(id) DO NOTHING;
+    CREATE TABLE IF NOT EXISTS montante_automation_runs (
+      id BIGSERIAL PRIMARY KEY, run_date DATE NOT NULL, outcome TEXT NOT NULL,
+      ticket_id BIGINT REFERENCES tickets(id) ON DELETE SET NULL,
+      total_odds NUMERIC(8,2), combined_probability NUMERIC(6,2), details JSONB NOT NULL DEFAULT '[]'::jsonb,
+      message TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(run_date)
+    );
     CREATE INDEX IF NOT EXISTS auto_engine_scans_date_idx ON auto_engine_scans(scan_date, scanned_at DESC);
     CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
   `);
@@ -1131,6 +1144,111 @@ app.post('/api/admin/auto-engine/review/:id/reject', admin, async (req,res)=>{
 });
 app.post('/api/admin/auto-engine/run', admin, (req,res)=>{if(autoEngineState.running)return res.status(409).json({error:'Une analyse est déjà en cours.'});res.json({ok:true,started:true,message:'Analyse démarrée. Vous pouvez suivre sa progression dans le tableau de bord.'});setImmediate(()=>runAutomaticPredictionEngine().catch(err=>console.error('Lancement manuel du moteur:',err.message)));});
 
+
+// Moteur distinct des Montantes VIP : sélection renforcée, une publication maximum par jour.
+let montanteRunning = false;
+async function getMontanteAutomationState() {
+  const r = await pool.query(`SELECT *, (enabled AND ends_at > NOW()) AS active FROM montante_automation WHERE id=1`);
+  return r.rows[0];
+}
+async function runAutomaticMontanteEngine() {
+  if (montanteRunning || !process.env.API_FOOTBALL_KEY) return { skipped:true, reason:montanteRunning?'Analyse montante déjà en cours':'API_FOOTBALL_KEY manquante' };
+  montanteRunning = true;
+  try {
+    const state = await getMontanteAutomationState();
+    if (!state || !state.enabled || !state.ends_at || new Date(state.ends_at).getTime() <= Date.now()) {
+      await pool.query(`UPDATE montante_automation SET enabled=FALSE,last_message='Période terminée ou automatisation inactive',updated_at=NOW() WHERE id=1 AND enabled=TRUE AND ends_at<=NOW()`);
+      return { skipped:true, reason:'Automatisation inactive ou expirée' };
+    }
+    const day = doualaDate();
+    if (state.last_publish_date && String(state.last_publish_date).slice(0,10) === day) return { skipped:true, reason:'Montante déjà publiée aujourd’hui' };
+    const lockClient = await pool.connect();
+    const lock = await lockClient.query(`SELECT pg_try_advisory_lock(58492024) AS locked`);
+    if (!lock.rows[0].locked) { lockClient.release(); return { skipped:true, reason:'Verrou montante occupé' }; }
+    try {
+      const existing = await pool.query(`SELECT id FROM montante_automation_runs WHERE run_date=$1::date`,[day]);
+      if (existing.rowCount) return { skipped:true, reason:'Analyse du jour déjà enregistrée' };
+      const fixtures = await apiFootball(`/fixtures?date=${day}&timezone=Africa%2FDouala`);
+      const upcoming = (Array.isArray(fixtures)?fixtures:[]).filter(x=>x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && new Date(x.fixture.date)>new Date() && !['FT','AET','PEN','CANC','PST'].includes(x.fixture.status?.short)).slice(0,6);
+      const candidates=[];
+      for (const item of upcoming) {
+        let homeForm, awayForm;
+        try { [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id),getRecentTeamForm(item.teams.away.id)]); } catch(e) { continue; }
+        if (!homeForm || !awayForm || Number(homeForm.played)<5 || Number(awayForm.played)<5) continue;
+        let raw=buildMarketCandidates(homeForm,awayForm,item.teams.home.name,item.teams.away.name);
+        if (!raw.length) continue;
+        try { const lc=await getLearningContext(item.teams.home.name,item.teams.away.name,item.league?.name||'Football'); raw=applyLearningToMarkets(raw,lc); } catch(e) {}
+        let odds=[];
+        if (process.env.THE_ODDS_API_KEY) { try { odds=odds.concat(await getOddsApiRowsForFixture(item)); } catch(e) { console.warn('Cotes montante The Odds API:',e.message); } }
+        try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) {}
+        const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=65 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
+        if (!eligible.length) continue;
+        const best=eligible[0];
+        candidates.push({fixture_id:String(item.fixture.id),home:item.teams.home.name,away:item.teams.away.name,league:item.league?.name||'Football',kickoff:item.fixture.date,market:best});
+      }
+      candidates.sort((a,b)=>b.market.probability-a.market.probability || b.market.edge-a.market.edge || b.market.expectedValue-a.market.expectedValue);
+      let choice=null;
+      // D'abord le simple, si sa cote atteint déjà 1,50.
+      const singles=candidates.filter(c=>c.market.odds>=1.50);
+      if (singles.length) choice={legs:[singles[0]],odds:singles[0].market.odds,probability:singles[0].market.probability};
+      // Sinon, essayer des combinés de 2 ou 3 matchs distincts, sans sélection corrélée du même match.
+      if (!choice) {
+        const combinations=[];
+        for (let i=0;i<candidates.length;i++) for (let j=i+1;j<candidates.length;j++) {
+          combinations.push([candidates[i],candidates[j]]);
+          for (let k=j+1;k<candidates.length;k++) combinations.push([candidates[i],candidates[j],candidates[k]]);
+        }
+        const eligibleCombos=combinations.map(legs=>({legs,odds:legs.reduce((v,x)=>v*Number(x.market.odds),1),probability:legs.reduce((v,x)=>v*(Number(x.market.probability)/100),1)*100}))
+          .filter(c=>c.odds>=1.50 && c.probability>=25)
+          .sort((a,b)=>b.probability-a.probability || b.odds-a.odds);
+        if(eligibleCombos.length){const bestCombo=eligibleCombos[0];choice={legs:bestCombo.legs,odds:Number(bestCombo.odds.toFixed(2)),probability:Number(bestCombo.probability.toFixed(1))};}
+      }
+      if (!choice) {
+        const message=`Aucune montante publiée : ${candidates.length} sélection(s) répondant aux critères renforcés, mais aucune cote totale ≥ 1,50 avec un dossier suffisant.`;
+        await pool.query(`INSERT INTO montante_automation_runs(run_date,outcome,message,details) VALUES($1::date,'no_pick',$2,$3::jsonb) ON CONFLICT(run_date) DO NOTHING`,[day,message,JSON.stringify(candidates.map(c=>({fixture_id:c.fixture_id,probability:c.market.probability,odds:c.market.odds})))]);
+        await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message=$1,updated_at=NOW() WHERE id=1`,[message]);
+        return {ok:true,published:0,message};
+      }
+      const first=choice.legs[0];
+      const names=choice.legs.map(x=>`${x.home} — ${x.away}`).join(' + ');
+      const picks=choice.legs.map(x=>({fixture_id:x.fixture_id,home:x.home,away:x.away,league:x.league,kickoff:x.kickoff,market:x.market.market,label:x.market.label,odds:x.market.odds,probability:x.market.probability,edge:x.market.edge,bookmaker:x.market.bookmaker,oddsSource:x.market.oddsSource}));
+      const prediction=choice.legs.length===1?`${first.market.label} • cote ${choice.odds.toFixed(2)}`:`COMBINÉ ${choice.legs.length} SÉLECTIONS • cote totale ${choice.odds.toFixed(2)}`;
+      const analysis=`MONTANTE VIP AUTOMATIQUE — Analyse renforcée. ${choice.legs.map((x,i)=>`${i+1}. ${x.home} — ${x.away} : ${x.market.label}, cote ${x.market.odds.toFixed(2)}, probabilité estimée ${x.market.probability.toFixed(1)}%, avantage estimé ${x.market.edge.toFixed(1)} points (${x.market.bookmaker||'source bookmaker non précisée'}).`).join(' ')} Cote totale : ${choice.odds.toFixed(2)}. Probabilité combinée indicative : ${choice.probability.toFixed(1)}%, calculée par multiplication des probabilités estimées sous hypothèse d’indépendance ; cette hypothèse peut être imparfaite. Les probabilités sont des estimations et ne garantissent aucun gain. Les résultats des combinés doivent être contrôlés jambe par jambe avant règlement.`;
+      const client=await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const locked=await client.query(`SELECT * FROM montante_automation WHERE id=1 FOR UPDATE`);
+        const fresh=locked.rows[0];
+        if (!fresh.enabled || !fresh.ends_at || new Date(fresh.ends_at).getTime()<=Date.now() || (fresh.last_publish_date && String(fresh.last_publish_date).slice(0,10)===day)) { await client.query('ROLLBACK'); return {skipped:true,reason:'Période arrêtée ou publication déjà effectuée'}; }
+        const inserted=await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
+          VALUES($1,$2,$3,$4,$5,$6,TRUE,TRUE,'published','pending','football',NULL,$7,$8::jsonb) RETURNING id`,[choice.legs.map(x=>x.home).join(' + '),choice.legs.map(x=>x.away).join(' + '),choice.legs.map(x=>x.league).join(' / '),choice.legs.reduce((v,x)=>new Date(x.kickoff)<new Date(v)?x.kickoff:v,first.kickoff),prediction,analysis,choice.probability,JSON.stringify(picks)]);
+        await client.query(`INSERT INTO montante_automation_runs(run_date,outcome,ticket_id,total_odds,combined_probability,details,message) VALUES($1::date,'published',$2,$3,$4,$5::jsonb,$6) ON CONFLICT(run_date) DO NOTHING`,[day,inserted.rows[0].id,choice.odds,choice.probability,JSON.stringify(picks),`Montante VIP publiée : ${prediction}`]);
+        await client.query(`UPDATE montante_automation SET last_publish_date=$1::date,last_run_at=NOW(),last_message=$2,updated_at=NOW() WHERE id=1`,[day,`Montante VIP publiée • cote ${choice.odds.toFixed(2)}`]);
+        await client.query('COMMIT');
+        return {ok:true,published:1,ticketId:inserted.rows[0].id,odds:choice.odds,probability:choice.probability};
+      } catch(e) { await client.query('ROLLBACK').catch(()=>{}); throw e; } finally { client.release(); }
+    } finally { await lockClient.query('SELECT pg_advisory_unlock(58492024)').catch(()=>{}); lockClient.release(); }
+  } catch(error) {
+    console.error('Moteur Montantes VIP:',error.message);
+    await pool.query(`UPDATE montante_automation SET last_run_at=NOW(),last_message=$1,updated_at=NOW() WHERE id=1`,[`Erreur moteur : ${String(error.message).slice(0,350)}`]).catch(()=>{});
+    return {ok:false,error:error.message};
+  } finally { montanteRunning=false; }
+}
+app.get('/api/admin/montante-automation',admin,async(req,res)=>{
+  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!process.env.API_FOOTBALL_KEY,oddsConfigured:!!process.env.THE_ODDS_API_KEY}); }
+  catch(e){res.status(500).json({error:'Impossible de charger l’automatisation des montantes.'});}
+});
+app.post('/api/admin/montante-automation/start',admin,async(req,res)=>{
+  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.API_FOOTBALL_KEY)return res.status(400).json({error:'API_FOOTBALL_KEY est nécessaire.'});
+    const r=await pool.query(`UPDATE montante_automation SET enabled=TRUE,starts_at=NOW(),ends_at=NOW()+($1::int * INTERVAL '1 day'),last_publish_date=NULL,last_message=$2,updated_at=NOW() WHERE id=1 RETURNING *`,[days,`Automatisation activée pour ${days} jour(s).`]); res.json({ok:true,state:r.rows[0],message:`Automatisation activée pour ${days} jour(s).`}); setImmediate(()=>runAutomaticMontanteEngine());
+  }catch(e){res.status(500).json({error:'Impossible de démarrer l’automatisation.'});}
+});
+app.post('/api/admin/montante-automation/stop',admin,async(req,res)=>{
+  try { const r=await pool.query(`UPDATE montante_automation SET enabled=FALSE,last_message='Arrêt manuel par l’administrateur',updated_at=NOW() WHERE id=1 RETURNING *`); res.json({ok:true,state:r.rows[0],message:'Automatisation arrêtée. Les tickets déjà publiés sont conservés.'}); }
+  catch(e){res.status(500).json({error:'Impossible d’arrêter l’automatisation.'});}
+});
+app.post('/api/admin/montante-automation/run',admin,async(req,res)=>{ if(montanteRunning)return res.status(409).json({error:'Une analyse des montantes est déjà en cours.'}); res.json({ok:true,message:'Analyse lancée.'}); setImmediate(()=>runAutomaticMontanteEngine()); });
+
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 async function generateGemini(contents, generationConfig = {}) {
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
@@ -1535,6 +1653,10 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
         autoEngineTimer = setInterval(() => runAutomaticPredictionEngine().catch(err => console.error(err)), 6 * 60 * 60 * 1000);
         autoEngineTimer.unref?.();
       }
+      // Vérification périodique de l'état persistant : l'expiration est toujours comparée à PostgreSQL.
+      setTimeout(() => runAutomaticMontanteEngine().catch(err => console.error('Montantes VIP:',err)), 20000);
+      const montanteTimer=setInterval(() => runAutomaticMontanteEngine().catch(err => console.error('Montantes VIP:',err)), 15*60*1000);
+      montanteTimer.unref?.();
     }
     app.listen(PORT, () => console.log(`DICTATEUR PRONOS démarré sur le port ${PORT} avec PostgreSQL.`));
   } catch (error) {

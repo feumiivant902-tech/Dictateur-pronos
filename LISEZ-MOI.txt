@@ -1,16 +1,31 @@
-DICTATEUR PRONOS - Historique privé et statistiques publiques
+DICTATEUR PRONOS — AUTOMATISATION RENFORCÉE DES MONTANTES VIP
 
-Fichiers inclus : server.js, index.html, package.json
+CONTENU
+- server.js : moteur indépendant des Montantes VIP, activation/expiration persistantes PostgreSQL, arrêt manuel, historique d'exécution et API d'administration.
+- index.html : nouveau module « Automatisation des Montantes VIP » dans le menu administrateur et affichage détaillé des sélections.
+- package.json : dépendances du projet conservées.
 
-Modifications :
-1. L'historique est protégé par connexion.
-2. Un membre voit les tickets Premium qu'il a débloqués avec ses crédits.
-3. Un abonné Premium actif voit aussi enregistrés dans son historique les tickets Premium/Montantes qui lui sont présentés pendant son abonnement.
-4. Les tickets validés/perdus quittent la liste active des pronostics et restent consultables dans l'historique.
-5. L'administrateur conserve une vue globale de tous les tickets.
-6. Les statistiques agrégées sont publiques ; aucune donnée personnelle ni historique individuel n'est exposé.
-7. Aucune table ni donnée PostgreSQL existante n'est supprimée ou réinitialisée.
+RÈGLES DU MOTEUR MONTANTES
+- Une publication maximum par jour.
+- Montante simple si la cote est au moins 1,50 ; sinon recherche de combinés de 2 ou 3 matchs.
+- Cote minimale par sélection : 1,20 ; cote totale minimale : 1,50.
+- Filtre renforcé : probabilité estimée minimale de 65 % et avantage statistique minimal de 2 points par sélection.
+- Le moteur analyse jusqu'à 6 matchs à venir, exige au moins 5 matchs récents exploitables par équipe et des cotes réelles vérifiables.
+- Aucun ticket n'est publié si les critères ne sont pas satisfaits.
+- Durée réglable de 1 à 90 jours, arrêt manuel disponible. L'état et la date d'expiration sont stockés dans PostgreSQL.
+- Le moteur classique, sa limite quotidienne, son intervalle de 6 heures et son seuil de publication de 58 % ne sont pas modifiés.
 
-Limite : les anciens accès par abonnement effectués avant cette mise à jour ne peuvent pas être reconstitués s'ils n'ont pas laissé de trace dans la table unlocks. Les tickets gratuits ne sont pas ajoutés à l'historique personnel puisqu'ils ne sont ni achetés ni débloqués.
+IMPORTANT
+- Les probabilités restent des estimations. La probabilité d'un combiné est calculée par multiplication sous hypothèse d'indépendance, qui peut être imparfaite.
+- Les tickets combinés de ce nouveau moteur ne sont pas réglés automatiquement par le règlement existant, qui traite les tickets simples associés à un identifiant de match. Leurs résultats restent en attente jusqu'à vérification et mise à jour par l'administrateur. Aucun résultat n'est inventé.
+- Render Free peut mettre le service en veille. Dans ce cas, une vérification automatique peut être retardée jusqu'au réveil du service ; à la reprise, l'expiration PostgreSQL est contrôlée avant toute nouvelle publication.
+- Aucun test de connexion à PostgreSQL, d'appel réel aux API sportives ni de déploiement Render n'a été exécuté ici. Les vérifications effectuées sont des contrôles de syntaxe JavaScript et du JSON package.
 
-Déploiement : sauvegardez d'abord vos fichiers actuels, remplacez les trois fichiers par ceux du ZIP, puis déployez sur Render. Ne supprimez aucune variable d'environnement et ne modifiez pas DATABASE_URL.
+INSTALLATION PRUDENTE
+1. Télécharger et conserver une copie de sauvegarde des fichiers actuels.
+2. Remplacer les fichiers du projet par les trois fichiers de cette archive (server.js, index.html, package.json), sans toucher à la base PostgreSQL ni aux variables d'environnement.
+3. Déployer sur Render.
+4. Vérifier les logs de démarrage et /health.
+5. Se connecter comme administrateur, ouvrir Administration puis « Automatisation des Montantes VIP », choisir la durée et lancer.
+
+Aucune nouvelle variable d'environnement n'est requise. API_FOOTBALL_KEY est nécessaire ; THE_ODDS_API_KEY améliore la couverture des cotes lorsqu'elle est configurée.
