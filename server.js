@@ -40,7 +40,7 @@ const FOOTBALL_LEAGUES = [
 ];
 let fixturesCache = { expires: 0, data: [] };
 const AUTO_DAILY_LIMIT = 5;
-const AUTO_SCAN_LIMIT = 6;
+const AUTO_SCAN_LIMIT = 10;
 let autoEngineState = { enabled: false, running: false, lastRun: null, lastError: null, published: 0, queued: 0, analyzed: 0, dailyUsed: 0, dailyRemaining: AUTO_DAILY_LIMIT, source: 'API-FOOTBALL' };
 let autoEngineTimer = null;
 
@@ -1275,7 +1275,7 @@ async function getAutoDailyUsage(db = pool) {
         AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date
   `, [today]);
   const published = Number(result.rows[0]?.published || 0);
-  // Les propositions sous 55 % sont rejetées : elles ne consomment plus de place quotidienne.
+  // Les propositions sous 58 % sont rejetées : elles ne consomment plus de place quotidienne.
   return { published, pending: 0, used: published, remaining: Math.max(0, AUTO_DAILY_LIMIT - published) };
 }
 
@@ -1367,12 +1367,12 @@ async function runAutomaticPredictionEngine() {
   autoEngineState.running = true; autoEngineState.enabled = true; autoEngineState.lastError = null;
   let published = 0, queued = 0, analyzed = 0;
   try {
-    // Nettoyage de la file historique : aucune proposition sous 55 % ne doit rester à valider.
+    // Nettoyage de la file historique : aucune proposition sous 58 % ne doit rester à valider.
     await pool.query(`UPDATE auto_prediction_reviews
       SET status='rejected', reviewed_at=NOW(),
           reason=CONCAT(COALESCE(reason,''), CASE WHEN COALESCE(reason,'')='' THEN '' ELSE ' ' END,
-            'Rejet automatique : probabilité inférieure au seuil de 55 %.')
-      WHERE status='pending' AND confidence < 55`);
+            'Rejet automatique : probabilité inférieure au seuil de 58 %.')
+      WHERE status='pending' AND confidence < 58`);
     const usageAtStart = await getAutoDailyUsage();
     autoEngineState.dailyUsed = usageAtStart.used;
     autoEngineState.dailyRemaining = usageAtStart.remaining;
@@ -1445,7 +1445,7 @@ async function runAutomaticPredictionEngine() {
 
     // Examiner légèrement plus de matchs que de places disponibles, puis ne garder
     // que les meilleurs dossiers selon l'avantage estimé face au marché bookmaker.
-    const scanLimit = Math.min(AUTO_SCAN_LIMIT, usageAtStart.remaining + 1);
+    const scanLimit = Math.min(AUTO_SCAN_LIMIT, unseen.length);
     const toAnalyze = unseen.slice(0, scanLimit);
     console.info(`[Moteur] Analyse lancée sur ${toAnalyze.length} rencontre(s) (limite technique : ${scanLimit}).`);
     const candidates = [];
@@ -1488,12 +1488,12 @@ async function runAutomaticPredictionEngine() {
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
       console.info(`[Cotes] Fixture ${fixtureId}: ${oddsRows.length} ligne(s) reçue(s), ${markets.length} marché(s) associé(s) après rapprochement.`);
       const reliableMarkets = markets.filter(m => m.probability >= 55);
-      const best = reliableMarkets.find(m => m.probability >= 55) || null;
-      // Seuil strict : tout marché sous 55 % est écarté automatiquement, sans file admin.
+      const best = reliableMarkets.find(m => m.probability >= 58) || null;
+      // Seuil strict : tout marché sous 58 % est écarté automatiquement, sans file admin.
       if (!best) {
-        await markAutoFixtureScanned(fixtureId, 'below_55_rejected');
+        await markAutoFixtureScanned(fixtureId, 'below_58_rejected');
         const highest = reliableMarkets[0]?.probability;
-        console.log(`Fixture ${fixtureId} écartée : meilleure probabilité ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}, seuil minimal requis 55%.`);
+        console.log(`Fixture ${fixtureId} écartée : meilleure probabilité ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}, seuil minimal requis 58%.`);
         continue;
       }
       const describeForm = (name, form) => {
@@ -1520,15 +1520,15 @@ async function runAutomaticPredictionEngine() {
         const currentUsage = await getAutoDailyUsage(client);
         if (!currentUsage.remaining) { await client.query('ROLLBACK'); break; }
         const { item, fixtureId, best, analysis } = candidate;
-        if (best.probability >= 55) {
+        if (best.probability >= 58) {
           const inserted = await client.query(`INSERT INTO tickets(home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
             VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','football',$8,$9,$10::jsonb)
             ON CONFLICT (source_fixture_id) WHERE source_fixture_id IS NOT NULL DO NOTHING RETURNING id`,
             [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,`${best.label} (${best.probability.toFixed(1)}%)`,analysis,best.probability>=70,fixtureId,best.probability,JSON.stringify([best])]);
           if (inserted.rowCount) published++;
         } else {
-          // Garde-fou : ne jamais créer de proposition administrateur sous 55 %.
-          await markAutoFixtureScanned(fixtureId, 'below_55_rejected');
+          // Garde-fou : ne jamais créer de proposition administrateur sous 58 %.
+          await markAutoFixtureScanned(fixtureId, 'below_58_rejected');
         }
         await client.query('COMMIT');
       } catch (e) {
