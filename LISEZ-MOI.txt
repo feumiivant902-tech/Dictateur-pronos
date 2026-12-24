@@ -141,3 +141,12 @@ Vérifications effectuées : syntaxe Node.js et structure JSON du package. Aucun
 - Si les statistiques ou les cotes ne sont pas disponibles, le match peut être détecté mais aucun pronostic n'est créé.
 - Cette intégration n'active pas OpenLigaDB ni SportScore et ne nécessite aucune nouvelle variable d'environnement.
 - Vérifications locales : syntaxe JavaScript et intégrité de l'archive. Aucun appel réel aux API ni test Render n'a été effectué.
+
+
+AJOUT SOURCE DE SECOURS — THESPORTSDB
+- Le moteur tente désormais TheSportsDB après ESPN si les sources précédentes ne renvoient aucune rencontre.
+- Endpoint calendrier du jour : eventsday.php?d=AAAA-MM-JJ&s=Soccer ; clé publique gratuite documentée : 123.
+- Les réponses sont mises en cache 10 minutes. Aucun secret ni nouvelle variable Render n'est requis.
+- Le moteur n'accepte que les événements avec identifiant, équipes et horodatage exploitable ; il ne fabrique pas d'heure si elle manque.
+- Cette source sert uniquement à découvrir des rencontres. Elle ne fournit pas les statistiques récentes ni les cotes bookmaker requises pour publier un pronostic. La couverture réelle des championnats africains et la disponibilité des événements doivent être vérifiées dans les logs après déploiement.
+- Vérifications locales : node --check server.js et validation JSON package.json. Aucun appel réseau réel à TheSportsDB ni test Render n'a été effectué ici.

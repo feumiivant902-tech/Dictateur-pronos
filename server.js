@@ -259,6 +259,47 @@ function parseEspnEvents(json, fallbackLeague = 'Football') {
 }
 
 
+// TheSportsDB : source complémentaire de calendrier (clé publique gratuite 123).
+// Elle fournit des rencontres, mais pas les statistiques de forme ni les cotes requises.
+const theSportsDbCache = new Map();
+async function getTheSportsDbTodayFixtures() {
+  const today = doualaDate();
+  const cacheKey = `soccer:${today}`;
+  const cached = theSportsDbCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const url = `https://www.thesportsdb.com/api/v1/json/123/eventsday.php?d=${encodeURIComponent(today)}&s=Soccer`;
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0' },
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error(`TheSportsDB HTTP ${response.status}`);
+  const payload = await response.json();
+  const events = Array.isArray(payload?.events) ? payload.events : [];
+  const fixtures = events.map(event => {
+    const id = event.idEvent || event.id;
+    const home = event.strHomeTeam || event.homeTeam;
+    const away = event.strAwayTeam || event.awayTeam;
+    const timestamp = event.strTimestamp || event.timestamp || null;
+    // Sans horodatage fiable, on ne fabrique pas d'heure de coup d'envoi.
+    const kickoff = timestamp ? new Date(timestamp) : null;
+    if (!id || !home || !away || !kickoff || !Number.isFinite(kickoff.getTime())) return null;
+    return {
+      fixture: { id: `thesportsdb:${id}`, date: kickoff.toISOString(), status: { short: 'NS' } },
+      teams: { home: { id: home, name: home }, away: { id: away, name: away } },
+      goals: { home: null, away: null },
+      league: { name: event.strLeague || event.strLeagueName || 'Football' },
+      source: 'TheSportsDB'
+    };
+  }).filter(Boolean).filter(item =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year:'numeric', month:'2-digit', day:'2-digit' }).format(new Date(item.fixture.date)) === today &&
+    new Date(item.fixture.date) > new Date()
+  );
+  const unique = [...new Map(fixtures.map(item => [String(item.fixture.id), item])).values()]
+    .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
+  theSportsDbCache.set(cacheKey, { data: unique, expiresAt: Date.now() + 10 * 60 * 1000 });
+  return unique;
+}
+
 async function getEspnTodayFootballFixtures() {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
   const date = parts.find(p => p.type === 'year').value + parts.find(p => p.type === 'month').value + parts.find(p => p.type === 'day').value;
@@ -1227,6 +1268,15 @@ async function runAutomaticPredictionEngine() {
         console.warn('[Moteur] ESPN fixtures en erreur :', error.message);
       }
     }
+    if (!fixtures.length) {
+      try {
+        fixtures = await getTheSportsDbTodayFixtures();
+        if (fixtures.length) fixtureProvider = 'TheSportsDB';
+        console.info(`[Moteur] TheSportsDB (secours gratuit) : ${fixtures.length} rencontre(s) reçue(s).`);
+      } catch (error) {
+        console.warn('[Moteur] TheSportsDB fixtures en erreur :', error.message);
+      }
+    }
     if (!fixtures.length) console.warn('[Moteur] Aucune rencontre reçue des sources activées.');
     console.info(`[Moteur] Source retenue : ${fixtureProvider}; rencontres brutes : ${fixtures.length}.`);
     const upcoming = fixtures
@@ -1373,6 +1423,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'openLigaDB', name:'OpenLigaDB', configured:process.env.OPENLIGADB_ENABLED === 'true', roles:['fixtures','results','recent form'], engineUse:'secours intégré ; accès commercial à confirmer auprès du fournisseur' },
       { id:'sportScore', name:'SportScore', configured:process.env.SPORTSCORE_ENABLED === 'true', roles:['fixtures','live scores','recent form','standings','player stats'], engineUse:'secours intégré ; attribution visible Powered by SportScore requise', lastSuccess:sportScoreHealth.lastSuccess, lastError:sportScoreHealth.lastError },
       { id:'espn', name:'ESPN public scoreboard', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit pour les rencontres ; statistiques de forme et cotes à vérifier séparément' },
+      { id:'theSportsDb', name:'TheSportsDB', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit de calendrier ; disponibilité et couverture à vérifier ; ne fournit pas les cotes nécessaires' },
       { id:'openFootball', name:'OpenFootball (CC0)', configured:true, roles:['historical fixtures','historical results'], engineUse:'jeu de données historique ouvert ; pas un flux temps réel' },
       { id:'footballData', name:'Football-Data.org', configured:!!process.env.FOOTBALL_DATA_API_TOKEN, roles:['fixtures','results'], engineUse:'préparé — pas encore branché au calcul' },
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'préparé — pas encore branché au calcul' },
