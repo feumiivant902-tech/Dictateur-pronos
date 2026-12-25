@@ -1,0 +1,13 @@
+DICTATEUR PRONOS — CONFIGURATION DE LA VÉRIFICATION E-MAIL
+
+Dans Render > votre service > Environment, ajouter :
+
+BREVO_API_KEY = votre clé API Brevo
+BREVO_SENDER_EMAIL = adresse e-mail expéditeur vérifiée dans Brevo
+BREVO_SENDER_NAME = DICTATEUR PRONOS (facultatif)
+
+Conserver les variables déjà présentes (DATABASE_URL, SESSION_SECRET, ADMIN_EMAIL, etc.).
+Ne jamais placer la clé Brevo dans index.html ni la communiquer dans une conversation.
+
+Le code de vérification comporte 6 chiffres, expire après 10 minutes et peut être renvoyé après 60 secondes. Après 5 codes incorrects, un nouveau code doit être demandé.
+Les 3 crédits sont attribués uniquement après validation du code. Les comptes déjà existants ne sont pas modifiés.

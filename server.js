@@ -3,6 +3,7 @@ const session = require('express-session');
 const helmet = require('helmet');
 const bcrypt = require('bcryptjs');
 const path = require('path');
+const crypto = require('crypto');
 const { Pool } = require('pg');
 const PgSession = require('connect-pg-simple')(session);
 const multer = require('multer');
@@ -259,6 +260,21 @@ async function initDatabase() {
     CREATE INDEX IF NOT EXISTS consensus_checks_source_date_idx ON consensus_source_checks(source_id,checked_at DESC);
     CREATE INDEX IF NOT EXISTS auto_engine_scans_date_idx ON auto_engine_scans(scan_date, scanned_at DESC);
     CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
+  `);
+
+  // Les inscriptions en attente sont isolées des comptes actifs : aucun crédit ni session avant vérification.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS pending_email_verifications (
+      email TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      resend_after TIMESTAMPTZ NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS pending_email_verifications_expiry_idx ON pending_email_verifications(expires_at);
   `);
 
   const existingAdmin = await pool.query('SELECT id FROM users WHERE is_admin = TRUE ORDER BY id LIMIT 1');
@@ -2369,20 +2385,141 @@ app.post('/api/ai-coupon/analyze', user, (req, res, next) => {
   }
 });
 
+function verificationCodeHash(email, code) {
+  const secret = process.env.SESSION_SECRET || 'DICTATEUR_PRONOS_EMAIL_VERIFICATION';
+  return crypto.createHmac('sha256', secret).update(`${email}:${code}`).digest('hex');
+}
+
+function escapeEmailHtml(value) {
+  return String(value || '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+async function sendVerificationEmail(email, name, code) {
+  const apiKey = process.env.BREVO_API_KEY;
+  const senderEmail = process.env.BREVO_SENDER_EMAIL;
+  if (!apiKey || !senderEmail) {
+    const error = new Error('La vérification par e-mail n’est pas encore configurée. Contactez l’administrateur.');
+    error.status = 503;
+    throw error;
+  }
+  const safeName = escapeEmailHtml(name);
+  const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: { 'accept': 'application/json', 'api-key': apiKey, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      sender: { name: process.env.BREVO_SENDER_NAME || 'DICTATEUR PRONOS', email: senderEmail },
+      to: [{ email, name }],
+      subject: 'Votre code de vérification — DICTATEUR PRONOS',
+      textContent: `Bonjour ${name}, votre code de vérification DICTATEUR PRONOS est ${code}. Il expire dans 10 minutes. Si vous n’êtes pas à l’origine de cette demande, ignorez ce message.`,
+      htmlContent: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;background:#101a2b;color:#edf4ff;border-radius:14px"><h2 style="color:#ff5363">DICTATEUR PRONOS</h2><p>Bonjour ${safeName},</p><p>Voici votre code de vérification :</p><div style="font-size:32px;font-weight:800;letter-spacing:9px;text-align:center;padding:18px;background:#1d2d48;border-radius:10px">${code}</div><p>Ce code expire dans <b>10 minutes</b>.</p><p style="color:#a9b8cf;font-size:12px">Si vous n’êtes pas à l’origine de cette demande, ignorez ce message.</p></div>`
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) {
+    const providerMessage = await response.text().catch(() => '');
+    console.error('Brevo SMTP HTTP', response.status, providerMessage.slice(0, 500));
+    const error = new Error('Brevo n’a pas pu envoyer le code. Vérifiez la configuration de l’expéditeur dans Render.');
+    error.status = 502;
+    throw error;
+  }
+}
+
 app.post('/api/register', async (req, res) => {
-  const { name, email, password } = req.body;
-  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email || '') || (password || '').length < 8) return res.status(400).json({ error: 'Nom, e-mail valide et mot de passe de 8 caractères minimum requis.' });
+  const name = String(req.body.name || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  if (!name || name.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8 || password.length > 200) {
+    return res.status(400).json({ error: 'Nom, e-mail valide et mot de passe de 8 caractères minimum requis.' });
+  }
   try {
-    const cleanName = name.trim();
-    const cleanEmail = email.trim().toLowerCase();
-    const result = await pool.query('INSERT INTO users(name,email,password,credits) VALUES($1,$2,$3,3) RETURNING id,name,email,is_admin', [cleanName, cleanEmail, bcrypt.hashSync(password, 12)]);
-    const u = result.rows[0];
-    req.session.user = { id: Number(u.id), name: u.name, email: u.email, is_admin: u.is_admin };
-    req.session.save(err => err ? res.status(500).json({ error: 'Impossible d’ouvrir la session. Réessayez.' }) : res.json({ ok: true, user: req.session.user }));
+    if (!process.env.BREVO_API_KEY || !process.env.BREVO_SENDER_EMAIL) {
+      return res.status(503).json({ error: 'La vérification par e-mail n’est pas encore configurée. L’inscription est temporairement indisponible.' });
+    }
+    const existing = await pool.query('SELECT id FROM users WHERE email=$1', [email]);
+    if (existing.rowCount) return res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée. Essayez de vous connecter.' });
+    const pending = await pool.query('SELECT resend_after FROM pending_email_verifications WHERE email=$1', [email]);
+    if (pending.rowCount && new Date(pending.rows[0].resend_after).getTime() > Date.now()) {
+      return res.json({ ok: true, verificationRequired: true, email, message: 'Une vérification est déjà en attente pour cette adresse.' });
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await sendVerificationEmail(email, name, code);
+    await pool.query(`
+      INSERT INTO pending_email_verifications(email,name,password_hash,code_hash,expires_at,resend_after,attempts)
+      VALUES($1,$2,$3,$4,NOW()+INTERVAL '10 minutes',NOW()+INTERVAL '60 seconds',0)
+      ON CONFLICT(email) DO UPDATE SET name=EXCLUDED.name,password_hash=EXCLUDED.password_hash,
+        code_hash=EXCLUDED.code_hash,expires_at=EXCLUDED.expires_at,resend_after=EXCLUDED.resend_after,attempts=0,created_at=NOW()
+    `, [email, name, bcrypt.hashSync(password, 12), verificationCodeHash(email, code)]);
+    res.json({ ok: true, verificationRequired: true, email, message: 'Un code de vérification a été envoyé à votre adresse e-mail.' });
   } catch (error) {
-    if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée.' });
-    console.error('Erreur inscription:', error);
-    res.status(500).json({ error: 'Erreur lors de la création du compte.' });
+    console.error('Erreur inscription / envoi du code:', error.message);
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Impossible de préparer la vérification. Réessayez.' });
+  }
+});
+
+app.post('/api/register/resend', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+  try {
+    const pending = await pool.query('SELECT name FROM pending_email_verifications WHERE email=$1', [email]);
+    if (!pending.rowCount) return res.status(404).json({ error: 'Aucune inscription en attente pour cette adresse. Recommencez l’inscription.' });
+    const timing = await pool.query('SELECT resend_after > NOW() AS waiting FROM pending_email_verifications WHERE email=$1', [email]);
+    if (timing.rows[0]?.waiting) return res.status(429).json({ error: 'Attendez une minute entre deux envois de code.' });
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await sendVerificationEmail(email, pending.rows[0].name, code);
+    await pool.query(`UPDATE pending_email_verifications SET code_hash=$2,expires_at=NOW()+INTERVAL '10 minutes',resend_after=NOW()+INTERVAL '60 seconds',attempts=0 WHERE email=$1`, [email, verificationCodeHash(email, code)]);
+    res.json({ ok: true, message: 'Un nouveau code vient de vous être envoyé.' });
+  } catch (error) {
+    console.error('Erreur renvoi code:', error.message);
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Impossible de renvoyer le code. Réessayez.' });
+  }
+});
+
+app.post('/api/register/verify', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const code = String(req.body.code || '').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'Saisissez l’adresse e-mail et le code à 6 chiffres reçus.' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const pending = await client.query('SELECT * FROM pending_email_verifications WHERE email=$1 FOR UPDATE', [email]);
+    if (!pending.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Cette vérification est introuvable. Recommencez l’inscription.' });
+    }
+    const record = pending.rows[0];
+    if (new Date(record.expires_at).getTime() <= Date.now()) {
+      await client.query('ROLLBACK');
+      return res.status(410).json({ error: 'Le code a expiré. Demandez un nouveau code.' });
+    }
+    if (Number(record.attempts) >= 5) {
+      await client.query('ROLLBACK');
+      return res.status(429).json({ error: 'Trop de tentatives. Demandez un nouveau code.' });
+    }
+    const expected = Buffer.from(record.code_hash, 'hex');
+    const supplied = Buffer.from(verificationCodeHash(email, code), 'hex');
+    if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
+      await client.query('UPDATE pending_email_verifications SET attempts=attempts+1 WHERE email=$1', [email]);
+      await client.query('COMMIT');
+      return res.status(400).json({ error: `Code incorrect. Il vous reste ${Math.max(0, 4-Number(record.attempts))} tentative(s).` });
+    }
+    const created = await client.query(
+      'INSERT INTO users(name,email,password,credits) VALUES($1,$2,$3,3) RETURNING id,name,email,is_admin',
+      [record.name, email, record.password_hash]
+    );
+    await client.query('DELETE FROM pending_email_verifications WHERE email=$1', [email]);
+    await client.query('COMMIT');
+    const u = created.rows[0];
+    req.session.user = { id: Number(u.id), name: u.name, email: u.email, is_admin: !!u.is_admin };
+    req.session.save(err => err ? res.status(500).json({ error: 'Compte créé, mais ouverture de session impossible. Connectez-vous normalement.' }) : res.json({ ok: true, user: req.session.user }));
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail est déjà utilisée. Essayez de vous connecter.' });
+    console.error('Erreur vérification e-mail:', error.message);
+    res.status(500).json({ error: 'Impossible de vérifier le code. Réessayez.' });
+  } finally {
+    client.release();
   }
 });
 
