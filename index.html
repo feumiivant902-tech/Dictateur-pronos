@@ -120,9 +120,26 @@ footer{border-color:#ed1c2e55;background:#050609;color:#a8aab2}footer:after{cont
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 </style>
 
+
+<style id="dp-visual-fix-v2">
+/* Fond stade réel + identité lion : correctif visuel */
+html,body{min-height:100%;background-color:#050609!important}
+body{background-image:linear-gradient(180deg,rgba(3,4,7,.78),rgba(3,4,7,.88)),url('/assets/stadium-bg.webp')!important;background-size:cover!important;background-position:center center!important;background-repeat:no-repeat!important;background-attachment:fixed!important}
+body:before{opacity:.07!important;z-index:0!important;pointer-events:none}
+header,main,footer{position:relative;z-index:1}
+#dpIntro{background:linear-gradient(180deg,rgba(3,4,7,.62),rgba(3,4,7,.78)),url('/assets/stadium-bg.webp') center/cover no-repeat!important}
+#dpIntro:before{opacity:.55}
+.dp-lion{width:clamp(120px,28vw,220px);height:clamp(120px,28vw,220px);margin:0 auto 12px;display:grid;place-items:center;animation:dp-lion 2.8s ease-in-out infinite!important}
+.dp-lion img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 0 20px #ff293d) drop-shadow(0 0 48px #ed1c2eaa)}
+.fi-mark{font-size:0!important;overflow:visible!important;background:transparent!important;box-shadow:none!important;border:0!important}
+.fi-mark:before{content:none!important}
+.fi-mark img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 0 9px #ed1c2eaa)}
+@media(max-width:700px){body{background-attachment:scroll!important;background-position:center top!important}.dp-lion{width:clamp(112px,34vw,170px);height:clamp(112px,34vw,170px)}}
+@media(prefers-reduced-motion:reduce){.dp-lion,.dp-intro-content,#dpIntro:before,#dpIntro:after{animation-duration:8s!important;animation-iteration-count:1!important}}
+</style>
 </head><body>
-<div id="dpIntro" aria-label="Introduction DICTATEUR PRONOS"><div class="dp-intro-content"><span class="dp-lion" aria-hidden="true">🦁</span><div class="dp-intro-kicker">L’INSTINCT • LA DONNÉE • L’ANALYSE</div><h1 class="dp-intro-title">DICTATEUR <span>PRONOS</span></h1><p class="dp-intro-slogan">NOUS ANALYSONS, VOUS ANTICIPEZ</p><div class="dp-founder">FEUMI IVANT — FONDATEUR</div><button class="dp-skip" type="button" onclick="closeDpIntro()">Passer l’introduction&nbsp; →</button></div></div>
-<header><div class="brand-wrap"><button aria-label="Ouvrir le menu" class="menu-trigger alt" onclick="toggleMenu(true)"><span></span><span></span><span></span></button><div aria-label="Feumi Ivant" class="fi-mark">FI</div><div><div class="brand">DICTATEUR <span>PRONOS</span></div><div class="brand-author">FEUMI IVANT <b>•</b> AUTEUR DU SITE</div></div></div><div class="row"><span class="muted" id="userLabel"></span><button class="alt" id="loginBtn" onclick="openAuth('login')">Connexion</button><button id="registerBtn" onclick="openAuth('register')">Inscription</button><button class="alt hidden" id="logoutBtn" onclick="logout()">Déconnexion</button></div></header>
+<div id="dpIntro" aria-label="Introduction DICTATEUR PRONOS"><div class="dp-intro-content"><span class="dp-lion" aria-hidden="true"><img src="/assets/lion-logo.png" alt="Lion DICTATEUR PRONOS"></span><div class="dp-intro-kicker">L’INSTINCT • LA DONNÉE • L’ANALYSE</div><h1 class="dp-intro-title">DICTATEUR <span>PRONOS</span></h1><p class="dp-intro-slogan">NOUS ANALYSONS, VOUS ANTICIPEZ</p><div class="dp-founder">FEUMI IVANT — FONDATEUR</div><button class="dp-skip" type="button" onclick="closeDpIntro()">Passer l’introduction&nbsp; →</button></div></div>
+<header><div class="brand-wrap"><button aria-label="Ouvrir le menu" class="menu-trigger alt" onclick="toggleMenu(true)"><span></span><span></span><span></span></button><div aria-label="Logo DICTATEUR PRONOS" class="fi-mark"><img src="/assets/lion-logo.png" alt="Lion"></div><div><div class="brand">DICTATEUR <span>PRONOS</span></div><div class="brand-author">FEUMI IVANT <b>•</b> AUTEUR DU SITE</div></div></div><div class="row"><span class="muted" id="userLabel"></span><button class="alt" id="loginBtn" onclick="openAuth('login')">Connexion</button><button id="registerBtn" onclick="openAuth('register')">Inscription</button><button class="alt hidden" id="logoutBtn" onclick="logout()">Déconnexion</button></div></header>
 <div class="menu-shade" id="menuShade" onclick="toggleMenu(false)"></div>
 <aside aria-hidden="true" aria-label="Navigation principale" class="side-menu" id="sideMenu">
 <div class="drawer-head"><div class="drawer-brand"><span class="drawer-mark">FI</span><div><b>DICTATEUR PRONOS</b><small>FEUMI IVANT • AUTEUR</small></div></div><button aria-label="Fermer" class="drawer-close alt" onclick="toggleMenu(false)">×</button></div>
@@ -411,6 +428,6 @@ async function loadAdminCommunications(){try{const d=await api('/api/admin/commu
 document.addEventListener('keydown',e=>{if(e.key==='Escape')toggleMenu(false)});
 refresh().catch(console.error);
 </script><script id="dp-intro-controller">
-(function(){let intro=document.getElementById('dpIntro');if(!intro)return;let seen=false;try{seen=localStorage.getItem('dp_intro_seen_v1')==='1'}catch(e){}if(seen){intro.classList.add('dp-out');return}window.closeDpIntro=function(){intro.classList.add('dp-out');try{localStorage.setItem('dp_intro_seen_v1','1')}catch(e){}};window.setTimeout(()=>{if(!intro.classList.contains('dp-out'))window.closeDpIntro()},6500)})();
+(function(){let intro=document.getElementById('dpIntro');if(!intro)return;let seen=false;try{seen=localStorage.getItem('dp_intro_seen_v2')==='1'}catch(e){}if(seen){intro.classList.add('dp-out');return}window.closeDpIntro=function(){intro.classList.add('dp-out');try{localStorage.setItem('dp_intro_seen_v2','1')}catch(e){}};window.setTimeout(()=>{if(!intro.classList.contains('dp-out'))window.closeDpIntro()},8000)})();
 </script>
 </body></html>
