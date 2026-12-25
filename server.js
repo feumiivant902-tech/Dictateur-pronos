@@ -1326,10 +1326,15 @@ function formText(form) {
 
 async function getAutoDailyUsage(db = pool) {
   const today = doualaDate();
+  // Seuls les pronostics classiques réellement actifs et encore jouables
+  // consomment le quota du jour. Les tickets archivés, déjà commencés ou
+  // d'une autre date ne doivent pas bloquer le moteur.
   const result = await db.query(`
     SELECT COUNT(*)::int AS published FROM tickets
       WHERE source_fixture_id IS NOT NULL
-        AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date
+        AND status='published' AND result_status='pending'
+        AND kickoff IS NOT NULL AND kickoff > NOW()
+        AND (kickoff AT TIME ZONE 'Africa/Douala')::date = $1::date
   `, [today]);
   const published = Number(result.rows[0]?.published || 0);
   const pendingResult = await db.query(`
@@ -1402,22 +1407,15 @@ function normalizeFootballDataMatch(match) {
     source:'Football-Data.org'
   };
 }
-async function getFootballDataTodayFixtures(targetDay = doualaDate()) {
+async function getFootballDataTodayFixtures() {
   if (!footballDataToken()) return [];
-  // Football-Data.org renvoie les heures en UTC. Douala est en UTC+1 :
-  // interroger aussi la veille UTC pour ne pas manquer les rencontres entre
-  // 00:00 et 00:59 heure locale, puis filtrer strictement sur le jour Douala.
-  const from = addCalendarDays(targetDay, -1);
-  const to = targetDay;
-  const payload = await footballDataGet(`/matches?dateFrom=${from}&dateTo=${to}`, 10 * 60 * 1000);
+  const from = doualaDate();
+  const to = doualaDateOffset(3);
+  const payload = await footballDataGet(`/matches?dateFrom=${from}&dateTo=${to}`, 20 * 60 * 1000);
   const rows = (Array.isArray(payload?.matches) ? payload.matches : []).map(normalizeFootballDataMatch).filter(Boolean);
-  const unique = [...new Map(rows.map(row => [String(row.fixture.id), row])).values()];
-  const todayRows = unique.filter(row => doualaDateFor(row.fixture.date) === targetDay);
-  const upcoming = todayRows
-    .filter(row => new Date(row.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(String(row.fixture.status?.short || '').toUpperCase()))
+  return [...new Map(rows.map(row => [String(row.fixture.id), row])).values()]
+    .filter(row => new Date(row.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(row.fixture.status.short))
     .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
-  console.info(`[Football-Data.org] Calendrier cible ${targetDay} Africa/Douala : ${unique.length} match(s) dans la réponse, ${todayRows.length} sur le jour demandé, ${upcoming.length} à venir.`);
-  return upcoming;
 }
 async function getFootballDataTeamForm(teamId) {
   const rawId = String(teamId || '').startsWith('football-data-team:') ? String(teamId).slice('football-data-team:'.length) : '';
@@ -1487,7 +1485,8 @@ async function runAutomaticPredictionEngine() {
     if (!usageAtStart.remaining) {
       autoEngineState.lastRun = new Date().toISOString();
       autoEngineState.published = 0; autoEngineState.queued = 0; autoEngineState.analyzed = 0;
-      autoEngineState.lastMessage = `Limite quotidienne atteinte : ${AUTO_DAILY_LIMIT}/${AUTO_DAILY_LIMIT}.`;
+      autoEngineState.lastMessage = `Quota de publication atteint : ${usageAtStart.used}/${AUTO_DAILY_LIMIT}. Recherche maintenue au prochain cycle.`;
+      console.info(`[Pronostics][Diagnostic] Quota actif ${usageAtStart.used}/${AUTO_DAILY_LIMIT} : les matchs restent surveillés, aucune publication supplémentaire ce cycle.`);
       return { ok:true, analyzed:0, published:0, queued:0, dailyUsed:usageAtStart.used, dailyRemaining:0, message:autoEngineState.lastMessage };
     }
 
@@ -1949,7 +1948,7 @@ async function getMontanteFixtures(day) {
   providers.push(['OpenLigaDB', getOpenLigaTodayFixtures]);
   if (process.env.SPORTSCORE_ENABLED === 'true') providers.push(['SportScore', getSportScoreTodayFixtures]);
   providers.push(['ESPN', getEspnTodayFootballFixtures]);
-  if (footballDataToken()) providers.push(['Football-Data.org', () => getFootballDataTodayFixtures(day)]);
+  if (footballDataToken()) providers.push(['Football-Data.org', getFootballDataTodayFixtures]);
   providers.push(['TheSportsDB', getTheSportsDbTodayFixtures]);
 
   console.info(`[Montante] Collecte des calendriers pour la date cible ${day} (Africa/Douala).`);
@@ -2067,8 +2066,16 @@ async function runAutomaticMontanteEngine() {
     const lock = await lockClient.query(`SELECT pg_try_advisory_lock(58492024) AS locked`);
     if (!lock.rows[0].locked) { lockClient.release(); return { skipped:true, reason:'Verrou montante occupé' }; }
     try {
-      const existing = await pool.query(`SELECT id FROM montante_automation_runs WHERE run_date=$1::date AND outcome='published'`,[day]);
-      if (existing.rowCount) return { skipped:true, reason:'Montante déjà publiée aujourd’hui' };
+      // L'historique des exécutions ne constitue pas une preuve qu'un ticket
+      // est encore visible. Seul le ticket actif vérifié plus haut bloque une
+      // nouvelle génération ; un ancien run 'published' ne doit pas bloquer
+      // après archivage du ticket ou une incohérence d'affichage.
+      const previousRun = await pool.query(`SELECT run_date,outcome,ticket_id FROM montante_automation_runs WHERE run_date=$1::date ORDER BY created_at DESC LIMIT 1`,[day]);
+      if (previousRun.rowCount) {
+        const run = previousRun.rows[0];
+        const linked = run.ticket_id ? await pool.query(`SELECT id,status,result_status,kickoff FROM tickets WHERE id=$1`,[run.ticket_id]) : {rows:[]};
+        console.info(`[Montante][Diagnostic] Historique du jour : outcome=${run.outcome}, ticket_id=${run.ticket_id || 'aucun'}, ticket=${linked.rows[0] ? `${linked.rows[0].status}/${linked.rows[0].result_status} kickoff=${linked.rows[0].kickoff}` : 'introuvable'}. L'historique seul ne bloque pas la génération.`);
+      }
       console.info(`[Montante] Début analyse • date cible Africa/Douala=${day} • plafond publication=1/jour.`);
       const fixtures = await getMontanteFixtures(day);
       console.info(`[Montante] Calendriers : ${Array.isArray(fixtures) ? fixtures.length : 0} rencontre(s) brutes reçues.`);
@@ -2165,6 +2172,9 @@ async function runAutomaticMontanteEngine() {
         await client.query(`INSERT INTO montante_automation_runs(run_date,outcome,ticket_id,total_odds,combined_probability,details,message) VALUES($1::date,'published',$2,$3,$4,$5::jsonb,$6) ON CONFLICT(run_date) DO UPDATE SET outcome='published',ticket_id=EXCLUDED.ticket_id,total_odds=EXCLUDED.total_odds,combined_probability=EXCLUDED.combined_probability,details=EXCLUDED.details,message=EXCLUDED.message,created_at=NOW()`,[day,inserted.rows[0].id,choice.odds,choice.probability,JSON.stringify(picks),`Montante VIP publiée : ${prediction}`]);
         await client.query(`UPDATE montante_automation SET last_publish_date=$1::date,last_run_at=NOW(),last_message=$2,updated_at=NOW() WHERE id=1`,[day,`Montante VIP publiée • cote ${choice.odds.toFixed(2)}`]);
         await client.query('COMMIT');
+        console.info(`[Montante][Diagnostic] Ticket réellement enregistré : id=${inserted.rows[0].id}, kickoff=${choice.legs.reduce((v,x)=>new Date(x.kickoff)<new Date(v)?x.kickoff:v,first.kickoff)}, cote=${choice.odds.toFixed(2)}, jambes=${choice.legs.length}.`);
+        const verify = await pool.query(`SELECT id,status,result_status,is_montante,is_premium,kickoff FROM tickets WHERE id=$1`,[inserted.rows[0].id]);
+        console.info(`[Montante][Diagnostic] Vérification PostgreSQL après COMMIT : ${verify.rowCount ? JSON.stringify(verify.rows[0]) : 'ticket introuvable après insertion'}.`);
         return {ok:true,published:1,ticketId:inserted.rows[0].id,odds:choice.odds,probability:choice.probability};
       } catch(e) { await client.query('ROLLBACK').catch(()=>{}); throw e; } finally { client.release(); }
     } finally { await lockClient.query('SELECT pg_advisory_unlock(58492024)').catch(()=>{}); lockClient.release(); }
@@ -2424,6 +2434,26 @@ app.get('/api/public/stats', async (req, res) => {
     const settled = s.won + s.lost;
     res.json({ total: s.total, won: s.won, lost: s.lost, pending: s.pending, hitRate: settled ? Math.round(s.won / settled * 100) : 0 });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les statistiques publiques.' }); }
+});
+
+app.get('/api/admin/diagnostics/publications', admin, async (req,res) => {
+  try {
+    const today = doualaDate();
+    const [byType, recent, montanteRuns] = await Promise.all([
+      pool.query(`SELECT
+        CASE WHEN is_montante THEN 'montante' WHEN is_premium THEN 'vip' ELSE 'gratuit' END AS category,
+        status,result_status,COUNT(*)::int AS count,
+        COUNT(*) FILTER (WHERE kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date AND kickoff>NOW())::int AS visible_today
+        FROM tickets GROUP BY 1,2,3 ORDER BY 1,2,3`,[today]),
+      pool.query(`SELECT id,home,away,is_premium,is_montante,status,result_status,kickoff,source_fixture_id,created_at
+        FROM tickets ORDER BY id DESC LIMIT 20`),
+      pool.query(`SELECT run_date,outcome,ticket_id,total_odds,message,created_at FROM montante_automation_runs ORDER BY created_at DESC LIMIT 5`)
+    ]);
+    res.json({todayDouala:today,byType:byType.rows,recentTickets:recent.rows,montanteRuns:montanteRuns.rows});
+  } catch(error) {
+    console.error('[Diagnostic publications] ',error);
+    res.status(500).json({error:'Impossible de vérifier les publications.'});
+  }
 });
 
 app.get('/api/tickets', async (req, res) => {
