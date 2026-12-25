@@ -1,21 +1,15 @@
-DICTATEUR PRONOS — Intégration FootyStats directe
+DICTATEUR PRONOS — correctif ciblé authentification Brevo
 
-Fichiers :
-- index.html : retrait de FootyStats de l'espace administrateur.
-- server.js : intégration de FootyStats dans le moteur d'analyse.
+Fichiers inclus :
+- server.js : ordre d'enregistrement de la vérification corrigé, renvoi sécurisé et journaux de diagnostic ciblés.
+- index.html : conservé sans modification.
 
-Configuration Render :
-- Conserver / ajouter FOOTYSTATS_API_KEY dans Render > Environment.
-- Sans clé personnelle, le code utilise la clé de test officielle "example", limitée aux données de démonstration de la Premier League.
-- Avec une clé personnelle, les données disponibles dépendent des ligues incluses dans l'abonnement FootyStats.
+Déploiement : remplacez les deux fichiers correspondants dans le projet, puis redéployez sur Render.
+Variables Render requises : BREVO_API_KEY, BREVO_SENDER_EMAIL, SESSION_SECRET et DATABASE_URL.
 
-Fonctionnement :
-- Lorsqu'une analyse automatique examine un match, le moteur récupère les statistiques FootyStats des deux équipes pour le championnat correspondant.
-- Les xG saisonniers complètent les moyennes de forme récente avec une pondération limitée.
-- Les taux saisonniers Over 2.5 et BTTS sont intégrés à 20 % lorsque disponibles.
-- Les données sont mises en cache 12 à 24 heures pour limiter les appels API.
-- Si FootyStats ne répond pas ou si une équipe/ligue n'est pas couverte, le moteur continue avec ses autres sources.
-- Le seuil de cinq matchs récents reste obligatoire ; FootyStats ne fabrique pas d'historique récent.
+Après déploiement, lors d'une inscription, les logs Render doivent afficher une ligne commençant par :
+[INSCRIPTION][VERIFICATION] Requête HTTP reçue : POST /api/register
 
-Déploiement :
-Remplacer index.html et server.js dans le projet, puis lancer un déploiement Render.
+Si cette ligne n'apparaît pas, la requête n'atteint pas cette instance Render. Si elle apparaît, les lignes suivantes permettent d'identifier l'étape qui échoue.
+
+Ce correctif n'a pas été testé en conditions réelles avec les identifiants Brevo et la base PostgreSQL de production.
