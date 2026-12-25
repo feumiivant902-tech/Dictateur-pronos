@@ -1,0 +1,17 @@
+DIAGNOSTIC TEMPORAIRE DE CONNEXION — DICTATEUR PRONOS
+
+Contenu :
+- server.js : copie du serveur fourni, avec uniquement un diagnostic ajouté à la route POST /api/login.
+
+Ce diagnostic écrit dans les logs Render :
+- adresse e-mail masquée ;
+- user-agent, origine et hôte de la requête ;
+- compte trouvé (true/false) ;
+- mot de passe correspondant (true/false).
+
+IMPORTANT :
+- Aucun mot de passe ni hash de mot de passe n'est écrit dans les logs.
+- La logique de connexion et les données PostgreSQL ne sont pas modifiées.
+- Conservez une copie du server.js actuellement déployé avant remplacement.
+- Ce fichier ne doit être déployé que dans le dépôt/source relié au service Render concerné.
+- Après un seul essai de connexion depuis IVANTSTARS, consultez les logs Render et retirez ce diagnostic en restaurant le fichier original une fois le problème identifié.

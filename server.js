@@ -2387,13 +2387,39 @@ app.post('/api/register', async (req, res) => {
 });
 
 app.post('/api/login', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  // Diagnostic temporaire : ne jamais journaliser le mot de passe ni son hash.
+  const maskedEmail = email.replace(/^(.).+(@.*)$/, '$1***$2');
+  const requestInfo = {
+    email: maskedEmail || '(vide)',
+    userAgent: String(req.get('user-agent') || '').slice(0, 180),
+    origin: String(req.get('origin') || '').slice(0, 180),
+    host: String(req.get('host') || '').slice(0, 120)
+  };
   try {
-    const result = await pool.query('SELECT * FROM users WHERE email=$1', [String(req.body.email || '').trim().toLowerCase()]);
+    const result = await pool.query('SELECT * FROM users WHERE email=$1', [email]);
     const u = result.rows[0];
-    if (!u || !bcrypt.compareSync(req.body.password || '', u.password)) return res.status(401).json({ error: 'Identifiants incorrects.' });
+    const userFound = !!u;
+    const passwordMatches = userFound ? bcrypt.compareSync(password, u.password) : false;
+    console.info('[AUTH-DIAGNOSTIC]', JSON.stringify({
+      ...requestInfo,
+      userFound,
+      passwordMatches
+    }));
+    if (!userFound || !passwordMatches) return res.status(401).json({ error: 'Identifiants incorrects.' });
     req.session.user = { id: Number(u.id), name: u.name, email: u.email, is_admin: !!u.is_admin };
-    req.session.save(err => err ? res.status(500).json({ error: 'Impossible d’ouvrir la session. Réessayez.' }) : res.json({ ok: true, user: req.session.user }));
-  } catch (error) { console.error('Erreur connexion:', error); res.status(500).json({ error: 'Erreur de connexion.' }); }
+    req.session.save(err => {
+      if (err) {
+        console.error('[AUTH-DIAGNOSTIC] Échec sauvegarde session:', err.message);
+        return res.status(500).json({ error: 'Impossible d’ouvrir la session. Réessayez.' });
+      }
+      res.json({ ok: true, user: req.session.user });
+    });
+  } catch (error) {
+    console.error('[AUTH-DIAGNOSTIC] Erreur connexion:', error.message);
+    res.status(500).json({ error: 'Erreur de connexion.' });
+  }
 });
 app.post('/api/logout', (req, res) => req.session.destroy(() => res.json({ ok: true })));
 app.get('/api/me', async (req, res) => {
