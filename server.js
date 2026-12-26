@@ -41,7 +41,7 @@ const FOOTBALL_LEAGUES = [
 let fixturesCache = { expires: 0, data: [] };
 const AUTO_DAILY_LIMIT = 5;
 const AUTO_SCAN_LIMIT = 10;
-let autoEngineState = { enabled: false, running: false, lastRun: null, lastError: null, published: 0, queued: 0, analyzed: 0, dailyUsed: 0, dailyRemaining: AUTO_DAILY_LIMIT, source: 'API-FOOTBALL' };
+let autoEngineState = { enabled: false, running: false, lastRun: null, lastError: null, published: 0, queued: 0, analyzed: 0, dailyUsed: 0, dailyRemaining: AUTO_DAILY_LIMIT, source: 'multi-sources' };
 let autoEngineTimer = null;
 
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -410,67 +410,8 @@ app.get('/api/matches/today', async (req, res) => {
   }
 });
 
-// Moteur automatique initial : football via API-FOOTBALL (API-Sports).
-// Aucun pronostic n'est inventé si le fournisseur ne renvoie pas de probabilités.
-function doualaDateFor(value = new Date()) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (!Number.isFinite(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
-  return `${parts.find(p => p.type === 'year').value}-${parts.find(p => p.type === 'month').value}-${parts.find(p => p.type === 'day').value}`;
-}
-function doualaDate() { return doualaDateFor(new Date()); }
-function normalizeKickoffDate(value) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  // Les champs datetime-local n'incluent pas de fuseau : leur heure est saisie en heure du Cameroun.
-  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? `${value}:00+01:00` : value;
-  const date = new Date(normalized);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
-}
-function isValidTodayFixture(value, now = Date.now()) {
-  const normalized = normalizeKickoffDate(value);
-  const kickoffTime = normalized ? new Date(normalized).getTime() : NaN;
-  return Number.isFinite(kickoffTime) && doualaDateFor(normalized) === doualaDate() && kickoffTime > now;
-}
-function addCalendarDays(day, amount) {
-  const [year, month, date] = String(day).split('-').map(Number);
-  const value = new Date(Date.UTC(year, month - 1, date + amount, 12));
-  return value.toISOString().slice(0, 10);
-}
-// Limiteur global des appels API-FOOTBALL : espacement minimum pour éviter les HTTP 429.
-let apiFootballLastCallAt = 0;
-let apiFootballQueue = Promise.resolve();
-const API_FOOTBALL_MIN_GAP_MS = 6500;
-const apiFootballCache = new Map();
+// Le moteur utilise exclusivement les fournisseurs sportifs collectifs configurés.
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-function apiFootball(pathname) {
-  const cached = apiFootballCache.get(pathname);
-  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
-  const task = async () => {
-    const secondCheck = apiFootballCache.get(pathname);
-    if (secondCheck && secondCheck.expiresAt > Date.now()) return secondCheck.data;
-    const pause = Math.max(0, API_FOOTBALL_MIN_GAP_MS - (Date.now() - apiFootballLastCallAt));
-    if (pause) await wait(pause);
-    apiFootballLastCallAt = Date.now();
-    const response = await fetch(`https://v3.football.api-sports.io${pathname}`, {
-      headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY, 'Accept': 'application/json' },
-      signal: AbortSignal.timeout(12000)
-    });
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
-      const retryAfter = response.headers.get('retry-after');
-      throw new Error(`API-FOOTBALL HTTP ${response.status}${retryAfter ? ` (réessayer après ${retryAfter})` : ''}${detail ? ` : ${detail.slice(0,180)}` : ''}`);
-    }
-    const data = await response.json();
-    if (data.errors && Object.keys(data.errors).length) throw new Error(JSON.stringify(data.errors));
-    const result = data.response || [];
-    const cacheTtl = /[?&](last|next|team)=/.test(pathname) ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000;
-    apiFootballCache.set(pathname, { data: result, expiresAt: Date.now() + cacheTtl });
-    return result;
-  };
-  const pending = apiFootballQueue.then(task, task);
-  apiFootballQueue = pending.catch(() => {});
-  return pending;
-}
 function probabilityNumber(value) {
   if (value === null || value === undefined) return null;
   const n = Number(String(value).replace('%', '').replace(',', '.').trim());
@@ -758,25 +699,152 @@ async function getTheSportsDbTeamForm(teamName) {
   return form.played >= 5 ? { ...form, source: 'TheSportsDB' } : null;
 }
 
-async function getRecentTeamForm(teamId, teamName) {
-  if (!teamId && !teamName) return null;
-  // Collecte parallèle des sources activées : une panne ne bloque pas les autres.
-  const attempts = [];
-  if (String(teamId || '').startsWith('football-data-team:')) attempts.push(getFootballDataTeamForm(teamId));
-  if (process.env.API_FOOTBALL_KEY && !String(teamId || '').startsWith('football-data-team:')) attempts.push((async () => {
-    const season = currentFootballSeason();
-    const from = doualaDateOffset(-180), to = doualaDateOffset(0);
-    let rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&from=${from}&to=${to}&timezone=Africa%2FDouala`);
-    let form = summarizeRecentForm(rows, teamId);
-    if (form.played < 5) {
-      rows = await apiFootball(`/fixtures?team=${encodeURIComponent(teamId)}&season=${season}&timezone=Africa%2FDouala`);
-      form = summarizeRecentForm(rows, teamId);
+// Historique Sportmonks : les rencontres sont récupérées directement par identifiant d'équipe.
+// Cache de 6 h pour limiter les appels et éviter de solliciter les autres sources inutilement.
+const sportmonksTeamFormCache = new Map();
+async function getSportmonksTeamForm(teamId, teamName) {
+  const token = String(process.env.SPORTMONKS_API_TOKEN || '').trim();
+  const rawTeamId = String(teamId || '').replace(/^sportmonks-team:/, '');
+  if (!token || !/^\d+$/.test(rawTeamId)) return null;
+  const cacheKey = rawTeamId;
+  const cached = sportmonksTeamFormCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const from = doualaDateOffset(-180);
+  const to = doualaDateOffset(-1);
+  const url = new URL(`https://api.sportmonks.com/v3/football/fixtures/between/${from}/${to}/${encodeURIComponent(rawTeamId)}`);
+  url.searchParams.set('api_token', token);
+  url.searchParams.set('include', 'participants;scores;state;league');
+  url.searchParams.set('per_page', '50');
+  url.searchParams.set('order', 'desc');
+  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = payload?.message || payload?.error || '';
+    throw new Error(`Sportmonks historique HTTP ${response.status}${detail ? ` : ${String(detail).slice(0,160)}` : ''}`);
+  }
+  const rawRows = Array.isArray(payload.data) ? payload.data : (payload.data ? [payload.data] : []);
+  const rows = rawRows.map(row => {
+    const participants = Array.isArray(row.participants) ? row.participants : [];
+    const home = participants.find(x => String(x.meta?.location || '').toLowerCase() === 'home');
+    const away = participants.find(x => String(x.meta?.location || '').toLowerCase() === 'away');
+    const scores = Array.isArray(row.scores) ? row.scores : [];
+    const current = scores.filter(x => String(x.description || '').toUpperCase() === 'CURRENT');
+    const homeScore = current.find(x => String(x.score?.participant || '').toLowerCase() === 'home')?.score?.goals;
+    const awayScore = current.find(x => String(x.score?.participant || '').toLowerCase() === 'away')?.score?.goals;
+    const status = String(row.state?.short_code || row.state?.developer_name || '').toUpperCase();
+    if (!home?.id || !away?.id || homeScore == null || awayScore == null || !['FT','AET','PEN'].includes(status)) return null;
+    return {
+      fixture: { id: `sportmonks:${row.id}`, date: row.starting_at, status: { short: status } },
+      teams: { home: { id: `sportmonks-team:${home.id}`, name: home.name }, away: { id: `sportmonks-team:${away.id}`, name: away.name } },
+      goals: { home: Number(homeScore), away: Number(awayScore) },
+      league: { name: row.league?.name || 'Football' }, source: 'Sportmonks'
+    };
+  }).filter(Boolean);
+  const form = summarizeRecentForm(rows, `sportmonks-team:${rawTeamId}`);
+  const result = form.played >= 5 ? { ...form, source: 'Sportmonks' } : null;
+  sportmonksTeamFormCache.set(cacheKey, { data: result, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
+  console.info(`[Sportmonks] Historique ${teamName || rawTeamId} : ${form.played}/5 résultat(s) terminé(s) exploitables.`);
+  return result;
+}
+
+function collectiveFixtureKey(row) {
+  const home = normalizeOddsText(row?.teams?.home?.name || '');
+  const away = normalizeOddsText(row?.teams?.away?.name || '');
+  const day = doualaDateFor(row?.fixture?.date);
+  return home && away && day ? `${home}|${away}|${day}` : null;
+}
+async function getCollectiveTodayFixtures() {
+  const providers = [];
+  if (process.env.SPORTMONKS_API_TOKEN) providers.push(['Sportmonks', getSportmonksTodayFixtures]);
+  if (footballDataToken()) providers.push(['Football-Data.org', getFootballDataTodayFixtures]);
+  if (process.env.OPENLIGADB_ENABLED === 'true') providers.push(['OpenLigaDB', getOpenLigaTodayFixtures]);
+  if (process.env.SPORTSCORE_ENABLED === 'true') providers.push(['SportScore', getSportScoreTodayFixtures]);
+  providers.push(['ESPN', getEspnTodayFootballFixtures]);
+  providers.push(['TheSportsDB', getTheSportsDbTodayFixtures]);
+  const results = await Promise.allSettled(providers.map(([, load]) => load()));
+  const merged = new Map();
+  results.forEach((result, index) => {
+    const [source] = providers[index];
+    if (result.status !== 'fulfilled') {
+      console.warn(`[Moteur] Source calendrier ${source} indisponible :`, result.reason?.message || result.reason);
+      return;
     }
-    return form.played >= 5 ? { ...form, source: 'API-FOOTBALL' } : null;
-  })());
+    const rows = Array.isArray(result.value) ? result.value : [];
+    console.info(`[Moteur] ${source} : ${rows.length} rencontre(s) reçue(s).`);
+    for (const row of rows) {
+      const key = collectiveFixtureKey(row);
+      if (!key) continue;
+      const homeId = row.teams?.home?.id;
+      const awayId = row.teams?.away?.id;
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { ...row, _sources: [source], _teamSourceIds: {
+          home: homeId ? { [source]: homeId } : {}, away: awayId ? { [source]: awayId } : {}
+        }});
+      } else {
+        if (!existing._sources.includes(source)) existing._sources.push(source);
+        if (homeId) existing._teamSourceIds.home[source] = homeId;
+        if (awayId) existing._teamSourceIds.away[source] = awayId;
+        // Prefer Sportmonks as the canonical fixture ID when both providers identify the same event.
+        if (source === 'Sportmonks' && !String(existing.fixture?.id || '').startsWith('sportmonks:')) {
+          existing.fixture = row.fixture;
+          existing.teams = row.teams;
+          existing.league = row.league || existing.league;
+        }
+      }
+    }
+  });
+  const fixtures = [...merged.values()].sort((a,b) => new Date(a.fixture.date)-new Date(b.fixture.date));
+  console.info(`[Moteur] Consensus calendrier : ${fixtures.length} rencontre(s) uniques issues de ${providers.length} source(s).`);
+  return fixtures;
+}
+
+async function getFootyStatsTeamForm(teamName) {
+  if (!teamName) return null;
+  const wanted = normalizeOddsText(teamName);
+  const result = await pool.query(`
+    SELECT match_date,home_name,away_name,match_status,raw_data
+    FROM consensus_footystats_matches
+    WHERE match_date IS NOT NULL
+      AND (LOWER(home_name) LIKE LOWER($1) OR LOWER(away_name) LIKE LOWER($1))
+    ORDER BY match_date DESC LIMIT 500
+  `, [`%${String(teamName).trim().replace(/[\\%_]/g, '')}%`]);
+  const rows = [];
+  for (const row of result.rows) {
+    const home = normalizeOddsText(row.home_name), away = normalizeOddsText(row.away_name);
+    if (home !== wanted && away !== wanted) continue;
+    const raw = row.raw_data && typeof row.raw_data === 'object' ? row.raw_data : {};
+    const rawHg = raw.homeGoalCount ?? raw.home_goals ?? raw.home_score ?? raw.homeScore ?? raw.home_team_score;
+    const rawAg = raw.awayGoalCount ?? raw.away_goals ?? raw.away_score ?? raw.awayScore ?? raw.away_team_score;
+    if (rawHg === null || rawHg === undefined || rawHg === '' || rawAg === null || rawAg === undefined || rawAg === '') continue;
+    const hg = Number(rawHg), ag = Number(rawAg);
+    if (!Number.isInteger(hg) || !Number.isInteger(ag) || hg < 0 || ag < 0) continue;
+    const status = String(row.match_status || raw.status || raw.match_status || '').toLowerCase();
+    const date = new Date(row.match_date);
+    const finished = /finished|complete|full.?time|(^|[^a-z])ft([^a-z]|$)|ended/.test(status) || date.getTime() < Date.now() - 3*60*60*1000;
+    if (!finished) continue;
+    rows.push({
+      fixture:{id:`footystats:${raw.id || raw.match_id || date.getTime()}`,date:date.toISOString(),status:{short:'FT'}},
+      teams:{home:{id:row.home_name,name:row.home_name},away:{id:row.away_name,name:row.away_name}},
+      goals:{home:hg,away:ag},league:{name:raw.league_name || raw.competition_name || 'FootyStats'},source:'FootyStats'
+    });
+  }
+  const form = summarizeRecentForm(rows, teamName);
+  console.info(`[FootyStats] Historique importé ${teamName} : ${form.played}/5 résultat(s) terminés exploitables.`);
+  return form.played >= 5 ? { ...form, source:'FootyStats' } : null;
+}
+
+async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
+  if (!teamId && !teamName) return null;
+  const attempts = [];
+  const fdId = sourceIds['Football-Data.org'] || (String(teamId || '').startsWith('football-data-team:') ? teamId : null);
+  const smId = sourceIds.Sportmonks || (String(teamId || '').startsWith('sportmonks-team:') ? teamId : null);
+  if (fdId) attempts.push(getFootballDataTeamForm(fdId));
+  if (smId) attempts.push(getSportmonksTeamForm(smId, teamName));
   if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(getOpenLigaTeamForm(teamName));
   if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(getSportScoreTeamForm(teamName));
   attempts.push(getTheSportsDbTeamForm(teamName));
+  attempts.push(getFootyStatsTeamForm(teamName));
   const settled = await Promise.allSettled(attempts);
   const forms = settled.filter(x => x.status === 'fulfilled' && x.value && x.value.played >= 5).map(x => x.value);
   for (const failure of settled.filter(x => x.status === 'rejected')) {
@@ -784,29 +852,40 @@ async function getRecentTeamForm(teamId, teamName) {
   }
   if (!forms.length) return null;
 
-  // Comparaison sur les moyennes de buts. On ne fusionne pas les scores bruts
-  // de sources différentes : les périmètres de compétitions peuvent diverger.
+  // Consensus pondéré : les sources sont confrontées, sans compter deux fois les scores bruts.
+  const weights = { 'Sportmonks': 1.25, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
+  const weighted = key => {
+    const valid = forms.filter(f => Number.isFinite(Number(f[key])));
+    if (!valid.length) return null;
+    const total = valid.reduce((sum, f) => sum + (weights[f.source] || 0.75), 0);
+    return valid.reduce((sum, f) => sum + Number(f[key]) * (weights[f.source] || 0.75), 0) / total;
+  };
   const ranked = forms.map(form => {
     const freshness = form.daysSinceLastMatch == null ? 0 : Math.max(0, 1 - form.daysSinceLastMatch / 45);
     const sample = Math.min(1, form.played / 10);
-    const sourcePriority = form.source === 'API-FOOTBALL' ? 3 : form.source === 'Football-Data.org' ? 2.5 : form.source === 'OpenLigaDB' ? 2 : form.source === 'TheSportsDB' ? 1.5 : 1;
-    return { form, score: sample * 0.45 + freshness * 0.25 + sourcePriority * 0.10 + (form.played >= 5 ? 0.20 : 0) };
-  }).sort((a,b) => b.score - a.score);
-  const selected = ranked[0].form;
-  const disagreements = forms.filter(other => other !== selected &&
-    (Math.abs(other.avgFor - selected.avgFor) > 0.75 || Math.abs(other.avgAgainst - selected.avgAgainst) > 0.75));
-  return {
-    ...selected,
-    sourcesCompared: forms.map(x => x.source),
-    sourceCount: forms.length,
-    sourceDisagreement: disagreements.length > 0,
-    comparisonNote: forms.length > 1
-      ? (disagreements.length ? `Écart notable entre ${disagreements.length} source(s) et ${selected.source}; source la mieux notée retenue sans fusion.` : `${forms.length} sources cohérentes; ${selected.source} retenue.`)
-      : `Une seule source exploitable : ${selected.source}.`
-  };
+    const score = sample * 0.45 + freshness * 0.25 + (weights[form.source] || 0.75) * 0.10 + 0.20;
+    return { form, score };
+  }).sort((a,b) => b.score-a.score);
+  const base = ranked[0].form;
+  const disagreements = forms.filter(other => other !== base &&
+    (Math.abs(other.avgFor - base.avgFor) > 0.75 || Math.abs(other.avgAgainst - base.avgAgainst) > 0.75));
+  const result = { ...base };
+  for (const key of ['avgFor','avgAgainst','pointsPerGame','scoringConsistency','cleanSheetRate','bothScoredRate','over15Rate','over25Rate','over35Rate']) {
+    const value = weighted(key);
+    if (value !== null) result[key] = Number(value.toFixed(3));
+  }
+  result.goalsFor = Number((result.avgFor * base.played).toFixed(2));
+  result.goalsAgainst = Number((result.avgAgainst * base.played).toFixed(2));
+  result.source = 'Consensus multi-sources';
+  result.sourcesCompared = forms.map(x => x.source);
+  result.sourceCount = forms.length;
+  result.sourceDisagreement = disagreements.length > 0;
+  result.comparisonNote = forms.length > 1
+    ? `${forms.length} sources confrontées; indicateurs moyens pondérés. ${disagreements.length ? `Divergence notable avec ${disagreements.length} source(s), prudence renforcée.` : 'Données globalement cohérentes.'}`
+    : `Une seule source exploitable : ${base.source}.`;
+  return result;
 }
-// Modèle indépendant : estimation Poisson construite à partir des buts
-// réellement marqués/encaissés par les deux équipes sur leurs derniers matchs.
+
 function poissonDistribution(lambda, maxGoals = 12) {
   const values = [Math.exp(-lambda)];
   for (let k = 1; k <= maxGoals; k++) values[k] = values[k - 1] * lambda / k;
@@ -1255,68 +1334,77 @@ function applyLearningToMarkets(markets, learning) {
       learningAdjustment: Number(adjustment.toFixed(1)) };
   });
 }
-async function settleAutomaticTickets() {
-  if (autoSettlementRunning || !process.env.API_FOOTBALL_KEY) return { checked: 0, settled: 0 };
-  autoSettlementRunning = true;
-  let checked = 0, settled = 0;
+async function getFixtureResultFromSources(ticket) {
+  const rawId = String(ticket.source_fixture_id || '');
+  const split = rawId.indexOf(':');
+  if (split < 0) return null;
+  const source = rawId.slice(0, split), id = rawId.slice(split + 1);
   try {
-    // Attendre 150 minutes après le coup d'envoi pour éviter de traiter un match encore en cours.
-    const pending = await pool.query(`
-      SELECT id, source_fixture_id, home, away, league, prediction, markets
-      FROM tickets
-      WHERE result_status='pending'
-        AND source_fixture_id IS NOT NULL
-        AND kickoff <= NOW() - INTERVAL '150 minutes'
-      ORDER BY kickoff ASC
-      LIMIT 200
-    `);
-    const groups = [];
-    for (let i = 0; i < pending.rows.length; i += 20) groups.push(pending.rows.slice(i, i + 20));
-    for (const group of groups) {
-      const ids = group.map(t => String(t.source_fixture_id)).filter(id => /^\d+$/.test(id));
-      if (!ids.length) continue;
-      let fixtures;
-      try {
-        fixtures = await apiFootball(`/fixtures?ids=${ids.join('-')}&timezone=Africa%2FDouala`);
-      } catch (error) {
-        console.error('Règlement automatique : récupération des scores impossible :', error.message);
-        continue;
-      }
-      const byId = new Map((fixtures || []).map(f => [String(f.fixture?.id), f]));
-      for (const ticket of group) {
-        checked++;
-        const fixture = byId.get(String(ticket.source_fixture_id));
-        if (!fixture || !['FT', 'AET', 'PEN'].includes(fixture.fixture?.status?.short)) continue;
-        // Les marchés de buts et de résultat sont évalués sur le score à 90 minutes,
-        // sans ajouter la prolongation ni la séance de tirs au but.
-        const homeGoals = Number(fixture.score?.fulltime?.home ?? fixture.goals?.home);
-        const awayGoals = Number(fixture.score?.fulltime?.away ?? fixture.goals?.away);
-        if (!Number.isInteger(homeGoals) || !Number.isInteger(awayGoals) || homeGoals < 0 || awayGoals < 0) continue;
-        const market = findTicketMarket(ticket);
-        if (!market) {
-          console.warn(`Règlement automatique : ticket #${ticket.id} laissé en attente, marché sélectionné introuvable.`);
-          continue;
-        }
-        const won = evaluateMarketResult(market.market, homeGoals, awayGoals);
-        if (won === null) {
-          console.warn(`Règlement automatique : ticket #${ticket.id} laissé en attente, marché non pris en charge (${market.market}).`);
-          continue;
-        }
-        const update = await pool.query(
-          `UPDATE tickets SET result_status=$1 WHERE id=$2 AND result_status='pending'`,
-          [won ? 'won' : 'lost', ticket.id]
-        );
-        if (update.rowCount) {
-          settled++;
-          await recordLearningFromSettledTicket(ticket, market, homeGoals, awayGoals, won);
-        }
-      }
+    if (source === 'sportmonks' && process.env.SPORTMONKS_API_TOKEN) {
+      const url = new URL(`https://api.sportmonks.com/v3/football/fixtures/${encodeURIComponent(id)}`);
+      url.searchParams.set('api_token', process.env.SPORTMONKS_API_TOKEN);
+      url.searchParams.set('include','participants;scores;state');
+      const response = await fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(12000)});
+      if (!response.ok) throw new Error(`Sportmonks score HTTP ${response.status}`);
+      const payload=await response.json(); const row=payload.data;
+      const state=String(row?.state?.short_code || '').toUpperCase();
+      const scores=Array.isArray(row?.scores)?row.scores:[];
+      const current=scores.filter(x=>String(x.description||'').toUpperCase()==='CURRENT');
+      const home=Number(current.find(x=>String(x.score?.participant||'').toLowerCase()==='home')?.score?.goals);
+      const away=Number(current.find(x=>String(x.score?.participant||'').toLowerCase()==='away')?.score?.goals);
+      if (!['FT','AET','PEN'].includes(state) || !Number.isInteger(home) || !Number.isInteger(away)) return null;
+      return {home,away};
     }
-    if (checked || settled) console.log(`Règlement automatique : ${settled} ticket(s) réglé(s), ${checked} vérifié(s).`);
-    return { checked, settled };
-  } finally {
-    autoSettlementRunning = false;
-  }
+    if (source === 'football-data' && footballDataToken()) {
+      const payload=await footballDataGet(`/matches/${encodeURIComponent(id)}`,30*60*1000);
+      const row=normalizeFootballDataMatch(payload?.match || payload);
+      if (!row || row.fixture.status.short!=='FT') return null;
+      const home=Number(row.goals?.home),away=Number(row.goals?.away);
+      return Number.isInteger(home)&&Number.isInteger(away)?{home,away}:null;
+    }
+    if (source === 'openligadb' && process.env.OPENLIGADB_ENABLED === 'true') {
+      const payload=await openLigaGet(`/getmatchdata/${encodeURIComponent(id)}`,30*60*1000);
+      const row=normalizeOpenLigaMatch(payload);
+      return row?.fixture.status.short==='FT' && Number.isInteger(row.goals.home) && Number.isInteger(row.goals.away) ? {home:row.goals.home,away:row.goals.away}:null;
+    }
+    if (source === 'thesportsdb') {
+      const payload=await theSportsDbJson(`lookupevent.php?id=${encodeURIComponent(id)}`,30*60*1000);
+      const event=Array.isArray(payload?.events)?payload.events[0]:null;
+      const row=event?normalizeTheSportsDbPastEvent(event):null;
+      return row?{home:row.goals.home,away:row.goals.away}:null;
+    }
+    if (source === 'espn') {
+      const response=await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=${encodeURIComponent(id)}`,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(12000)});
+      if(!response.ok)return null;
+      const payload=await response.json(); const competition=payload?.header?.competitions?.[0];
+      if(!competition?.status?.type?.completed)return null;
+      const competitors=competition.competitors||[];
+      const home=Number(competitors.find(x=>x.homeAway==='home')?.score),away=Number(competitors.find(x=>x.homeAway==='away')?.score);
+      return Number.isInteger(home)&&Number.isInteger(away)?{home,away}:null;
+    }
+  } catch(error) { console.warn(`[Règlement] ${source} indisponible pour ${id}:`,error.message); }
+  return null;
+}
+async function settleAutomaticTickets() {
+  if (autoSettlementRunning) return { checked: 0, settled: 0 };
+  autoSettlementRunning = true;
+  let checked=0,settled=0;
+  try {
+    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,prediction,markets FROM tickets WHERE result_status='pending' AND source_fixture_id IS NOT NULL AND kickoff <= NOW()-INTERVAL '150 minutes' ORDER BY kickoff ASC LIMIT 100`);
+    for (const ticket of pending.rows) {
+      checked++;
+      const score=await getFixtureResultFromSources(ticket);
+      if(!score)continue;
+      const market=findTicketMarket(ticket);
+      if(!market)continue;
+      const won=evaluateMarketResult(market.market,score.home,score.away);
+      if(won===null)continue;
+      const update=await pool.query(`UPDATE tickets SET result_status=$1 WHERE id=$2 AND result_status='pending'`,[won?'won':'lost',ticket.id]);
+      if(update.rowCount){settled++;await recordLearningFromSettledTicket(ticket,market,score.home,score.away,won);}
+    }
+    if(checked||settled)console.log(`[Règlement multi-sources] ${settled} ticket(s) réglé(s), ${checked} vérifié(s).`);
+    return {checked,settled};
+  } finally { autoSettlementRunning=false; }
 }
 
 function formText(form) {
@@ -1488,62 +1576,14 @@ async function runAutomaticPredictionEngine() {
     }
 
     let fixtures = [];
-    let fixtureProvider = 'aucune';
-    if (process.env.API_FOOTBALL_KEY) {
-      try { fixtures = await apiFootball(`/fixtures?date=${doualaDate()}&timezone=Africa%2FDouala`); if (fixtures.length) fixtureProvider = 'API-FOOTBALL'; console.info(`[Moteur] API-FOOTBALL : ${fixtures.length} rencontre(s) reçue(s).`); }
-      catch (error) { console.warn('[Moteur] API-FOOTBALL fixtures en erreur, tentative OpenLigaDB :', error.message); }
-    } else console.info('[Moteur] API_FOOTBALL_KEY absente.');
-    if (process.env.SPORTMONKS_API_TOKEN) {
-      try {
-        const sportmonksFixtures = await getSportmonksTodayFixtures();
-        if (!fixtures.length && sportmonksFixtures.length) {
-          fixtures = sportmonksFixtures;
-          fixtureProvider = 'Sportmonks';
-        } else if (sportmonksFixtures.length) {
-          const keyOf = x => `${String(x.teams?.home?.name || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()}|${String(x.teams?.away?.name || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()}|${String(x.fixture?.date || '').slice(0,10)}`;
-          const known = new Set(fixtures.map(keyOf));
-          const extra = sportmonksFixtures.filter(x => !known.has(keyOf(x)));
-          fixtures = fixtures.concat(extra);
-          if (extra.length) fixtureProvider += ' + Sportmonks';
-        }
-        console.info(`[Moteur] Sportmonks complément : ${sportmonksFixtures.length} rencontre(s), ${fixtures.length} au total.`);
-      } catch (error) {
-        console.warn('[Moteur] Sportmonks indisponible, les autres sources restent actives :', error.message);
-        await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status='error',last_message=$1,updated_at=NOW() WHERE id='sportmonks'`, [String(error.message || error).slice(0,240)]).catch(() => {});
-        await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,message) VALUES('sportmonks',FALSE,$1)`, [String(error.message || error).slice(0,240)]).catch(() => {});
-      }
-    }
-    if (!fixtures.length) { try { fixtures = await getOpenLigaTodayFixtures(); if (fixtures.length) fixtureProvider = 'OpenLigaDB'; console.info(`[Moteur] OpenLigaDB : ${fixtures.length} rencontre(s) reçue(s).`); } catch (error) { console.warn('[Moteur] OpenLigaDB fixtures en erreur :', error.message); } }
-    if (!fixtures.length && process.env.SPORTSCORE_ENABLED === 'true') { try { fixtures = await getSportScoreTodayFixtures(); if (fixtures.length) fixtureProvider = 'SportScore'; console.info(`[Moteur] SportScore : ${fixtures.length} rencontre(s) reçue(s).`); } catch (error) { console.warn('[Moteur] SportScore fixtures en erreur :', error.message); } }
-    if (!fixtures.length) {
-      try {
-        fixtures = await getEspnTodayFootballFixtures();
-        if (fixtures.length) fixtureProvider = 'ESPN';
-        console.info(`[Moteur] ESPN (secours gratuit) : ${fixtures.length} rencontre(s) reçue(s).`);
-      } catch (error) {
-        console.warn('[Moteur] ESPN fixtures en erreur :', error.message);
-      }
-    }
-    if (!fixtures.length && footballDataToken()) {
-      try {
-        fixtures = await getFootballDataTodayFixtures();
-        if (fixtures.length) fixtureProvider = 'Football-Data.org';
-        console.info(`[Moteur] Football-Data.org : ${fixtures.length} rencontre(s) reçue(s).`);
-      } catch (error) {
-        console.warn('[Moteur] Football-Data.org fixtures en erreur :', error.message);
-      }
-    }
-    if (!fixtures.length) {
-      try {
-        fixtures = await getTheSportsDbTodayFixtures();
-        if (fixtures.length) fixtureProvider = 'TheSportsDB';
-        console.info(`[Moteur] TheSportsDB (secours gratuit) : ${fixtures.length} rencontre(s) reçue(s).`);
-      } catch (error) {
-        console.warn('[Moteur] TheSportsDB fixtures en erreur :', error.message);
-      }
+    let fixtureProvider = 'collectif';
+    try {
+      fixtures = await getCollectiveTodayFixtures();
+    } catch (error) {
+      console.warn('[Moteur] Collecte collective des calendriers en erreur :', error.message);
     }
     if (!fixtures.length) console.warn('[Moteur] Aucune rencontre reçue des sources activées.');
-    console.info(`[Moteur] Source retenue : ${fixtureProvider}; rencontres brutes : ${fixtures.length}.`);
+    console.info(`[Moteur] Sources collectives : ${fixtures.length} rencontre(s) uniques ; API-Football n'est pas utilisée.`);
     const upcoming = fixtures
       .filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && isValidTodayFixture(x.fixture.date) && !['FT','AET','PEN','CANC','PST','CST','ABD','AWD','WO','SUSP','INT'].includes(String(x.fixture.status?.short || '').toUpperCase()))
       .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
@@ -1579,7 +1619,7 @@ async function runAutomaticPredictionEngine() {
       let homeForm = null, awayForm = null;
       try {
         [homeForm, awayForm] = await Promise.all([
-          getRecentTeamForm(item.teams.home.id, item.teams.home.name), getRecentTeamForm(item.teams.away.id, item.teams.away.name)
+          getRecentTeamForm(item.teams.home.id, item.teams.home.name, item._teamSourceIds?.home), getRecentTeamForm(item.teams.away.id, item.teams.away.name, item._teamSourceIds?.away)
         ]);
       } catch (formError) {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
@@ -1603,12 +1643,6 @@ async function runAutomaticPredictionEngine() {
         try { const before = oddsRows.length; const received = await getOddsApiRowsForFixture(item); oddsRows = oddsRows.concat(received); console.info(`[Cotes] Fixture ${fixtureId}: The Odds API a fourni ${oddsRows.length-before} ligne(s) de bookmaker.`); }
         catch (e) { console.warn(`[Cotes] The Odds API en erreur pour fixture ${fixtureId}:`, e.message); }
       } else console.warn('[Cotes] THE_ODDS_API_KEY absente du processus Render.');
-      if (!String(fixtureId).startsWith('openligadb:') && process.env.API_FOOTBALL_KEY) {
-        try {
-          const apiFootballRows = await apiFootball(`/odds?fixture=${encodeURIComponent(fixtureId)}`);
-          oddsRows = oddsRows.concat(apiFootballRows.map(row => ({ ...row, source: 'API-FOOTBALL' })));
-        } catch (e) { console.warn(`Cotes API-FOOTBALL indisponibles pour fixture ${fixtureId}:`, e.message); }
-      }
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
       console.info(`[Cotes] Fixture ${fixtureId}: ${oddsRows.length} ligne(s) reçue(s), ${markets.length} marché(s) associé(s) après rapprochement.`);
       const reliableMarkets = markets.filter(m => m.probability >= 55);
@@ -1626,7 +1660,7 @@ async function runAutomaticPredictionEngine() {
         const freshness = form.daysSinceLastMatch === null ? 'date du dernier match inconnue' : `dernier match il y a ${form.daysSinceLastMatch} jour(s)`;
         return `${name} : ${form.played} matchs ; bilan ${form.wins}V-${form.draws}N-${form.losses}D ; ${form.pointsPerGame ?? 'n.d.'} point/match ; différence de buts ${form.goalDifference >= 0 ? '+' : ''}${form.goalDifference} ; moyenne ${form.avgFor} but(s) marqué(s) et ${form.avgAgainst} encaissé(s) ; marque dans ${form.scoringConsistency ?? 'n.d.'}% des matchs ; variance offensive ${form.goalScoringVariance ?? 'n.d.'} ; clean sheets ${form.cleanSheets}/${form.played} (${form.cleanSheetRate ?? 'n.d.'}%) ; BTTS ${form.bothScored}/${form.played} (${form.bothScoredRate ?? 'n.d.'}%) ; over 2,5 ${form.over25}/${form.played} (${form.over25Rate ?? 'n.d.'}%) ; ${venueText} ; ${freshness} ; série ${form.sequence.join('-') || 'n.d.'} ; source ${form.source || 'non précisée'} ; ${form.comparisonNote || 'comparaison multi-source non disponible'} ; sources comparées ${(form.sourcesCompared || []).join(', ') || 'n.d.'}.`;
       };
-      const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${item.source || 'API-FOOTBALL'}. Ces indicateurs sont dérivés des scores observés ; ils ne constituent pas des xG ni des statistiques de tirs.`;
+      const formNote = `Indicateurs calculés sur les cinq dernières rencontres terminées disponibles. ${describeForm(item.teams.home.name, homeForm)} ${describeForm(item.teams.away.name, awayForm)} Match : ${(item._sources || [item.source || 'source inconnue']).join(', ')}. Ces indicateurs sont dérivés des scores observés ; ils ne constituent pas des xG ni des statistiques de tirs.`;
       const marketSummary = reliableMarkets.slice(0,3).map(m => `${m.label}: ${m.probability.toFixed(1)}%, cote ${m.odds.toFixed(2)}, probabilité bookmaker ${m.oddsProbability.toFixed(1)}%, avantage ${m.edge.toFixed(1)} points`).join(' • ');
       const modelDetail = buildIndependentModel(homeForm, awayForm);
       const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
@@ -1878,18 +1912,17 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       getAutoDailyUsage()
     ]);
     const providers = [
-      { id:'apiFootball', name:'API-FOOTBALL', configured:!!process.env.API_FOOTBALL_KEY, roles:['fixtures','statistics','odds'], engineUse:'source prioritaire ; secours si OpenLigaDB est disponible' },
       { id:'openLigaDB', name:'OpenLigaDB', configured:process.env.OPENLIGADB_ENABLED === 'true', roles:['fixtures','results','recent form'], engineUse:'secours intégré ; accès commercial à confirmer auprès du fournisseur' },
       { id:'sportScore', name:'SportScore', configured:process.env.SPORTSCORE_ENABLED === 'true', roles:['fixtures','live scores','recent form','standings','player stats'], engineUse:'secours intégré ; attribution visible Powered by SportScore requise', lastSuccess:sportScoreHealth.lastSuccess, lastError:sportScoreHealth.lastError },
       { id:'espn', name:'ESPN public scoreboard', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit pour les rencontres ; statistiques de forme et cotes à vérifier séparément' },
       { id:'theSportsDb', name:'TheSportsDB', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit de calendrier ; disponibilité et couverture à vérifier ; ne fournit pas les cotes nécessaires' },
       { id:'openFootball', name:'OpenFootball (CC0)', configured:true, roles:['historical fixtures','historical results'], engineUse:'jeu de données historique ouvert ; pas un flux temps réel' },
-      { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'intégré au calendrier de secours et à l’historique des équipes ; pas de cotes fournies' },
-      { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'préparé — pas encore branché au calcul' },
-      { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'source complémentaire de calendrier ; forfait gratuit limité à 4 ligues et 180 requêtes/heure ; statistiques avancées, xG, cotes et prédictions non incluses gratuitement' },
-      { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'source de cotes du moteur classique' }
+      { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'calendrier et historique d’équipe confrontés aux autres sources ; pas de cotes fournies' },
+      { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'historique local importé confronté au modèle lorsque cinq résultats terminés sont disponibles' },
+      { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'calendrier et historique d’équipe ; résultats confrontés aux autres fournisseurs disponibles' },
+      { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'seule source de cotes actuellement branchée au moteur ; les autres fournisseurs contribuent aux calendriers et historiques' }
     ];
-    res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:!!process.env.API_FOOTBALL_KEY,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API','API-FOOTBALL']:['API-FOOTBALL'],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
+    res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:false,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API']:[],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
 app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
@@ -1946,19 +1979,9 @@ app.post('/api/admin/auto-engine/run', admin, (req,res)=>{if(autoEngineState.run
 // Moteur distinct des Montantes VIP : sélection renforcée, une publication maximum par jour.
 let montanteRunning = false;
 
-// Collecte de calendrier multi-sources pour la montante VIP.
-// API-Football n'est plus obligatoire : les sources alternatives sont essayées
-// une par une. Les sélections restent bloquées si les statistiques ou les cotes
-// vérifiables ne sont pas disponibles.
+// Collecte collective de calendrier pour la montante VIP. Les sources sont confrontées et dédupliquées.
 async function getMontanteFixtures(day) {
-  const providers = [];
-  if (process.env.API_FOOTBALL_KEY) providers.push(['API-FOOTBALL', async () => await apiFootball(`/fixtures?date=${day}&timezone=Africa%2FDouala`)]);
-  if (process.env.SPORTMONKS_API_TOKEN) providers.push(['Sportmonks', getSportmonksTodayFixtures]);
-  providers.push(['OpenLigaDB', getOpenLigaTodayFixtures]);
-  if (process.env.SPORTSCORE_ENABLED === 'true') providers.push(['SportScore', getSportScoreTodayFixtures]);
-  providers.push(['ESPN', getEspnTodayFootballFixtures]);
-  if (footballDataToken()) providers.push(['Football-Data.org', getFootballDataTodayFixtures]);
-  providers.push(['TheSportsDB', getTheSportsDbTodayFixtures]);
+  const providers = [['Consensus multi-sources', getCollectiveTodayFixtures]];
 
   console.info(`[Montante] Collecte des calendriers pour la date cible ${day} (Africa/Douala).`);
   const all = [];
@@ -2108,16 +2131,13 @@ async function runAutomaticMontanteEngine() {
       const candidates=[];
       for (const item of upcoming) {
         let homeForm, awayForm;
-        try { [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id,item.teams.home.name),getRecentTeamForm(item.teams.away.id,item.teams.away.name)]); } catch(e) { continue; }
+        try { [homeForm,awayForm]=await Promise.all([getRecentTeamForm(item.teams.home.id,item.teams.home.name,item._teamSourceIds?.home),getRecentTeamForm(item.teams.away.id,item.teams.away.name,item._teamSourceIds?.away)]); } catch(e) { continue; }
         if (!homeForm || !awayForm || Number(homeForm.played)<5 || Number(awayForm.played)<5) continue;
         let raw=buildMarketCandidates(homeForm,awayForm,item.teams.home.name,item.teams.away.name);
         if (!raw.length) continue;
         try { const lc=await getLearningContext(item.teams.home.name,item.teams.away.name,item.league?.name||'Football'); raw=applyLearningToMarkets(raw,lc); } catch(e) {}
         let odds=[];
         if (process.env.THE_ODDS_API_KEY) { try { odds=odds.concat(await getOddsApiRowsForFixture(item)); } catch(e) { console.warn('Cotes montante The Odds API:',e.message); } }
-        if (process.env.API_FOOTBALL_KEY && !String(item.fixture.id).startsWith('sportmonks:')) {
-          try { const apiOdds=await apiFootball(`/odds?fixture=${encodeURIComponent(item.fixture.id)}`); odds=odds.concat(apiOdds.map(row=>({...row,source:'API-FOOTBALL'}))); } catch(e) { console.warn('Cotes API-FOOTBALL montante:', e.message); }
-        }
         const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=65 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
         if (!eligible.length) continue;
         const best=eligible[0];
@@ -2194,11 +2214,11 @@ async function runAutomaticMontanteEngine() {
   } finally { montanteRunning=false; }
 }
 app.get('/api/admin/montante-automation',admin,async(req,res)=>{
-  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.API_FOOTBALL_KEY||process.env.SPORTMONKS_API_TOKEN||process.env.THE_ODDS_API_KEY),oddsConfigured:!!(process.env.THE_ODDS_API_KEY||process.env.API_FOOTBALL_KEY),aiConfigured:!!process.env.GEMINI_API_KEY}); }
+  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.SPORTMONKS_API_TOKEN||process.env.FOOTBALL_DATA_API_KEY||process.env.THE_ODDS_API_KEY),oddsConfigured:!!process.env.THE_ODDS_API_KEY,aiConfigured:!!process.env.GEMINI_API_KEY}); }
   catch(e){res.status(500).json({error:'Impossible de charger l’automatisation des montantes.'});}
 });
 app.post('/api/admin/montante-automation/start',admin,async(req,res)=>{
-  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY&&!process.env.API_FOOTBALL_KEY)return res.status(400).json({error:'Une source de cotes vérifiables est nécessaire : configure The Odds API ou API-Football.'});
+  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY)return res.status(400).json({error:'The Odds API doit être configurée pour disposer de cotes vérifiables.'});
     const r=await pool.query(`UPDATE montante_automation SET enabled=TRUE,starts_at=NOW(),ends_at=NOW()+($1::int * INTERVAL '1 day'),last_publish_date=NULL,last_message=$2,updated_at=NOW() WHERE id=1 RETURNING *`,[days,`Automatisation activée pour ${days} jour(s).`]); res.json({ok:true,state:r.rows[0],message:`Automatisation activée pour ${days} jour(s).`}); setImmediate(()=>runAutomaticMontanteEngine());
   }catch(e){res.status(500).json({error:'Impossible de démarrer l’automatisation.'});}
 });
@@ -2265,11 +2285,10 @@ function normalizeTeamName(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\b(fc|cf|sc|ac|as|afc|club|football|de|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
 }
 async function enrichCouponFootballSelections(selections) {
-  if (!process.env.API_FOOTBALL_KEY) return { note: 'Aucune source de statistiques de forme en direct n’est actuellement disponible pour vérifier ces sélections. L’analyse IA se limite aux informations lisibles sur la capture ; aucune statistique n’est inventée.', matches: [] };
   const football = (selections || []).filter(s => String(s.sport || '').toLowerCase().includes('foot') || String(s.match || '').includes('—') || String(s.match || '').includes(' vs ')).slice(0, 2);
   if (!football.length) return { note: 'Aucune sélection de football clairement identifiable. Les données sportives en direct ne sont pas disponibles pour les autres sports dans cette version.', matches: [] };
   try {
-    const upcoming = await apiFootball('/fixtures?next=50&timezone=Africa%2FDouala');
+    const upcoming = await getCollectiveTodayFixtures();
     const enriched = [];
     for (const selection of football) {
       const title = normalizeTeamName(selection.match);
@@ -2277,13 +2296,16 @@ async function enrichCouponFootballSelections(selections) {
         const home = normalizeTeamName(f.teams?.home?.name), away = normalizeTeamName(f.teams?.away?.name);
         return home && away && title.includes(home) && title.includes(away);
       });
-      if (!found) { enriched.push({ match: selection.match, status: 'non_identifié', detail: 'Match non retrouvé dans les prochaines rencontres API-FOOTBALL; aucune statistique actuelle ne peut être confirmée.' }); continue; }
+      if (!found) { enriched.push({ match: selection.match, status: 'non_identifié', detail: 'Match non retrouvé dans les calendriers sportifs collectifs ; aucune statistique actuelle ne peut être confirmée.' }); continue; }
       try {
-        const [homeForm, awayForm] = await Promise.all([getRecentTeamForm(found.teams.home.id, found.teams.home.name), getRecentTeamForm(found.teams.away.id, found.teams.away.name)]);
-        enriched.push({ match: `${found.teams.home.name} — ${found.teams.away.name}`, league: found.league?.name, kickoff: found.fixture?.date, home: formText(homeForm), away: formText(awayForm), status: 'statistiques_vérifiées' });
+        const [homeForm, awayForm] = await Promise.all([
+          getRecentTeamForm(found.teams.home.id, found.teams.home.name, found._teamSourceIds?.home),
+          getRecentTeamForm(found.teams.away.id, found.teams.away.name, found._teamSourceIds?.away)
+        ]);
+        enriched.push({ match: `${found.teams.home.name} — ${found.teams.away.name}`, league: found.league?.name, kickoff: found.fixture?.date, home: formText(homeForm), away: formText(awayForm), status: homeForm && awayForm ? 'statistiques_vérifiées' : 'statistiques_insuffisantes', sources: found._sources || [] });
       } catch (e) { enriched.push({ match: selection.match, status: 'statistiques_indisponibles', detail: e.message }); }
     }
-    return { note: 'Données réelles API-FOOTBALL pour au plus deux rencontres identifiées. Aucun H2H, blessure ou marché spécialisé n’est supposé si non fourni.', matches: enriched };
+    return { note: 'Vérification par les calendriers et historiques collectifs disponibles. Une statistique est déclarée vérifiée uniquement si les sources fournissent au moins cinq matchs terminés.', matches: enriched };
   } catch (e) {
     return { note: `Récupération des statistiques impossible : ${e.message}. Ne pas présenter les statistiques comme vérifiées.`, matches: [] };
   }
@@ -2663,13 +2685,11 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 (async () => {
   try {
     await initDatabase();
-    if (process.env.API_FOOTBALL_KEY) {
-      // Le règlement des tickets reste actif même si la publication automatique est désactivée.
-      setTimeout(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 60000);
-      const settlementTimer = setInterval(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 35 * 60 * 1000);
-      settlementTimer.unref?.();
-    }
-    // Les moteurs ne dépendent pas de la présence d'API-Football : Sportmonks et les sources de secours restent utilisables.
+    // Règlement des tickets via les sources de résultats disponibles.
+    setTimeout(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 60000);
+    const settlementTimer = setInterval(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 35 * 60 * 1000);
+    settlementTimer.unref?.();
+    // Le moteur collecte les fournisseurs configurés en parallèle.
     if (process.env.AUTO_PUBLISH_ENABLED !== 'false') {
       setTimeout(() => runAutomaticPredictionEngine().catch(err => console.error('Moteur classique:',err)), 15000);
       autoEngineTimer = setInterval(() => runAutomaticPredictionEngine().catch(err => console.error('Moteur classique:',err)), 15 * 60 * 1000);

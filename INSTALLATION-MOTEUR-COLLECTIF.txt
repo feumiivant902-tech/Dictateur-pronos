@@ -1,0 +1,45 @@
+DICTATEUR PRONOS — MOTEUR COLLECTIF SANS API-FOOTBALL
+
+CONTENU
+- server.js : version mise à jour du moteur.
+- index.html : non modifié, il faut conserver le fichier actuellement déployé.
+
+CHANGEMENTS
+1. Les calendriers Sportmonks, Football-Data.org, OpenLigaDB, SportScore, ESPN et TheSportsDB sont interrogés en parallèle lorsqu'ils sont activés/disponibles.
+2. Les rencontres communes sont dédupliquées et leurs sources/identifiants d'équipe sont conservés.
+3. Les historiques Sportmonks, Football-Data.org, OpenLigaDB, SportScore, TheSportsDB et les données FootyStats déjà importées sont confrontés. Les indicateurs disponibles sont pondérés; les divergences sont signalées.
+4. The Odds API reste la source de cotes branchée. Gemini conserve son rôle de contrôle, sans inventer ni modifier les données calculées.
+5. La montante et l'analyse des coupons utilisent le calendrier collectif.
+6. Les résultats automatiques sont recherchés via les identifiants Sportmonks, Football-Data.org, OpenLigaDB, TheSportsDB et ESPN lorsque ces fournisseurs le permettent.
+7. API-Football n'est plus appelée par le code.
+8. Le quota normal de 5 pronostics et l'exception à partir de 70 % sont conservés.
+
+VARIABLES RENDER À CONSERVER / CONFIGURER
+- DATABASE_URL
+- GEMINI_API_KEY
+- THE_ODDS_API_KEY
+- SPORTMONKS_API_TOKEN
+- FOOTBALL_DATA_API_KEY (ou FOOTBALL_DATA_API_TOKEN)
+- OPENLIGADB_ENABLED=true (pour activer OpenLigaDB)
+- SPORTSCORE_ENABLED=true seulement si l'attribution requise par SportScore est visible sur le site
+- FOOTYSTATS_API_KEY si tu utilises l'import FootyStats
+
+IMPORTANT SUR LES SOURCES
+- FootyStats ne contribue à l'historique que si les données des saisons/matchs ont déjà été importées dans la base PostgreSQL. La clé seule ne remplit pas automatiquement l'historique.
+- Forebet, Betmines et NHR ne sont pas intégrés dans ce fichier : aucune API officielle ou connexion stable n'était configurée dans le projet. Le code ne scrape pas leurs pages et ne prétend pas utiliser leurs pronostics.
+- ESPN et TheSportsDB servent surtout au calendrier/résultats; ils ne remplacent pas une source de cotes.
+- Si une source est indisponible ou fournit moins de 5 matchs terminés, elle est ignorée. Le moteur ne fabrique pas de statistiques.
+
+INSTALLATION PRUDENTE
+1. Télécharger et conserver une copie de sauvegarde du server.js actuel.
+2. Remplacer uniquement server.js par celui de cette archive.
+3. Ne pas remplacer index.html et ne pas modifier les autres fichiers.
+4. Déployer sur Render.
+5. Vérifier les logs : "Consensus calendrier", "Sources statistiques" et "Règlement multi-sources".
+6. La variable API_FOOTBALL_KEY peut être supprimée de Render après déploiement; le nouveau code ne la lit plus.
+
+VALIDATION EFFECTUÉE
+- Contrôle syntaxique Node.js : réussi (node --check).
+- Contrôle statique : aucun appel apiFootball() ni lecture de API_FOOTBALL_KEY.
+- Vérification de présence des connecteurs et de la règle quota 70 % : réussie.
+- Aucun test de connexion aux comptes/API Render n'a été effectué depuis cet environnement. Les quotas, clés et droits réels doivent être confirmés dans les logs après déploiement.
