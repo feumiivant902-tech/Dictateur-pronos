@@ -82,8 +82,6 @@ function isValidTodayFixture(value, now = Date.now()) {
   return Number.isFinite(kickoffTime) && doualaDateFor(normalized) === doualaDate() && kickoffTime > now;
 }
 const AUTO_DAILY_LIMIT = 5;
-// Après les 5 pronostics prioritaires, le moteur peut publier les candidats fiables à partir de 65 %.
-const AUTO_POST_QUOTA_MIN_PROBABILITY = 65;
 const AUTO_SCAN_LIMIT = 10;
 let autoEngineState = { enabled: false, running: false, lastRun: null, lastError: null, published: 0, queued: 0, analyzed: 0, dailyUsed: 0, dailyRemaining: AUTO_DAILY_LIMIT, source: 'multi-sources' };
 let autoEngineTimer = null;
@@ -1917,19 +1915,19 @@ async function runAutomaticPredictionEngine() {
       const modelProbability = Number(b.ownProbability);
       const bookmakerProbability = Number(b.oddsProbability);
       const dateValid = isValidTodayFixture(candidate.item.fixture.date);
-      const quotaEligible = quotaReachedAtStart ? probability >= AUTO_POST_QUOTA_MIN_PROBABILITY : dateValid;
+      const quotaEligible = quotaReachedAtStart ? probability >= 65 : dateValid;
       const reasons = [];
       if (!dateValid) reasons.push('date hors du jour admissible');
       if (!Number.isFinite(probability) || probability < 55) reasons.push('probabilité finale inférieure à 55 %');
-      if (quotaReachedAtStart && Number.isFinite(probability) && probability < AUTO_POST_QUOTA_MIN_PROBABILITY) reasons.push(`quota quotidien 5/5 : seuil exceptionnel de ${AUTO_POST_QUOTA_MIN_PROBABILITY} % non atteint`);
+      if (quotaReachedAtStart && Number.isFinite(probability) && probability < 65) reasons.push('quota quotidien 5/5 : seuil exceptionnel de 65 % non atteint');
       console.info(`[Moteur][Candidat] ${candidate.fixtureId} | ${candidate.item.teams.home.name} - ${candidate.item.teams.away.name} | marché=${b.label || b.market || 'indisponible'} | finale=${Number.isFinite(probability) ? probability.toFixed(1)+'%' : 'n.d.'} | modèle=${Number.isFinite(modelProbability) ? modelProbability.toFixed(1)+'%' : 'n.d.'} | bookmaker=${Number.isFinite(bookmakerProbability) ? bookmakerProbability.toFixed(1)+'%' : 'n.d.'} | cote=${Number.isFinite(Number(b.odds)) ? Number(b.odds).toFixed(2) : 'n.d.'} | avantage=${Number.isFinite(Number(b.edge)) ? Number(b.edge).toFixed(1)+' pts' : 'n.d.'} | espérance=${Number.isFinite(Number(b.expectedValue)) ? (Number(b.expectedValue)*100).toFixed(1)+'%' : 'n.d.'} | quota=${quotaReachedAtStart ? 'atteint' : 'places restantes '+usageAtStart.remaining} | décision=${dateValid && quotaEligible ? 'transmission Gemini' : 'écarté'}${reasons.length ? ' | motif='+reasons.join('; ') : ''}`);
     }
     const invalidDateCount = candidates.length - dateValidCandidates.length;
     if (invalidDateCount) console.info(`[Moteur][Diagnostic] ${invalidDateCount} candidat(s) écarté(s) pour date non admissible.`);
-    // Une fois le quota quotidien prioritaire atteint, la recherche continue :
+    // Une fois le quota quotidien normal atteint, on continue la recherche :
     // seuls les matchs dont la probabilité statistique atteint 65 % sont éligibles.
     const quotaEligibleCandidates = quotaReachedAtStart
-      ? dateValidCandidates.filter(c => Number(c.best.probability) >= AUTO_POST_QUOTA_MIN_PROBABILITY)
+      ? dateValidCandidates.filter(c => Number(c.best.probability) >= 65)
       : dateValidCandidates.slice(0, usageAtStart.remaining);
     if (!quotaReachedAtStart && dateValidCandidates.length > quotaEligibleCandidates.length) {
       console.info(`[Moteur][Diagnostic] ${dateValidCandidates.length - quotaEligibleCandidates.length} candidat(s) non transmis : nombre de places restantes limité à ${usageAtStart.remaining}.`);
@@ -1941,7 +1939,11 @@ async function runAutomaticPredictionEngine() {
         ? '[Moteur][Diagnostic] Gemini non appelé : aucun candidat n’atteint 65 % alors que le quota quotidien est déjà à 5/5.'
         : '[Moteur][Diagnostic] Gemini non appelé : aucun candidat ne reste admissible après les filtres de date et de quota.');
     }
-    const aiRejected = reviewBatch.length ? await reviewStandardPredictionCandidatesWithGemini(reviewBatch) : [];
+    let aiRejected = [];
+    if (reviewBatch.length) {
+      try { aiRejected = await reviewStandardPredictionCandidatesWithGemini(reviewBatch); }
+      catch (aiError) { console.error(`[Moteur][Sécurité] Contrôle Gemini indisponible ou invalide : aucun candidat ne sera publié. ${aiError.message}`); throw aiError; }
+    }
     console.info(`[Moteur] Contrôle Gemini terminé : ${aiRejected.length} refus ; ${reviewBatch.length - aiRejected.length} candidat(s) approuvé(s).`);
     const rejectedIds = new Set(aiRejected.map(x => String(x.fixture_id)));
     for (const rejected of aiRejected) {
@@ -1959,8 +1961,8 @@ async function runAutomaticPredictionEngine() {
         await client.query('SELECT pg_advisory_xact_lock(58492023)');
         const currentUsage = await getAutoDailyUsage(client);
         const { item, fixtureId, best, analysis } = candidate;
-        // Après les 5 prioritaires, autoriser uniquement les estimations >= 65 %.
-        if (!currentUsage.remaining && Number(best.probability) < AUTO_POST_QUOTA_MIN_PROBABILITY) {
+        // Après 5/5, seuls les candidats à 65 % ou plus bénéficient de la dérogation.
+        if (!currentUsage.remaining && Number(best.probability) < 65) {
           await client.query('ROLLBACK');
           continue;
         }
@@ -1995,7 +1997,7 @@ async function runAutomaticPredictionEngine() {
     autoEngineState.lastRun = new Date().toISOString();
     autoEngineState.published = published; autoEngineState.queued = queued; autoEngineState.analyzed = analyzed;
     autoEngineState.lastMessage = quotaReachedAtStart
-      ? `${finalUsage.used}/${AUTO_DAILY_LIMIT} quota prioritaire atteint ; recherche poursuivie, ${published} pronostic(s) supplémentaire(s) publié(s) avec une probabilité d'au moins 65 %.`
+      ? `${finalUsage.used}/${AUTO_DAILY_LIMIT} quota normal atteint ; recherche poursuivie, ${published} pronostic(s) exceptionnel(s) publié(s) avec une probabilité d'au moins 65 %.`
       : `${finalUsage.used}/${AUTO_DAILY_LIMIT} pronostics utilisés aujourd’hui.`;
     return { ok:true, analyzed, published, queued, totalUpcoming:upcoming.length, dailyUsed:finalUsage.used, dailyRemaining:finalUsage.remaining };
   } catch (error) {
@@ -2333,14 +2335,25 @@ CANDIDATS : ${JSON.stringify(dossier)}` }]
     throw new Error('Contrôle IA de la montante impossible : format de réponse invalide.');
   }
   const validIds = new Set(candidates.map(c => String(c.fixture_id)));
-  const rejectedIds = new Set(parsed.rejected.filter(x => x && validIds.has(String(x.fixture_id))).map(x => String(x.fixture_id)));
-  const approvedIds = new Set(parsed.approved_fixture_ids.map(String).filter(id => validIds.has(id)));
+  const rejectedIds = new Set();
+  for (const item of parsed.rejected) {
+    const id = String(item?.fixture_id ?? '');
+    if (!validIds.has(id) || rejectedIds.has(id)) throw new Error('Contrôle IA invalide : identifiant rejeté inconnu ou dupliqué. Aucun pari ne sera publié.');
+    rejectedIds.add(id);
+  }
+  const approvedIds = new Set();
+  for (const value of parsed.approved_fixture_ids) {
+    const id = String(value);
+    if (!validIds.has(id) || approvedIds.has(id) || rejectedIds.has(id)) throw new Error('Contrôle IA invalide : identifiant approuvé inconnu, dupliqué ou déjà rejeté. Aucun pari ne sera publié.');
+    approvedIds.add(id);
+  }
   for (const id of validIds) {
     if (!rejectedIds.has(id) && !approvedIds.has(id)) throw new Error('Contrôle IA incomplet : un ou plusieurs candidats n’ont pas été évalués. Aucun pari ne sera publié.');
   }
-  return parsed.rejected
-    .filter(x => x && validIds.has(String(x.fixture_id)))
-    .map(x => ({ fixture_id: String(x.fixture_id), reason: String(x.reason || 'Risque signalé par le contrôle IA').slice(0, 240) }));
+  return [...rejectedIds].map(id => {
+    const item = parsed.rejected.find(x => String(x.fixture_id) === id);
+    return { fixture_id: id, reason: String(item?.reason || 'Risque signalé par le contrôle IA').slice(0, 240) };
+  });
 }
 
 async function getMontanteAutomationState() {
@@ -2418,7 +2431,8 @@ async function runAutomaticMontanteEngine() {
       let aiRejected = [];
       if (candidates.length) {
         console.info(`[Montante] Contrôle Gemini lancé pour ${candidates.length} candidat(s).`);
-        aiRejected = await reviewMontanteCandidatesWithGemini(candidates);
+        try { aiRejected = await reviewMontanteCandidatesWithGemini(candidates); }
+        catch (aiError) { console.error(`[Montante][Sécurité] Contrôle Gemini indisponible ou invalide : aucune montante ne sera publiée. ${aiError.message}`); throw aiError; }
         console.info(`[Montante] Contrôle Gemini terminé : ${aiRejected.length} rejet(s).`);
         const rejectedIds = new Set(aiRejected.map(x => x.fixture_id));
         for (const rejected of aiRejected) console.warn(`[Montante] Candidat écarté par Gemini ${rejected.fixture_id}: ${rejected.reason}`);

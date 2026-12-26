@@ -1,4 +1,4 @@
-DICTATEUR PRONOS — CORRECTIF HISTORIQUES ET SUIVI DU MOTEUR
+DICTATEUR PRONOS — CORRECTIF SEUIL 65 %, MONTANTE INDÉPENDANTE ET CONTRÔLE GEMINI
 
 Contenu : server.js
 
@@ -6,26 +6,19 @@ Installation :
 1. Remplacer uniquement le fichier server.js du projet par celui de cette archive.
 2. Ne supprimer et ne modifier aucune variable d'environnement Render.
 3. Envoyer le changement sur GitHub puis attendre que Render passe à Live.
-4. Dans Render > Logs, vérifier les nouvelles traces [Moteur][Candidat], [Moteur][Diagnostic],
-   [Moteur] Analyse statistique terminée, [Moteur] Contrôle Gemini terminé et
-   [Moteur] Fin de boucle de publication.
+4. Dans Render > Logs, vérifier les traces [Moteur][Candidat], [Moteur][Sécurité],
+   [Montante][Sécurité], [Montante] et les lignes de fin de boucle.
 
-Correctifs ciblés :
-- recherche effective des identifiants Sportmonks par nom via l'API v3 teams/search ;
-- correspondance exacte prioritaire et correspondance partielle uniquement si unique ;
-- cache positif/négatif des recherches Sportmonks pendant 12 heures ;
-- délais maximaux par fournisseur historique pour éviter qu'un appel bloque le cycle ;
-- suspension globale de TheSportsDB pendant 15 minutes après HTTP 429 ;
-- traces de fin d'analyse, contrôle Gemini et publication.
+Correctifs :
+- Le quota des pronostics ordinaires reste fixé à 5 par jour avec le seuil normal de 55 %.
+- Après 5/5, un pronostic ordinaire peut encore être transmis à Gemini puis publié
+  uniquement si sa probabilité finale atteint au moins 65 % et s'il respecte les
+  autres critères existants.
+- La montante VIP utilise son moteur séparé, ses propres critères et son propre
+  contrôle Gemini ; elle n'est pas bloquée par le quota quotidien des pronostics ordinaires.
+- Le contrôle Gemini est strictement bloquant : erreur réseau, réponse JSON invalide,
+  identifiant manquant/inconnu/dupliqué ou décision incomplète = aucune publication.
+- Les règles de date de la montante et le minimum de cinq matchs terminés par équipe
+  sont conservés. API-Football n'est pas utilisé.
 
-Règles de publication : les 5 premiers pronostics du jour gardent le seuil normal de 55 %.
-Une fois ces 5 places prioritaires utilisées, le moteur continue et peut publier d'autres
-pronostics à partir de 65 %, après validation Gemini. La Montante VIP dispose de son
-moteur distinct et n'est pas bloquée par le quota des pronostics classiques.
-Le minimum de 5 matchs terminés par équipe, la cote minimale, la pondération statistique,
-les filtres de date et les contrôles de risque sont conservés. Aucune transaction d'écriture
-n'est rejouée automatiquement.
-
-Validation effectuée : node --check server.js et intégrité de l'archive ZIP.
-Limite : les identifiants Render, la clé Sportmonks et la base distante ne sont pas
-accessibles ici ; la résolution effective dépend des équipes couvertes par l'abonnement.
+Remplacement ciblé : server.js uniquement. Aucune variable Render à modifier.
