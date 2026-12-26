@@ -1,0 +1,13 @@
+DICTATEUR PRONOS — AJOUT DES COMBINÉS MANUELS
+
+Fichiers à remplacer dans le projet Render :
+- index.html
+- server.js
+
+La fonctionnalité ajoute une rubrique « Combinés » sur le site et un module « Gérer les combinés manuels » dans l’administration.
+L’administrateur colle le ticket complet et saisit uniquement la cote totale. Il choisit ensuite l’accès : gratuit, VIP (abonnement actif) ou payant (crédits).
+L’administrateur peut modifier ou supprimer un combiné et régler son résultat : en attente, validé ou perdu.
+
+La base PostgreSQL crée automatiquement les nouvelles tables au démarrage. Aucune variable d’environnement supplémentaire n’est nécessaire.
+
+Déploiement : remplace les deux fichiers dans ton projet Render, puis déclenche un nouveau déploiement. Ne modifie pas les autres fichiers.
