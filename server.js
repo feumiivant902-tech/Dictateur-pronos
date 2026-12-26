@@ -666,18 +666,31 @@ async function getSportScoreTeamForm(teamName) {
 // TheSportsDB peut aussi fournir un historique de résultats par équipe.
 // Le cache évite de répéter les recherches et respecte les limites de la clé gratuite.
 const theSportsDbTeamCache = new Map();
+let theSportsDbQueue = Promise.resolve();
+let theSportsDbLastCallAt = 0;
+const THESPORTSDB_MIN_GAP_MS = 1800;
 async function theSportsDbJson(pathname, ttlMs = 12 * 60 * 60 * 1000) {
   const cacheKey = `history:${pathname}`;
   const cached = theSportsDbTeamCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.data;
-  const response = await fetch(`https://www.thesportsdb.com/api/v1/json/123/${pathname}`, {
-    headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0' },
-    signal: AbortSignal.timeout(12000)
-  });
-  if (!response.ok) throw new Error(`TheSportsDB historique HTTP ${response.status}`);
-  const data = await response.json();
-  theSportsDbTeamCache.set(cacheKey, { data, expiresAt: Date.now() + ttlMs });
-  return data;
+  const task = async () => {
+    const secondCheck = theSportsDbTeamCache.get(cacheKey);
+    if (secondCheck && secondCheck.expiresAt > Date.now()) return secondCheck.data;
+    const pause = Math.max(0, THESPORTSDB_MIN_GAP_MS - (Date.now() - theSportsDbLastCallAt));
+    if (pause) await wait(pause);
+    theSportsDbLastCallAt = Date.now();
+    const response = await fetch(`https://www.thesportsdb.com/api/v1/json/123/${pathname}`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0' },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) throw new Error(`TheSportsDB historique HTTP ${response.status}`);
+    const data = await response.json();
+    theSportsDbTeamCache.set(cacheKey, { data, expiresAt: Date.now() + ttlMs });
+    return data;
+  };
+  const pending = theSportsDbQueue.then(task, task);
+  theSportsDbQueue = pending.catch(() => {});
+  return pending;
 }
 function normalizeTheSportsDbPastEvent(event) {
   const homeId = event?.idHomeTeam || event?.id_home_team || event?.homeTeam?.id;
@@ -784,6 +797,10 @@ async function getCollectiveTodayFixtures() {
   providers.push(['TheSportsDB', getTheSportsDbTodayFixtures]);
   const results = await Promise.allSettled(providers.map(([, load]) => load()));
   const merged = new Map();
+  // Index global des identifiants d'équipe : une équipe peut être trouvée par
+  // Sportmonks ou Football-Data même si ces fournisseurs n'ont pas le même
+  // match dans leur calendrier du jour que la source qui a fourni la rencontre.
+  const teamSourceIndex = new Map();
   results.forEach((result, index) => {
     const [source] = providers[index];
     if (result.status !== 'fulfilled') {
@@ -794,9 +811,15 @@ async function getCollectiveTodayFixtures() {
     console.info(`[Moteur] ${source} : ${rows.length} rencontre(s) reçue(s).`);
     for (const row of rows) {
       const key = collectiveFixtureKey(row);
-      if (!key) continue;
       const homeId = row.teams?.home?.id;
       const awayId = row.teams?.away?.id;
+      for (const [name, id] of [[row.teams?.home?.name, homeId], [row.teams?.away?.name, awayId]]) {
+        const normalizedName = normalizeOddsText(name || '');
+        if (!normalizedName || !id) continue;
+        if (!teamSourceIndex.has(normalizedName)) teamSourceIndex.set(normalizedName, {});
+        teamSourceIndex.get(normalizedName)[source] = id;
+      }
+      if (!key) continue;
       const existing = merged.get(key);
       if (!existing) {
         merged.set(key, { ...row, _sources: [source], _teamSourceIds: {
@@ -815,8 +838,15 @@ async function getCollectiveTodayFixtures() {
       }
     }
   });
-  const fixtures = [...merged.values()].sort((a,b) => new Date(a.fixture.date)-new Date(b.fixture.date));
-  console.info(`[Moteur] Consensus calendrier : ${fixtures.length} rencontre(s) uniques issues de ${providers.length} source(s).`);
+  const fixtures = [...merged.values()];
+  for (const fixture of fixtures) {
+    const homeKey = normalizeOddsText(fixture.teams?.home?.name || '');
+    const awayKey = normalizeOddsText(fixture.teams?.away?.name || '');
+    if (homeKey && teamSourceIndex.has(homeKey)) Object.assign(fixture._teamSourceIds.home, teamSourceIndex.get(homeKey));
+    if (awayKey && teamSourceIndex.has(awayKey)) Object.assign(fixture._teamSourceIds.away, teamSourceIndex.get(awayKey));
+  }
+  fixtures.sort((a,b) => new Date(a.fixture.date)-new Date(b.fixture.date));
+  console.info(`[Moteur] Consensus calendrier : ${fixtures.length} rencontre(s) uniques issues de ${providers.length} source(s) ; index d'identifiants d'équipes multi-sources constitué.`);
   return fixtures;
 }
 
@@ -1645,7 +1675,8 @@ async function runAutomaticPredictionEngine() {
       } catch (formError) {
         console.warn(`Forme indisponible pour fixture ${fixtureId}:`, formError.message);
       }
-      console.info(`[Moteur] Forme ${fixtureId} : ${item.teams.home.name}=${homeForm?.played || 0}/5 ; ${item.teams.away.name}=${awayForm?.played || 0}/5.`);
+      console.info(`[Moteur] Identifiants historiques ${fixtureId} : domicile=[${Object.keys(item._teamSourceIds?.home || {}).join(', ') || 'aucun'}] ; extérieur=[${Object.keys(item._teamSourceIds?.away || {}).join(', ') || 'aucun'}].`);
+      console.info(`[Moteur] Forme ${fixtureId} : ${item.teams.home.name}=${homeForm?.played || 0}/5 (${homeForm?.source || 'aucune source'}) ; ${item.teams.away.name}=${awayForm?.played || 0}/5 (${awayForm?.source || 'aucune source'}).`);
       let rawMarkets = buildMarketCandidates(homeForm, awayForm, item.teams.home.name, item.teams.away.name);
       if (!rawMarkets.length) {
         await markAutoFixtureScanned(fixtureId, 'insufficient_stats');

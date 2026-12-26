@@ -7,10 +7,12 @@ CONTENU
 CHANGEMENTS
 1. Les calendriers Sportmonks, Football-Data.org, OpenLigaDB, SportScore, ESPN et TheSportsDB sont interrogés en parallèle lorsqu'ils sont activés/disponibles.
 2. Les rencontres communes sont dédupliquées et leurs sources/identifiants d'équipe sont conservés.
-3. Les historiques Sportmonks, Football-Data.org, OpenLigaDB, SportScore, TheSportsDB et les données FootyStats déjà importées sont confrontés. Les indicateurs disponibles sont pondérés; les divergences sont signalées.
-4. The Odds API reste la source de cotes branchée. Gemini conserve son rôle de contrôle, sans inventer ni modifier les données calculées.
+3. Les identifiants d’équipes Sportmonks et Football-Data.org sont désormais récupérés dans l’ensemble des calendriers du jour, même si le match analysé vient d’ESPN ou d’une autre source. Cela permet de demander l’historique de l’équipe au bon fournisseur.
+4. Les historiques Sportmonks, Football-Data.org, OpenLigaDB, SportScore, TheSportsDB et les données FootyStats déjà importées sont confrontés. Les indicateurs disponibles sont pondérés; les divergences sont signalées.
+5. Les appels TheSportsDB sont mis en file et espacés pour réduire les réponses HTTP 429.
+6. The Odds API reste la source de cotes branchée. Gemini conserve son rôle de contrôle, sans inventer ni modifier les données calculées.
 5. La montante et l'analyse des coupons utilisent le calendrier collectif.
-6. Les résultats automatiques sont recherchés via les identifiants Sportmonks, Football-Data.org, OpenLigaDB, TheSportsDB et ESPN lorsque ces fournisseurs le permettent.
+8. Les résultats automatiques sont recherchés via les identifiants Sportmonks, Football-Data.org, OpenLigaDB, TheSportsDB et ESPN lorsque ces fournisseurs le permettent.
 7. API-Football n'est plus appelée par le code.
 8. Le quota normal de 5 pronostics et l'exception à partir de 70 % sont conservés.
 
@@ -41,5 +43,6 @@ INSTALLATION PRUDENTE
 VALIDATION EFFECTUÉE
 - Contrôle syntaxique Node.js : réussi (node --check).
 - Contrôle statique : aucun appel apiFootball() ni lecture de API_FOOTBALL_KEY.
+- Amélioration de l’indexation croisée des identifiants d’équipes et limitation des appels TheSportsDB.
 - Vérification de présence des connecteurs et de la règle quota 70 % : réussie.
 - Aucun test de connexion aux comptes/API Render n'a été effectué depuis cet environnement. Les quotas, clés et droits réels doivent être confirmés dans les logs après déploiement.
