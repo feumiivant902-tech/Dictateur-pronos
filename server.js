@@ -439,10 +439,11 @@ function probabilityNumber(value) {
   return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
 }
 function summarizeRecentForm(rows, teamId) {
-  const games = (rows || [])
-    .filter(x => ['FT','AET','PEN'].includes(x.fixture?.status?.short))
-    .sort((a, b) => new Date(b.fixture?.date || 0) - new Date(a.fixture?.date || 0))
-    .slice(0, 5);
+  const allFinishedGames = (rows || [])
+    .filter(x => ['FT','AET','PEN'].includes(String(x.fixture?.status?.short || '').toUpperCase()))
+    .filter(x => Number.isFinite(Number(x.goals?.home)) && Number.isFinite(Number(x.goals?.away)) && x.fixture?.date && Number.isFinite(new Date(x.fixture.date).getTime()))
+    .sort((a, b) => new Date(b.fixture.date) - new Date(a.fixture.date));
+  const games = allFinishedGames.slice(0, 5);
   let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0;
   let cleanSheets = 0, failedToScore = 0, over15 = 0, over25 = 0, over35 = 0, bothScored = 0;
   const venue = {
@@ -486,6 +487,7 @@ function summarizeRecentForm(rows, teamId) {
   }
   return {
     played:n, wins, draws, losses, sequence, goalsFor, goalsAgainst,
+    _games: allFinishedGames,
     latestMatchDate: matchDates.length ? new Date(Math.max(...matchDates.map(d => d.getTime()))).toISOString() : null,
     daysSinceLastMatch: matchDates.length ? Math.max(0, Math.floor((Date.now() - Math.max(...matchDates.map(d => d.getTime()))) / 86400000)) : null,
     scoringConsistency: n ? +((goalsByMatch.filter(g => g > 0).length / n) * 100).toFixed(1) : null,
@@ -556,7 +558,7 @@ async function getOpenLigaTeamForm(teamName) {
   const raw = await openLigaGet(path);
   const normalized = (Array.isArray(raw) ? raw : []).map(normalizeOpenLigaMatch).filter(Boolean);
   const form = summarizeRecentForm(normalized, teamName);
-  return form.played >= 5 ? { ...form, source: 'OpenLigaDB' } : null;
+  return form.played > 0 ? { ...form, source: 'OpenLigaDB' } : null;
 }
 async function getOpenLigaTodayFixtures() {
   if (process.env.OPENLIGADB_ENABLED !== 'true') return [];
@@ -661,7 +663,7 @@ async function getSportScoreTeamForm(teamName) {
   const raw = Array.isArray(payload) ? payload : (payload.matches || payload.fixtures || payload.data?.matches || payload.data?.fixtures || payload.data || []);
   const rows = (Array.isArray(raw) ? raw : []).map(normalizeSportScoreMatch).filter(Boolean);
   const form = summarizeRecentForm(rows, teamName);
-  return form.played >= 5 ? { ...form, source: 'SportScore' } : null;
+  return form.played > 0 ? { ...form, source: 'SportScore' } : null;
 }
 // TheSportsDB peut aussi fournir un historique de résultats par équipe.
 // Le cache évite de répéter les recherches et respecte les limites de la clé gratuite.
@@ -730,7 +732,7 @@ async function getTheSportsDbTeamForm(teamName) {
   const rows = events.map(normalizeTheSportsDbPastEvent).filter(Boolean);
   const form = summarizeRecentForm(rows, String(team.idTeam));
   console.info(`[TheSportsDB] Historique ${teamName} : ${form.played}/5 résultat(s) terminé(s) exploitables.`);
-  return form.played >= 5 ? { ...form, source: 'TheSportsDB' } : null;
+  return form.played > 0 ? { ...form, source: 'TheSportsDB' } : null;
 }
 
 // Historique Sportmonks : les rencontres sont récupérées directement par identifiant d'équipe.
@@ -775,15 +777,23 @@ async function getSportmonksTeamForm(teamId, teamName) {
     };
   }).filter(Boolean);
   const form = summarizeRecentForm(rows, `sportmonks-team:${rawTeamId}`);
-  const result = form.played >= 5 ? { ...form, source: 'Sportmonks' } : null;
+  const result = form.played > 0 ? { ...form, source: 'Sportmonks' } : null;
   sportmonksTeamFormCache.set(cacheKey, { data: result, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
   console.info(`[Sportmonks] Historique ${teamName || rawTeamId} : ${form.played}/5 résultat(s) terminé(s) exploitables.`);
   return result;
 }
 
+// Normalisation commune des noms de clubs pour éviter les doublons dus aux
+// suffixes de présentation (FC, AFC, CF, SC, Club) entre fournisseurs.
+function normalizeClubName(value) {
+  return normalizeOddsText(value)
+    .replace(/\b(?:fc|afc|cf|sc|club)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 function collectiveFixtureKey(row) {
-  const home = normalizeOddsText(row?.teams?.home?.name || '');
-  const away = normalizeOddsText(row?.teams?.away?.name || '');
+  const home = normalizeClubName(row?.teams?.home?.name || '');
+  const away = normalizeClubName(row?.teams?.away?.name || '');
   const day = doualaDateFor(row?.fixture?.date);
   return home && away && day ? `${home}|${away}|${day}` : null;
 }
@@ -814,7 +824,7 @@ async function getCollectiveTodayFixtures() {
       const homeId = row.teams?.home?.id;
       const awayId = row.teams?.away?.id;
       for (const [name, id] of [[row.teams?.home?.name, homeId], [row.teams?.away?.name, awayId]]) {
-        const normalizedName = normalizeOddsText(name || '');
+        const normalizedName = normalizeClubName(name || '');
         if (!normalizedName || !id) continue;
         if (!teamSourceIndex.has(normalizedName)) teamSourceIndex.set(normalizedName, {});
         teamSourceIndex.get(normalizedName)[source] = id;
@@ -840,8 +850,8 @@ async function getCollectiveTodayFixtures() {
   });
   const fixtures = [...merged.values()];
   for (const fixture of fixtures) {
-    const homeKey = normalizeOddsText(fixture.teams?.home?.name || '');
-    const awayKey = normalizeOddsText(fixture.teams?.away?.name || '');
+    const homeKey = normalizeClubName(fixture.teams?.home?.name || '');
+    const awayKey = normalizeClubName(fixture.teams?.away?.name || '');
     if (homeKey && teamSourceIndex.has(homeKey)) Object.assign(fixture._teamSourceIds.home, teamSourceIndex.get(homeKey));
     if (awayKey && teamSourceIndex.has(awayKey)) Object.assign(fixture._teamSourceIds.away, teamSourceIndex.get(awayKey));
   }
@@ -882,7 +892,7 @@ async function getFootyStatsTeamForm(teamName) {
   }
   const form = summarizeRecentForm(rows, teamName);
   console.info(`[FootyStats] Historique importé ${teamName} : ${form.played}/5 résultat(s) terminés exploitables.`);
-  return form.played >= 5 ? { ...form, source:'FootyStats' } : null;
+  return form.played > 0 ? { ...form, source:'FootyStats' } : null;
 }
 
 async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
@@ -897,43 +907,87 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   attempts.push(getTheSportsDbTeamForm(teamName));
   attempts.push(getFootyStatsTeamForm(teamName));
   const settled = await Promise.allSettled(attempts);
-  const forms = settled.filter(x => x.status === 'fulfilled' && x.value && x.value.played >= 5).map(x => x.value);
+  const forms = settled.filter(x => x.status === 'fulfilled' && x.value && Array.isArray(x.value._games) && x.value._games.length).map(x => x.value);
   for (const failure of settled.filter(x => x.status === 'rejected')) {
     console.warn(`Source statistique indisponible pour ${teamName || teamId}:`, failure.reason?.message || failure.reason);
   }
-  if (!forms.length) return null;
-
-  // Consensus pondéré : les sources sont confrontées, sans compter deux fois les scores bruts.
-  const weights = { 'Sportmonks': 1.25, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
-  const weighted = key => {
-    const valid = forms.filter(f => Number.isFinite(Number(f[key])));
-    if (!valid.length) return null;
-    const total = valid.reduce((sum, f) => sum + (weights[f.source] || 0.75), 0);
-    return valid.reduce((sum, f) => sum + Number(f[key]) * (weights[f.source] || 0.75), 0) / total;
-  };
-  const ranked = forms.map(form => {
-    const freshness = form.daysSinceLastMatch == null ? 0 : Math.max(0, 1 - form.daysSinceLastMatch / 45);
-    const sample = Math.min(1, form.played / 10);
-    const score = sample * 0.45 + freshness * 0.25 + (weights[form.source] || 0.75) * 0.10 + 0.20;
-    return { form, score };
-  }).sort((a,b) => b.score-a.score);
-  const base = ranked[0].form;
-  const disagreements = forms.filter(other => other !== base &&
-    (Math.abs(other.avgFor - base.avgFor) > 0.75 || Math.abs(other.avgAgainst - base.avgAgainst) > 0.75));
-  const result = { ...base };
-  for (const key of ['avgFor','avgAgainst','pointsPerGame','scoringConsistency','cleanSheetRate','bothScoredRate','over15Rate','over25Rate','over35Rate']) {
-    const value = weighted(key);
-    if (value !== null) result[key] = Number(value.toFixed(3));
+  if (!forms.length) {
+    console.warn(`[Moteur] Aucun historique exploitable pour ${teamName || teamId} après consultation des sources.`);
+    return null;
   }
-  result.goalsFor = Number((result.avgFor * base.played).toFixed(2));
-  result.goalsAgainst = Number((result.avgAgainst * base.played).toFixed(2));
-  result.source = 'Consensus multi-sources';
-  result.sourcesCompared = forms.map(x => x.source);
-  result.sourceCount = forms.length;
-  result.sourceDisagreement = disagreements.length > 0;
-  result.comparisonNote = forms.length > 1
-    ? `${forms.length} sources confrontées; indicateurs moyens pondérés. ${disagreements.length ? `Divergence notable avec ${disagreements.length} source(s), prudence renforcée.` : 'Données globalement cohérentes.'}`
-    : `Une seule source exploitable : ${base.source}.`;
+
+  // Fusionner les historiques partiels : les identifiants propres à chaque API sont
+  // remplacés par un identifiant canonique fondé sur le nom exact de l'équipe.
+  const normalizeTeam = normalizeClubName;
+  const wanted = normalizeTeam(teamName);
+  const knownTeamIds = new Set([teamId, ...Object.values(sourceIds || {})].filter(Boolean).map(String));
+  const candidates = [];
+  for (const form of forms) {
+    for (const game of form._games) {
+      const homeName = game.teams?.home?.name;
+      const awayName = game.teams?.away?.name;
+      const homeNorm = normalizeTeam(homeName), awayNorm = normalizeTeam(awayName);
+      const homeIsTarget = homeNorm === wanted || knownTeamIds.has(String(game.teams?.home?.id));
+      const awayIsTarget = awayNorm === wanted || knownTeamIds.has(String(game.teams?.away?.id));
+      if (!homeIsTarget && !awayIsTarget) continue;
+      const date = new Date(game.fixture.date);
+      if (!Number.isFinite(date.getTime())) continue;
+      candidates.push({
+        ...game,
+        fixture: { ...game.fixture, date: date.toISOString() },
+        teams: {
+          home: { ...game.teams.home, id: homeIsTarget ? '__target_team__' : homeNorm },
+          away: { ...game.teams.away, id: awayIsTarget ? '__target_team__' : awayNorm }
+        },
+        _provider: form.source
+      });
+    }
+  }
+  // Regrouper les copies du même match (équipes identiques, coup d'envoi à ±6 h).
+  candidates.sort((a,b) => new Date(b.fixture.date) - new Date(a.fixture.date));
+  const merged = [];
+  for (const game of candidates) {
+    const keyHome = normalizeTeam(game.teams.home.name), keyAway = normalizeTeam(game.teams.away.name);
+    const time = new Date(game.fixture.date).getTime();
+    const existing = merged.find(item =>
+      normalizeTeam(item.teams.home.name) === keyHome &&
+      normalizeTeam(item.teams.away.name) === keyAway &&
+      Math.abs(new Date(item.fixture.date).getTime() - time) <= 6 * 60 * 60 * 1000
+    );
+    if (!existing) {
+      merged.push({ ...game, _providers: [game._provider] });
+      continue;
+    }
+    const sameScore = Number(existing.goals.home) === Number(game.goals.home) && Number(existing.goals.away) === Number(game.goals.away);
+    if (!sameScore) {
+      existing._conflict = true;
+      existing._conflictingProviders = [...new Set([...(existing._conflictingProviders || existing._providers), game._provider])];
+    } else {
+      existing._providers = [...new Set([...existing._providers, game._provider])];
+    }
+  }
+  const conflicted = merged.filter(x => x._conflict).length;
+  const verifiedRows = merged.filter(x => !x._conflict);
+  const contributingProviders = [...new Set(verifiedRows.flatMap(x => x._providers || [x._provider]).filter(Boolean))];
+  const verified = verifiedRows.map(({_provider,_providers,_conflict,_conflictingProviders,...game}) => game);
+  const combined = summarizeRecentForm(verified, '__target_team__');
+  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${forms.length} source(s), ${conflicted} conflit(s) écarté(s).`);
+  if (combined.played < 5) {
+    console.warn(`[Moteur] ${teamName} écartée : seulement ${combined.played}/5 matchs distincts vérifiables après fusion multi-source.`);
+    return null;
+  }
+
+  // Pondération de la fiabilité des sources ayant confirmé les résultats retenus.
+  const weights = { 'Sportmonks': 1.25, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
+  const sourcesCompared = contributingProviders;
+  const sourceCount = sourcesCompared.length;
+  const sourceLabel = sourceCount >= 2 ? 'Consensus multi-sources' : (sourcesCompared[0] || 'Source unique');
+  const result = { ...combined, source: sourceLabel, sourcesCompared, sourceCount };
+  result.comparisonNote = sourceCount >= 2
+    ? `${sourceCount} sources ont contribué aux résultats vérifiés ; historiques fusionnés après dédoublonnage ; ${conflicted} conflit(s) de score écarté(s).`
+    : `Historique fourni par une seule source (${sourceLabel}) ; aucune validation croisée indépendante ; ${conflicted} conflit(s) de score écarté(s).`;
+  result.sourceDisagreement = conflicted > 0;
+  result._games = undefined;
   return result;
 }
 
@@ -1563,7 +1617,7 @@ async function getFootballDataTeamForm(teamId) {
   const rows = (Array.isArray(payload?.matches) ? payload.matches : []).map(normalizeFootballDataMatch).filter(Boolean);
   const form = summarizeRecentForm(rows, `football-data-team:${rawId}`);
   console.info(`[Football-Data.org] Historique équipe ${rawId} : ${form.played}/5 résultat(s) terminé(s) exploitables.`);
-  return form.played >= 5 ? { ...form, source:'Football-Data.org' } : null;
+  return form.played > 0 ? { ...form, source:'Football-Data.org' } : null;
 }
 
 // Sportmonks API v3 : source complémentaire de calendrier.
