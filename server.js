@@ -1229,40 +1229,40 @@ function bookmakerFairProbability(market, bet) {
 }
 function attachOddsAndFilterMarkets(markets, oddsRows) {
   const choices = [];
-  for (const market of markets) {
+  for (const market of markets || []) {
     let best = null;
+    // Évaluer chaque bookmaker séparément : choisir d'abord la cote la plus haute
+    // pouvait masquer un autre bookmaker offrant un meilleur avantage statistique.
     for (const row of (oddsRows || [])) {
       for (const bookmaker of (row.bookmakers || [])) {
         for (const bet of (bookmaker.bets || [])) {
-          for (const option of (bet.values || [])) {
-            if (!oddsMarketMatch(market.market, bet.name, option.value)) continue;
-            const odd = Number(String(option.odd || '').replace(',', '.'));
-            const fairProbability = bookmakerFairProbability(market.market, bet);
-            if (Number.isFinite(odd) && odd > 1 && fairProbability !== null &&
-                (!best || odd > best.odds)) {
-              best = { odds: odd, bookmaker: bookmaker.name || 'Bookmaker non précisé',
-                oddsSource: row.source || 'Bookmaker', oddsProbability: fairProbability };
-            }
+          const selected = (bet.values || []).find(option => oddsMarketMatch(market.market, bet.name, option.value));
+          if (!selected) continue;
+          const odd = Number(String(selected.odd || '').replace(',', '.'));
+          const fairProbability = bookmakerFairProbability(market.market, bet);
+          if (!Number.isFinite(odd) || odd < 1.20 || fairProbability === null) continue;
+
+          const finalProbability = 0.80 * Number(market.ownProbability) + 0.20 * fairProbability;
+          const probability = Number(Math.max(0, Math.min(100, finalProbability)).toFixed(1));
+          const edge = Number((probability - fairProbability).toFixed(2));
+          const expectedValue = Number(((probability / 100) * odd - 1).toFixed(4));
+          // Les critères de prudence restent inchangés : avantage >= 1,5 point
+          // et espérance positive. On compare ensuite les options admissibles.
+          if (edge < 1.5 || expectedValue <= 0) continue;
+          const candidate = {
+            ...market, odds: Number(odd.toFixed(2)), bookmaker: bookmaker.name || 'Bookmaker non précisé',
+            oddsSource: row.source || 'Bookmaker', oddsProbability: Number(fairProbability.toFixed(2)),
+            ownWeight: 80, oddsWeight: 20, edge, expectedValue, probability, eligible: true
+          };
+          if (!best || candidate.edge > best.edge ||
+              (candidate.edge === best.edge && candidate.expectedValue > best.expectedValue) ||
+              (candidate.edge === best.edge && candidate.expectedValue === best.expectedValue && candidate.odds > best.odds)) {
+            best = candidate;
           }
         }
       }
     }
-    // Sans cote réelle et probabilité implicite calculable, aucun pourcentage final n'est publié.
-    if (best && best.odds >= 1.20) {
-      const finalProbability = 0.80 * Number(market.ownProbability) + 0.20 * best.oddsProbability;
-      const probability = Number(Math.max(0, Math.min(100, finalProbability)).toFixed(1));
-      const edge = Number((probability - best.oddsProbability).toFixed(2));
-      const expectedValue = Number(((probability / 100) * best.odds - 1).toFixed(4));
-      // On écarte les marchés dont le modèle n'apporte pas d'avantage mesurable
-      // sur la probabilité bookmaker, même si leur probabilité brute est élevée.
-      if (edge < 1.5 || expectedValue <= 0) continue;
-      choices.push({
-        ...market, odds: Number(best.odds.toFixed(2)), bookmaker: best.bookmaker,
-        oddsSource: best.oddsSource, oddsProbability: Number(best.oddsProbability.toFixed(2)),
-        ownWeight: 80, oddsWeight: 20, edge, expectedValue,
-        probability, eligible: true
-      });
-    }
+    if (best) choices.push(best);
   }
   return choices.sort((a, b) => b.edge - a.edge || b.probability - a.probability || b.expectedValue - a.expectedValue);
 }
@@ -1703,7 +1703,8 @@ async function runAutomaticPredictionEngine() {
       if (!best) {
         await markAutoFixtureScanned(fixtureId, 'below_55_rejected');
         const highest = reliableMarkets[0]?.probability;
-        console.log(`Fixture ${fixtureId} écartée : meilleure probabilité ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}, seuil minimal requis 55%.`);
+        const highestModel = rawMarkets.reduce((value, market) => Math.max(value, Number(market.ownProbability) || 0), 0);
+        console.log(`Fixture ${fixtureId} écartée : aucun marché ne satisfait simultanément les critères de cote/avantage/espérance et le seuil de 55 %. Probabilité modèle maximale avant confrontation aux cotes : ${highestModel ? highestModel.toFixed(1) + '%' : 'indisponible'} ; meilleure probabilité finale admissible : ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}.`);
         continue;
       }
       const describeForm = (name, form) => {

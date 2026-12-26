@@ -46,3 +46,19 @@ VALIDATION EFFECTUÉE
 - Amélioration de l’indexation croisée des identifiants d’équipes et limitation des appels TheSportsDB.
 - Vérification de présence des connecteurs et de la règle quota 70 % : réussie.
 - Aucun test de connexion aux comptes/API Render n'a été effectué depuis cet environnement. Les quotas, clés et droits réels doivent être confirmés dans les logs après déploiement.
+
+CORRECTION DU 26/12/2026 — CONFRONTATION DES COTES
+- Le moteur évalue désormais chaque bookmaker séparément et retient la meilleure
+  combinaison admissible selon l'avantage statistique, l'espérance et la cote.
+- Il ne sélectionne plus automatiquement la cote la plus élevée avant de vérifier
+  l'avantage : cette ancienne méthode pouvait écarter un autre bookmaker plus pertinent.
+- Les seuils restent inchangés : cote minimale 1,20, avantage minimal 1,5 point,
+  espérance positive, probabilité finale minimale 55 % et exception quota à 70 %.
+- Le diagnostic Render distingue maintenant la probabilité brute maximale du modèle
+  et la meilleure probabilité finale admissible. Aucun seuil ni minimum de 5 matchs
+  n'a été abaissé.
+
+Remplacer uniquement server.js dans le dépôt, puis déployer sur Render.
+La vérification effectuée ici est une vérification de syntaxe Node.js ; les appels
+aux fournisseurs et le comportement en production doivent être confirmés dans les
+journaux Render après déploiement.
