@@ -6,7 +6,7 @@ Installation :
 1. Remplacer uniquement le fichier server.js du projet par celui de cette archive.
 2. Ne supprimer et ne modifier aucune variable d'environnement Render.
 3. Envoyer le changement sur GitHub puis attendre que Render passe à Live.
-4. Dans Render > Logs, vérifier les nouvelles traces [Sportmonks] Identifiant résolu,
+4. Dans Render > Logs, vérifier les nouvelles traces [Moteur][Candidat], [Moteur][Diagnostic],
    [Moteur] Analyse statistique terminée, [Moteur] Contrôle Gemini terminé et
    [Moteur] Fin de boucle de publication.
 

@@ -1907,13 +1907,38 @@ async function runAutomaticPredictionEngine() {
     // Contrôle Gemini obligatoire pour TOUS les pronostics classiques et VIP.
     // L'IA peut refuser un dossier, mais ne peut jamais modifier les chiffres calculés.
     const dateValidCandidates = candidates.filter(c => isValidTodayFixture(c.item.fixture.date));
+    // Diagnostic individuel : rendre visible la raison exacte pour laquelle chaque
+    // candidat entre ou non dans le contrôle Gemini, sans modifier les seuils.
+    for (const candidate of candidates) {
+      const b = candidate.best || {};
+      const probability = Number(b.probability);
+      const modelProbability = Number(b.ownProbability);
+      const bookmakerProbability = Number(b.oddsProbability);
+      const dateValid = isValidTodayFixture(candidate.item.fixture.date);
+      const quotaEligible = quotaReachedAtStart ? probability >= 70 : dateValid;
+      const reasons = [];
+      if (!dateValid) reasons.push('date hors du jour admissible');
+      if (!Number.isFinite(probability) || probability < 55) reasons.push('probabilité finale inférieure à 55 %');
+      if (quotaReachedAtStart && Number.isFinite(probability) && probability < 70) reasons.push('quota quotidien 5/5 : seuil exceptionnel de 70 % non atteint');
+      console.info(`[Moteur][Candidat] ${candidate.fixtureId} | ${candidate.item.teams.home.name} - ${candidate.item.teams.away.name} | marché=${b.label || b.market || 'indisponible'} | finale=${Number.isFinite(probability) ? probability.toFixed(1)+'%' : 'n.d.'} | modèle=${Number.isFinite(modelProbability) ? modelProbability.toFixed(1)+'%' : 'n.d.'} | bookmaker=${Number.isFinite(bookmakerProbability) ? bookmakerProbability.toFixed(1)+'%' : 'n.d.'} | cote=${Number.isFinite(Number(b.odds)) ? Number(b.odds).toFixed(2) : 'n.d.'} | avantage=${Number.isFinite(Number(b.edge)) ? Number(b.edge).toFixed(1)+' pts' : 'n.d.'} | espérance=${Number.isFinite(Number(b.expectedValue)) ? (Number(b.expectedValue)*100).toFixed(1)+'%' : 'n.d.'} | quota=${quotaReachedAtStart ? 'atteint' : 'places restantes '+usageAtStart.remaining} | décision=${dateValid && quotaEligible ? 'transmission Gemini' : 'écarté'}${reasons.length ? ' | motif='+reasons.join('; ') : ''}`);
+    }
+    const invalidDateCount = candidates.length - dateValidCandidates.length;
+    if (invalidDateCount) console.info(`[Moteur][Diagnostic] ${invalidDateCount} candidat(s) écarté(s) pour date non admissible.`);
     // Une fois le quota quotidien normal atteint, on continue la recherche :
     // seuls les matchs dont la probabilité statistique atteint 70 % sont éligibles.
     const quotaEligibleCandidates = quotaReachedAtStart
       ? dateValidCandidates.filter(c => Number(c.best.probability) >= 70)
       : dateValidCandidates.slice(0, usageAtStart.remaining);
+    if (!quotaReachedAtStart && dateValidCandidates.length > quotaEligibleCandidates.length) {
+      console.info(`[Moteur][Diagnostic] ${dateValidCandidates.length - quotaEligibleCandidates.length} candidat(s) non transmis : nombre de places restantes limité à ${usageAtStart.remaining}.`);
+    }
     const reviewBatch = quotaEligibleCandidates;
     console.info(`[Moteur] Analyse statistique terminée : ${candidates.length} candidat(s) ; ${reviewBatch.length} transmis au contrôle Gemini ; ${dateValidCandidates.length} date(s) valide(s).`);
+    if (!reviewBatch.length && candidates.length) {
+      console.info(quotaReachedAtStart
+        ? '[Moteur][Diagnostic] Gemini non appelé : aucun candidat n’atteint 70 % alors que le quota quotidien est déjà à 5/5.'
+        : '[Moteur][Diagnostic] Gemini non appelé : aucun candidat ne reste admissible après les filtres de date et de quota.');
+    }
     const aiRejected = reviewBatch.length ? await reviewStandardPredictionCandidatesWithGemini(reviewBatch) : [];
     console.info(`[Moteur] Contrôle Gemini terminé : ${aiRejected.length} refus ; ${reviewBatch.length - aiRejected.length} candidat(s) approuvé(s).`);
     const rejectedIds = new Set(aiRejected.map(x => String(x.fixture_id)));
