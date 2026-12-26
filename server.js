@@ -698,18 +698,16 @@ async function getSportScoreTeamForm(teamName) {
 const theSportsDbTeamCache = new Map();
 let theSportsDbQueue = Promise.resolve();
 let theSportsDbLastCallAt = 0;
-const THESPORTSDB_MIN_GAP_MS = 4000;
-let theSportsDbBlockedUntil = 0;
+const THESPORTSDB_MIN_GAP_MS = 1800;
+let theSportsDbPausedUntil = 0;
 async function theSportsDbJson(pathname, ttlMs = 12 * 60 * 60 * 1000) {
+  if (Date.now() < theSportsDbPausedUntil) throw new Error(`TheSportsDB temporairement suspendu après limitation HTTP 429 (reprise dans ${Math.ceil((theSportsDbPausedUntil-Date.now())/60000)} min)`);
   const cacheKey = `history:${pathname}`;
   const cached = theSportsDbTeamCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.data;
   const task = async () => {
     const secondCheck = theSportsDbTeamCache.get(cacheKey);
     if (secondCheck && secondCheck.expiresAt > Date.now()) return secondCheck.data;
-    if (Date.now() < theSportsDbBlockedUntil) {
-      throw new Error(`TheSportsDB temporairement suspendu après limitation HTTP 429 (reprise dans ${Math.ceil((theSportsDbBlockedUntil-Date.now())/60000)} min)`);
-    }
     const pause = Math.max(0, THESPORTSDB_MIN_GAP_MS - (Date.now() - theSportsDbLastCallAt));
     if (pause) await wait(pause);
     theSportsDbLastCallAt = Date.now();
@@ -717,10 +715,8 @@ async function theSportsDbJson(pathname, ttlMs = 12 * 60 * 60 * 1000) {
       headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0' },
       signal: AbortSignal.timeout(12000)
     });
-    if (!response.ok) {
-      if (response.status === 429) theSportsDbBlockedUntil = Date.now() + 10 * 60 * 1000;
-      throw new Error(`TheSportsDB historique HTTP ${response.status}`);
-    }
+    if (response.status === 429) { theSportsDbPausedUntil = Date.now() + 15 * 60 * 1000; throw new Error('TheSportsDB HTTP 429 : pause globale de 15 minutes'); }
+    if (!response.ok) throw new Error(`TheSportsDB historique HTTP ${response.status}`);
     const data = await response.json();
     theSportsDbTeamCache.set(cacheKey, { data, expiresAt: Date.now() + ttlMs });
     return data;
@@ -770,38 +766,42 @@ async function getTheSportsDbTeamForm(teamName) {
   return form.played > 0 ? { ...form, source: 'TheSportsDB' } : null;
 }
 
-// Résolution du club dans Sportmonks lorsque le calendrier provient d'ESPN ou d'une autre API.
-// La recherche est mise en cache 24 h et ne retient que les correspondances suffisamment fiables.
-const sportmonksTeamIdCache = new Map();
-async function getSportmonksTeamIdByName(teamName) {
+// Résolution réelle des équipes Sportmonks par nom (API v3 /teams/search/{name}).
+// Les résultats positifs et négatifs sont mis en cache 12 h pour limiter les appels.
+const sportmonksTeamSearchCache = new Map();
+async function resolveSportmonksTeamId(teamName) {
   const token = String(process.env.SPORTMONKS_API_TOKEN || '').trim();
-  const wanted = normalizeClubName(teamName);
-  if (!token || !wanted) return null;
-  const cached = sportmonksTeamIdCache.get(wanted);
+  if (!token || !teamName) return null;
+  const cacheKey = normalizeClubName(teamName);
+  if (!cacheKey) return null;
+  const cached = sportmonksTeamSearchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.id;
-  const url = new URL(`https://api.sportmonks.com/v3/football/teams/search/${encodeURIComponent(teamName)}`);
+  const url = new URL(`https://api.sportmonks.com/v3/football/teams/search/${encodeURIComponent(String(teamName).trim())}`);
   url.searchParams.set('api_token', token);
   url.searchParams.set('per_page', '50');
-  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = payload?.message || payload?.error || '';
-    throw new Error(`Sportmonks résolution équipe HTTP ${response.status}${detail ? ` : ${String(detail).slice(0,140)}` : ''}`);
+    throw new Error(`Sportmonks recherche équipe HTTP ${response.status}${detail ? ` : ${String(detail).slice(0,120)}` : ''}`);
   }
-  const teams = Array.isArray(payload.data) ? payload.data : (payload.data ? [payload.data] : []);
-  const ranked = teams.map(team => {
-    const names = [team.name, team.short_code, team.name_code].filter(Boolean).map(normalizeClubName);
-    const exact = names.some(name => name === wanted);
-    const partial = names.some(name => name.length >= 5 && wanted.length >= 5 && (name.includes(wanted) || wanted.includes(name)));
-    return { team, score: exact ? 2 : partial ? 1 : 0 };
-  }).filter(item => item.score > 0).sort((a,b) => b.score-a.score);
-  const best = ranked[0];
-  // En cas d'égalité partielle, ne pas risquer d'associer un homonyme.
-  const ambiguous = best?.score === 1 && ranked.length > 1 && ranked[1].score === 1;
-  const id = best && !ambiguous && best.team.id ? `sportmonks-team:${best.team.id}` : null;
-  sportmonksTeamIdCache.set(wanted, { id, expiresAt: Date.now() + (id ? 24 : 2) * 60 * 60 * 1000 });
-  if (id) console.info(`[Sportmonks] Identifiant résolu ${teamName} : ${best.team.id} (${best.team.name || 'nom indisponible'}).`);
-  else console.info(`[Sportmonks] Aucun identifiant fiable trouvé pour ${teamName}.`);
+  const rows = Array.isArray(payload.data) ? payload.data : [];
+  const wanted = normalizeClubName(teamName);
+  // Priorité au nom normalisé exact. Une correspondance partielle n'est admise
+  // que si elle est unique, afin d'éviter de confondre deux clubs homonymes.
+  const exact = rows.filter(row => normalizeClubName(row?.name) === wanted && row?.id);
+  let chosen = exact.length === 1 ? exact[0] : null;
+  if (!chosen && exact.length === 0) {
+    const partial = rows.filter(row => {
+      const candidate = normalizeClubName(row?.name);
+      return row?.id && candidate && (candidate.includes(wanted) || wanted.includes(candidate));
+    });
+    if (partial.length === 1) chosen = partial[0];
+  }
+  const id = chosen?.id ? String(chosen.id) : null;
+  sportmonksTeamSearchCache.set(cacheKey, { id, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
+  if (id) console.info(`[Sportmonks] Identifiant résolu ${teamName} : ${id} (${chosen.name}).`);
+  else console.info(`[Sportmonks] Aucun résultat unique et fiable pour ${teamName}.`);
   return id;
 }
 
@@ -988,7 +988,17 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   if (!teamId && !teamName) return null;
   const attempts = [];
   let fdId = sourceIds['Football-Data.org'] || (String(teamId || '').startsWith('football-data-team:') ? teamId : null);
-  const smId = sourceIds.Sportmonks || (String(teamId || '').startsWith('sportmonks-team:') ? teamId : null);
+  let smId = sourceIds.Sportmonks || (String(teamId || '').startsWith('sportmonks-team:') ? teamId : null);
+  // ESPN et les autres calendriers n'exposent pas toujours l'ID Sportmonks :
+  // résoudre le club par nom avant de lancer les collecteurs historiques.
+  if (!smId && process.env.SPORTMONKS_API_TOKEN && teamName) {
+    try {
+      const resolved = await resolveSportmonksTeamId(teamName);
+      if (resolved) smId = `sportmonks-team:${resolved}`;
+    } catch (error) {
+      console.warn(`[Sportmonks] Résolution de l'équipe ${teamName} impossible :`, error.message || error);
+    }
+  }
   // Une rencontre issue d'ESPN ou d'un autre calendrier peut ne pas porter
   // l'identifiant Football-Data. On résout alors le club dans le répertoire
   // officiel mis en cache, sans parcourir les compétitions une par une.
@@ -996,17 +1006,16 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
     try { fdId = await getFootballDataTeamIdByName(teamName); }
     catch (error) { console.warn(`[Football-Data.org] Résolution de l'équipe ${teamName} impossible :`, error.message || error); }
   }
-  let resolvedSmId = smId;
-  if (!resolvedSmId && process.env.SPORTMONKS_API_TOKEN && teamName) {
-    try { resolvedSmId = await getSportmonksTeamIdByName(teamName); }
-    catch (error) { console.warn(`[Sportmonks] Résolution de l'équipe ${teamName} impossible :`, error.message || error); }
-  }
-  if (fdId) attempts.push(getFootballDataTeamForm(fdId));
-  if (resolvedSmId) attempts.push(getSportmonksTeamForm(resolvedSmId, teamName));
-  if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(getOpenLigaTeamForm(teamName));
-  if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(getSportScoreTeamForm(teamName));
-  attempts.push(getTheSportsDbTeamForm(teamName));
-  attempts.push(getFootyStatsTeamForm(teamName));
+  const bounded = (label, task, timeoutMs = 18000) => Promise.race([
+    Promise.resolve().then(task),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} : délai maximal de ${Math.round(timeoutMs/1000)} s dépassé`)), timeoutMs))
+  ]);
+  if (fdId) attempts.push(bounded('Football-Data.org', () => getFootballDataTeamForm(fdId)));
+  if (smId) attempts.push(bounded('Sportmonks', () => getSportmonksTeamForm(smId, teamName)));
+  if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(bounded('OpenLigaDB', () => getOpenLigaTeamForm(teamName)));
+  if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(bounded('SportScore', () => getSportScoreTeamForm(teamName)));
+  if (Date.now() >= theSportsDbPausedUntil) attempts.push(bounded('TheSportsDB', () => getTheSportsDbTeamForm(teamName), 20000));
+  attempts.push(bounded('FootyStats', () => getFootyStatsTeamForm(teamName), 15000));
   const settled = await Promise.allSettled(attempts);
   const forms = settled.filter(x => x.status === 'fulfilled' && x.value && Array.isArray(x.value._games) && x.value._games.length).map(x => x.value);
   for (const failure of settled.filter(x => x.status === 'rejected')) {
@@ -1904,7 +1913,9 @@ async function runAutomaticPredictionEngine() {
       ? dateValidCandidates.filter(c => Number(c.best.probability) >= 70)
       : dateValidCandidates.slice(0, usageAtStart.remaining);
     const reviewBatch = quotaEligibleCandidates;
+    console.info(`[Moteur] Analyse statistique terminée : ${candidates.length} candidat(s) ; ${reviewBatch.length} transmis au contrôle Gemini ; ${dateValidCandidates.length} date(s) valide(s).`);
     const aiRejected = reviewBatch.length ? await reviewStandardPredictionCandidatesWithGemini(reviewBatch) : [];
+    console.info(`[Moteur] Contrôle Gemini terminé : ${aiRejected.length} refus ; ${reviewBatch.length - aiRejected.length} candidat(s) approuvé(s).`);
     const rejectedIds = new Set(aiRejected.map(x => String(x.fixture_id)));
     for (const rejected of aiRejected) {
       const candidate = reviewBatch.find(c => String(c.fixtureId) === String(rejected.fixture_id));
@@ -1913,6 +1924,7 @@ async function runAutomaticPredictionEngine() {
     }
     const approved = reviewBatch.filter(c => !rejectedIds.has(String(c.fixtureId)));
     const selected = approved;
+    console.info(`[Moteur] Début publication : ${selected.length} candidat(s) approuvé(s) ; quota utilisé au départ ${usageAtStart.used}/${AUTO_DAILY_LIMIT}.`);
     for (const candidate of selected) {
       const client = await pool.connect();
       try {
@@ -1938,7 +1950,8 @@ async function runAutomaticPredictionEngine() {
           ON CONFLICT DO NOTHING RETURNING id`,
           [item.teams.home.name,item.teams.away.name,item.league?.name||'Football',item.fixture.date,
            `${best.label} (${best.probability.toFixed(1)}%)`,`${analysis} ${aiNote}`,premium,fixtureId,best.probability,JSON.stringify([best])]);
-        if (inserted.rowCount) published++;
+        if (inserted.rowCount) { published++; console.info(`[Moteur] Pronostic publié : ${fixtureId} — ${best.label} (${best.probability.toFixed(1)} %).`); }
+        else console.info(`[Moteur] Publication ignorée : ${fixtureId} déjà présent (doublon).`);
         await client.query(`INSERT INTO auto_engine_scans(fixture_id,scan_date,outcome) VALUES($1,$2,$3) ON CONFLICT(fixture_id,scan_date) DO UPDATE SET outcome=EXCLUDED.outcome,scanned_at=NOW()`, [String(fixtureId), doualaDate(), inserted.rowCount ? 'published' : 'duplicate']);
         await client.query('COMMIT');
       } catch (e) {
@@ -1948,6 +1961,7 @@ async function runAutomaticPredictionEngine() {
     }
     // Les dossiers approuvés mais au-delà du quota restent réessayables au prochain cycle.
 
+    console.info(`[Moteur] Fin de boucle de publication : ${published} publié(s), ${queued} en attente, ${analyzed} analysé(s).`);
     const finalUsage = await getAutoDailyUsage();
     autoEngineState.dailyUsed = finalUsage.used;
     autoEngineState.dailyRemaining = finalUsage.remaining;
