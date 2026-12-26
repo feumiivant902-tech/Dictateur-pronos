@@ -18,9 +18,13 @@ Correctifs ciblés :
 - suspension globale de TheSportsDB pendant 15 minutes après HTTP 429 ;
 - traces de fin d'analyse, contrôle Gemini et publication.
 
-Les règles de sélection sont conservées : minimum 5 matchs terminés par équipe,
-seuil normal 55 %, seuil 70 % après quota, cote minimale et pondération statistique
-existantes. Aucune transaction d'écriture n'est rejouée automatiquement.
+Règles de publication : les 5 premiers pronostics du jour gardent le seuil normal de 55 %.
+Une fois ces 5 places prioritaires utilisées, le moteur continue et peut publier d'autres
+pronostics à partir de 65 %, après validation Gemini. La Montante VIP dispose de son
+moteur distinct et n'est pas bloquée par le quota des pronostics classiques.
+Le minimum de 5 matchs terminés par équipe, la cote minimale, la pondération statistique,
+les filtres de date et les contrôles de risque sont conservés. Aucune transaction d'écriture
+n'est rejouée automatiquement.
 
 Validation effectuée : node --check server.js et intégrité de l'archive ZIP.
 Limite : les identifiants Render, la clé Sportmonks et la base distante ne sont pas
