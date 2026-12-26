@@ -17,8 +17,29 @@ const pool = new Pool({
   ssl: process.env.DATABASE_SSL === 'disable' ? false : { rejectUnauthorized: false },
   max: 5,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 15000
+  connectionTimeoutMillis: 20000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000
 });
+
+// PostgreSQL peut fermer une connexion inactive ou la réinitialiser pendant
+// un cycle Render. Les lectures isolées du moteur sont réessayées une fois ;
+// aucune transaction d'écriture n'est rejouée automatiquement.
+pool.on('error', error => {
+  console.error('[PostgreSQL][Pool] Connexion inactive perdue :', error.message);
+});
+async function queryWithTransientRetry(db, sql, params = [], label = 'requête') {
+  try {
+    return await db.query(sql, params);
+  } catch (error) {
+    const message = String(error?.message || '');
+    const transient = /Connection terminated unexpectedly|ECONNRESET|socket hang up|Connection terminated|timeout expired/i.test(message);
+    if (!transient) throw error;
+    console.warn(`[PostgreSQL] ${label} interrompue ; nouvelle tentative unique dans 700 ms : ${message}`);
+    await new Promise(resolve => setTimeout(resolve, 700));
+    return db.query(sql, params);
+  }
+}
 
 const app = express();
 app.set('trust proxy', 1);
@@ -1556,19 +1577,19 @@ async function getAutoDailyUsage(db = pool) {
   // Seuls les pronostics classiques réellement actifs et encore jouables
   // consomment le quota du jour. Les tickets archivés, déjà commencés ou
   // d'une autre date ne doivent pas bloquer le moteur.
-  const result = await db.query(`
+  const result = await queryWithTransientRetry(db, `
     SELECT COUNT(*)::int AS published FROM tickets
       WHERE source_fixture_id IS NOT NULL
         AND status='published' AND result_status='pending'
         AND kickoff IS NOT NULL AND kickoff > NOW()
         AND (kickoff AT TIME ZONE 'Africa/Douala')::date = $1::date
-  `, [today]);
+  `, [today], 'comptage du quota publié');
   const published = Number(result.rows[0]?.published || 0);
-  const pendingResult = await db.query(`
+  const pendingResult = await queryWithTransientRetry(db, `
     SELECT COUNT(*)::int AS pending FROM auto_prediction_reviews
     WHERE status='pending'
       AND (created_at AT TIME ZONE 'Africa/Douala')::date = $1::date
-  `, [today]);
+  `, [today], 'comptage de la file en attente');
   const pending = Number(pendingResult.rows[0]?.pending || 0);
   const used = published + pending;
   // Les propositions sous 55 % sont rejetées et ne consomment aucune place quotidienne.
@@ -1743,17 +1764,19 @@ async function runAutomaticPredictionEngine() {
       .filter(x => x.fixture?.id && x.teams?.home?.name && x.teams?.away?.name && isValidTodayFixture(x.fixture.date) && !['FT','AET','PEN','CANC','PST','CST','ABD','AWD','WO','SUSP','INT'].includes(String(x.fixture.status?.short || '').toUpperCase()))
       .sort((a,b) => new Date(a.fixture.date) - new Date(b.fixture.date));
     console.info(`[Moteur] Filtrage calendrier : ${fixtures.length} rencontre(s) brutes, ${upcoming.length} rencontre(s) future(s) admissible(s).`);
+    console.info('[Moteur] Vérification PostgreSQL : tickets déjà traités et analyses du jour.');
     const [pendingIds, scannedIds] = await Promise.all([
-      pool.query("SELECT fixture_id FROM auto_prediction_reviews"),
+      queryWithTransientRetry(pool, "SELECT fixture_id FROM auto_prediction_reviews", [], 'lecture des dossiers en attente'),
       // Une rencontre écartée faute de statistiques n'est pas bloquée pour toute la journée :
       // elle peut être réessayée après 6 h, lorsque les caches/sources ont pu évoluer.
-      pool.query(`SELECT fixture_id, outcome, scanned_at FROM auto_engine_scans
+      queryWithTransientRetry(pool, `SELECT fixture_id, outcome, scanned_at FROM auto_engine_scans
         WHERE scan_date=$1::date
-          AND (outcome <> 'insufficient_stats' OR scanned_at > NOW() - INTERVAL '6 hours')`, [doualaDate()])
+          AND (outcome <> 'insufficient_stats' OR scanned_at > NOW() - INTERVAL '6 hours')`, [doualaDate()], 'lecture des matchs déjà analysés')
     ]);
+    console.info('[Moteur] Vérification PostgreSQL terminée.');
     const known = new Set(pendingIds.rows.map(x => String(x.fixture_id)));
     for (const row of scannedIds.rows) known.add(String(row.fixture_id));
-    const existing = await pool.query('SELECT source_fixture_id FROM tickets WHERE source_fixture_id IS NOT NULL');
+    const existing = await queryWithTransientRetry(pool, 'SELECT source_fixture_id FROM tickets WHERE source_fixture_id IS NOT NULL', [], 'lecture des pronostics existants');
     for (const row of existing.rows) known.add(String(row.source_fixture_id));
 
     // Traces de progression : distinguer l'absence de matchs, les matchs déjà traités
