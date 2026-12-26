@@ -39,6 +39,27 @@ const FOOTBALL_LEAGUES = [
   ['kor.1','K League'],['ksa.1','Saudi Pro League'],['egy.1','Premier League Égypte'],['rsa.1','Premier Soccer League'],['uefa.euro','Euro']
 ];
 let fixturesCache = { expires: 0, data: [] };
+
+// Fonctions communes de date : toutes les journées sont calculées en heure du Cameroun.
+function doualaDateFor(value = new Date()) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Douala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  return `${parts.find(p => p.type === 'year').value}-${parts.find(p => p.type === 'month').value}-${parts.find(p => p.type === 'day').value}`;
+}
+function doualaDate() { return doualaDateFor(new Date()); }
+function normalizeKickoffDate(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  // Les champs datetime-local sont saisis en heure du Cameroun (UTC+1).
+  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? `${value}:00+01:00` : value;
+  const date = new Date(normalized);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+function isValidTodayFixture(value, now = Date.now()) {
+  const normalized = normalizeKickoffDate(value);
+  const kickoffTime = normalized ? new Date(normalized).getTime() : NaN;
+  return Number.isFinite(kickoffTime) && doualaDateFor(normalized) === doualaDate() && kickoffTime > now;
+}
 const AUTO_DAILY_LIMIT = 5;
 const AUTO_SCAN_LIMIT = 10;
 let autoEngineState = { enabled: false, running: false, lastRun: null, lastError: null, published: 0, queued: 0, analyzed: 0, dailyUsed: 0, dailyRemaining: AUTO_DAILY_LIMIT, source: 'multi-sources' };
