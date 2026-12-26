@@ -1,12 +1,20 @@
-DICTATEUR PRONOS — CORRECTION CIBLÉE
+DICTATEUR PRONOS — RENFORCEMENT CIBLÉ DE L'HISTORIQUE FOOTBALL-DATA.ORG
 
 Contenu : server.js uniquement.
 
-Correction :
-1. Normalisation des noms de clubs (FC/AFC/CF/SC/Club) lors de la fusion du calendrier afin de dédoublonner les mêmes rencontres entre fournisseurs.
-2. Le libellé « Consensus multi-sources » n'est affiché que si au moins deux sources ont réellement contribué aux résultats historiques vérifiés. Sinon, la source unique est explicitement indiquée.
+Modifications :
+1. Lorsqu'un match provient d'ESPN ou d'une autre source et qu'aucun identifiant Football-Data.org n'est associé à une équipe, le moteur recherche désormais son identifiant dans le répertoire global des équipes Football-Data.org (/teams?limit=500).
+2. Le répertoire est mis en cache 24 heures afin de limiter les appels API. Les historiques d'équipe restent mis en cache 6 heures.
+3. Une fois l'identifiant trouvé, le moteur récupère les matchs terminés de cette équipe via l'endpoint historique existant, puis les fusionne avec les autres sources comme avant.
+4. OpenFootball est explicitement indiqué dans l'administration comme catalogue informatif non branché au moteur. Aucune fausse disponibilité n'est annoncée.
 
-Aucun changement aux seuils de publication, au modèle Poisson, à la pondération 80/20, à Gemini, aux clés API, à la base de données ou aux autres fonctionnalités.
+Règles inchangées : minimum de 5 matchs terminés par équipe, seuil de publication, modèle Poisson, pondération 80/20, cotes, Gemini, quotas, montante VIP, PostgreSQL et autres fournisseurs.
 
-Déploiement : remplacer uniquement server.js dans le projet, puis déployer. Conserver une copie de la version actuelle pour retour arrière.
-Vérification effectuée : contrôle syntaxique Node.js (node --check). Les appels réels aux API et le comportement en production doivent être confirmés après déploiement dans les logs Render.
+Installation :
+- Faire une copie de sauvegarde du server.js actuellement en production.
+- Remplacer uniquement server.js par celui de ce ZIP.
+- Déployer sur Render.
+- Vérifier les logs : « Identifiant résolu ... » puis « Historique équipe ... ».
+- Si l'équipe n'existe pas dans le répertoire accessible au compte Football-Data.org, le moteur continue avec les autres sources et conserve l'exigence des 5 matchs ; aucun seuil n'est abaissé.
+
+Vérifications effectuées : node --check réussi. Aucun appel API réel ni test de production n'a été effectué. Le résultat dépend des équipes réellement accessibles avec la clé et le forfait Football-Data.org configurés.

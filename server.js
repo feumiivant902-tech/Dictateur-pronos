@@ -898,8 +898,15 @@ async function getFootyStatsTeamForm(teamName) {
 async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   if (!teamId && !teamName) return null;
   const attempts = [];
-  const fdId = sourceIds['Football-Data.org'] || (String(teamId || '').startsWith('football-data-team:') ? teamId : null);
+  let fdId = sourceIds['Football-Data.org'] || (String(teamId || '').startsWith('football-data-team:') ? teamId : null);
   const smId = sourceIds.Sportmonks || (String(teamId || '').startsWith('sportmonks-team:') ? teamId : null);
+  // Une rencontre issue d'ESPN ou d'un autre calendrier peut ne pas porter
+  // l'identifiant Football-Data. On résout alors le club dans le répertoire
+  // officiel mis en cache, sans parcourir les compétitions une par une.
+  if (!fdId && footballDataToken() && teamName) {
+    try { fdId = await getFootballDataTeamIdByName(teamName); }
+    catch (error) { console.warn(`[Football-Data.org] Résolution de l'équipe ${teamName} impossible :`, error.message || error); }
+  }
   if (fdId) attempts.push(getFootballDataTeamForm(fdId));
   if (smId) attempts.push(getSportmonksTeamForm(smId, teamName));
   if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(getOpenLigaTeamForm(teamName));
@@ -1620,6 +1627,22 @@ async function getFootballDataTeamForm(teamId) {
   return form.played > 0 ? { ...form, source:'Football-Data.org' } : null;
 }
 
+// Répertoire global des équipes Football-Data.org : un seul appel mis en cache
+// permet de retrouver les identifiants même lorsque le calendrier vient d'ESPN.
+async function getFootballDataTeamIdByName(teamName) {
+  const wanted = normalizeClubName(teamName);
+  if (!wanted || !footballDataToken()) return null;
+  const payload = await footballDataGet('/teams?limit=500', 24 * 60 * 60 * 1000);
+  const teams = Array.isArray(payload?.teams) ? payload.teams : [];
+  const match = teams.find(team => [team.name, team.shortName].some(name => name && normalizeClubName(name) === wanted));
+  if (!match?.id) {
+    console.info(`[Football-Data.org] Aucun identifiant trouvé dans le répertoire pour ${teamName}.`);
+    return null;
+  }
+  console.info(`[Football-Data.org] Identifiant résolu ${teamName} : ${match.id} (${match.name}).`);
+  return `football-data-team:${match.id}`;
+}
+
 // Sportmonks API v3 : source complémentaire de calendrier.
 // Le jeton reste côté serveur (Render) et les réponses sont mises en cache
 // pour respecter la limite du forfait gratuit.
@@ -2023,7 +2046,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'sportScore', name:'SportScore', configured:process.env.SPORTSCORE_ENABLED === 'true', roles:['fixtures','live scores','recent form','standings','player stats'], engineUse:'secours intégré ; attribution visible Powered by SportScore requise', lastSuccess:sportScoreHealth.lastSuccess, lastError:sportScoreHealth.lastError },
       { id:'espn', name:'ESPN public scoreboard', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit pour les rencontres ; statistiques de forme et cotes à vérifier séparément' },
       { id:'theSportsDb', name:'TheSportsDB', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit de calendrier ; disponibilité et couverture à vérifier ; ne fournit pas les cotes nécessaires' },
-      { id:'openFootball', name:'OpenFootball (CC0)', configured:true, roles:['historical fixtures','historical results'], engineUse:'jeu de données historique ouvert ; pas un flux temps réel' },
+      { id:'openFootball', name:'OpenFootball (CC0)', configured:false, roles:['historical fixtures','historical results'], engineUse:'catalogue informatif uniquement ; source non branchée à la collecte historique du moteur' },
       { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'calendrier et historique d’équipe confrontés aux autres sources ; pas de cotes fournies' },
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'historique local importé confronté au modèle lorsque cinq résultats terminés sont disponibles' },
       { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'calendrier et historique d’équipe ; résultats confrontés aux autres fournisseurs disponibles' },
