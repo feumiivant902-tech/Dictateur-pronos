@@ -1,24 +1,23 @@
-DICTATEUR PRONOS — CORRECTIF SEUIL 65 %, MONTANTE INDÉPENDANTE ET CONTRÔLE GEMINI
+DICTATEUR PRONOS — CORRECTIF CIBLÉ DES COMBINÉS MANUELS
 
-Contenu : server.js
+Contenu : server.js uniquement.
 
 Installation :
-1. Remplacer uniquement le fichier server.js du projet par celui de cette archive.
-2. Ne supprimer et ne modifier aucune variable d'environnement Render.
-3. Envoyer le changement sur GitHub puis attendre que Render passe à Live.
-4. Dans Render > Logs, vérifier les traces [Moteur][Candidat], [Moteur][Sécurité],
-   [Montante][Sécurité], [Montante] et les lignes de fin de boucle.
+1. Dans le projet GitHub, remplacer uniquement server.js par celui de cette archive.
+2. Ne pas remplacer index.html ni aucun autre fichier.
+3. Ne modifier aucune variable d'environnement Render.
+4. Envoyer le commit sur GitHub et attendre que Render passe à Live.
 
-Correctifs :
-- Le quota des pronostics ordinaires reste fixé à 5 par jour avec le seuil normal de 55 %.
-- Après 5/5, un pronostic ordinaire peut encore être transmis à Gemini puis publié
-  uniquement si sa probabilité finale atteint au moins 65 % et s'il respecte les
-  autres critères existants.
-- La montante VIP utilise son moteur séparé, ses propres critères et son propre
-  contrôle Gemini ; elle n'est pas bloquée par le quota quotidien des pronostics ordinaires.
-- Le contrôle Gemini est strictement bloquant : erreur réseau, réponse JSON invalide,
-  identifiant manquant/inconnu/dupliqué ou décision incomplète = aucune publication.
-- Les règles de date de la montante et le minimum de cinq matchs terminés par équipe
-  sont conservés. API-Football n'est pas utilisé.
+Correctif :
+- Ajout des routes API manquantes /api/manual-combinations et /api/admin/manual-combinations.
+- Ajout des tables PostgreSQL dédiées aux combinés et à leurs déblocages.
+- Publication, affichage public, accès gratuit/VIP/payant, déblocage par crédits,
+  modification, mise à jour du résultat et suppression.
+- Les combinés manuels restent séparés de la table des pronostics et du moteur automatique.
 
-Remplacement ciblé : server.js uniquement. Aucune variable Render à modifier.
+Aucun changement volontaire aux règles du moteur, au seuil post-quota de 65 %,
+à Gemini, aux sources statistiques, aux pronostics classiques ou à l'automatisation
+Montantes VIP.
+
+Validation locale : node --check server.js et intégrité ZIP.
+Le comportement en production devra être confirmé après le déploiement Render.
