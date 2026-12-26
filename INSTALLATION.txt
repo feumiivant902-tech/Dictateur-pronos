@@ -1,4 +1,4 @@
-DICTATEUR PRONOS — CORRECTIF CONNEXION POSTGRESQL DU MOTEUR
+DICTATEUR PRONOS — RENFORCEMENT DES HISTORIQUES ET CONNEXION POSTGRESQL
 
 Contenu : server.js
 
@@ -12,9 +12,14 @@ Correctifs ciblés :
 - keep-alive des connexions PostgreSQL du pool ;
 - journalisation des connexions inactives perdues ;
 - nouvelle tentative unique pour les lectures PostgreSQL isolées interrompues ;
-- traces précises autour des lectures qui suivent le filtrage des rencontres.
+- traces précises autour des lectures qui suivent le filtrage des rencontres ;
+- résolution automatique des identifiants Sportmonks à partir du nom des équipes lorsque le calendrier vient d’ESPN ou d’une autre source ;
+- mise en cache des identifiants Sportmonks pour limiter les appels ;
+- ralentissement des appels TheSportsDB et suspension temporaire des requêtes après une réponse HTTP 429, afin de ne pas aggraver le quota.
 
-Aucune transaction d'écriture n'est automatiquement rejouée. Les seuils de pronostics, le quota, les critères statistiques et les règles de publication ne sont pas modifiés.
+Aucune transaction d'écriture n'est automatiquement rejouée. Les seuils de pronostics, le quota, le minimum de 5 matchs terminés par équipe, le modèle statistique et les règles de publication ne sont pas modifiés.
+
+Important : la résolution Sportmonks nécessite SPORTMONKS_API_TOKEN déjà configurée dans Render. Si l’abonnement ne permet pas la recherche d’équipes ou l’historique demandé, le moteur conservera les autres sources et écartera les matchs insuffisamment documentés.
 
 Validation effectuée : node --check server.js.
 Limite : les identifiants PostgreSQL Render et la base distante ne sont pas accessibles ici ; le correctif doit être confirmé par les logs après déploiement.
