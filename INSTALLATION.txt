@@ -1,23 +1,20 @@
-DICTATEUR PRONOS — CORRECTIF CIBLÉ DES COMBINÉS MANUELS
+DICTATEUR PRONOS — CORRECTIF CIBLÉ : CONSERVATION DES TICKETS + MONTANTE 70 %
 
-Contenu : server.js uniquement.
+Contenu : server.js et index.html uniquement.
+
+Corrections dans server.js :
+- Seuil minimal de probabilité pour chaque sélection de la Montante : 70 %.
+- Un seul coupon Montante publié par date Africa/Douala ; il n'est pas remplacé le même jour, même si le ticket est gagné, perdu ou terminé.
+- Suppression de l'archivage automatique des pronostics au coup d'envoi.
+- Les pronostics classiques restent visibles pendant leur match et tant que le résultat est en attente.
+- La Montante du jour reste visible toute la journée, même après le résultat final.
+- Les tickets archivés manuellement restent accessibles dans les outils administrateur existants.
 
 Installation :
-1. Dans le projet GitHub, remplacer uniquement server.js par celui de cette archive.
-2. Ne pas remplacer index.html ni aucun autre fichier.
+1. Faire une sauvegarde des deux fichiers actuels.
+2. Remplacer server.js et index.html par les fichiers de cette archive.
 3. Ne modifier aucune variable d'environnement Render.
-4. Envoyer le commit sur GitHub et attendre que Render passe à Live.
+4. Envoyer les deux fichiers sur GitHub et attendre que Render passe à Live.
 
-Correctif :
-- Ajout des routes API manquantes /api/manual-combinations et /api/admin/manual-combinations.
-- Ajout des tables PostgreSQL dédiées aux combinés et à leurs déblocages.
-- Publication, affichage public, accès gratuit/VIP/payant, déblocage par crédits,
-  modification, mise à jour du résultat et suppression.
-- Les combinés manuels restent séparés de la table des pronostics et du moteur automatique.
-
-Aucun changement volontaire aux règles du moteur, au seuil post-quota de 65 %,
-à Gemini, aux sources statistiques, aux pronostics classiques ou à l'automatisation
-Montantes VIP.
-
-Validation locale : node --check server.js et intégrité ZIP.
-Le comportement en production devra être confirmé après le déploiement Render.
+Important : ce correctif ne modifie pas les sources de données, les calculs statistiques, le quota normal ni Gemini.
+La mémoire d'apprentissage nécessite une vérification complémentaire : dans le code actuel, elle n'enregistre que les tickets réglés avec un score vérifié et un marché identifiable. Les tickets réglés manuellement sans score ne sont pas intégrés aux profils d'équipes.
