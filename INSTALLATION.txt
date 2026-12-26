@@ -1,20 +1,19 @@
-DICTATEUR PRONOS — RENFORCEMENT CIBLÉ DE L'HISTORIQUE FOOTBALL-DATA.ORG
+DICTATEUR PRONOS — CORRECTION CIBLÉE IDENTIFICATION ET PROVENANCE HISTORIQUE
 
 Contenu : server.js uniquement.
 
-Modifications :
-1. Lorsqu'un match provient d'ESPN ou d'une autre source et qu'aucun identifiant Football-Data.org n'est associé à une équipe, le moteur recherche désormais son identifiant dans le répertoire global des équipes Football-Data.org (/teams?limit=500).
-2. Le répertoire est mis en cache 24 heures afin de limiter les appels API. Les historiques d'équipe restent mis en cache 6 heures.
-3. Une fois l'identifiant trouvé, le moteur récupère les matchs terminés de cette équipe via l'endpoint historique existant, puis les fusionne avec les autres sources comme avant.
-4. OpenFootball est explicitement indiqué dans l'administration comme catalogue informatif non branché au moteur. Aucune fausse disponibilité n'est annoncée.
+Corrections apportées :
+1. Normalisation des noms : les suffixes et ponctuations comme « F.C. », « FC », « AFC », « CF » et « SC » sont correctement neutralisés. Cela corrige notamment la comparaison « Brentford F.C. » / « Brentford » lors de la recherche Football-Data.org et de la fusion des sources.
+2. Identification du bon côté domicile/extérieur : OpenLigaDB, SportScore et FootyStats utilisaient parfois le nom reçu du calendrier pour déterminer l'identifiant de l'équipe. En cas de différence de présentation du nom, les buts domicile/extérieur pouvaient être attribués au mauvais club. Le moteur retrouve désormais l'identifiant réel de l'équipe dans les résultats avant de calculer sa forme.
+3. Provenance exacte : le nombre de sources annoncé correspond désormais uniquement aux sources ayant confirmé au moins un des cinq matchs les plus récents effectivement retenus, et non à toute source ayant fourni un ancien résultat dans l'historique.
+4. Les conflits de scores restent écartés ; les matchs distincts et vérifiés restent exigés.
 
-Règles inchangées : minimum de 5 matchs terminés par équipe, seuil de publication, modèle Poisson, pondération 80/20, cotes, Gemini, quotas, montante VIP, PostgreSQL et autres fournisseurs.
+Règles inchangées : minimum de 5 matchs terminés par équipe, seuil de publication de 55 %, maximum 5 pronostics ordinaires/jour, règle à 70 % après quota, cote minimale 1,20, un seul meilleur marché par match, modèle Poisson et pondération 80/20, Gemini, quotas, Montante VIP, PostgreSQL, sources et sécurité.
 
 Installation :
-- Faire une copie de sauvegarde du server.js actuellement en production.
-- Remplacer uniquement server.js par celui de ce ZIP.
-- Déployer sur Render.
-- Vérifier les logs : « Identifiant résolu ... » puis « Historique équipe ... ».
-- Si l'équipe n'existe pas dans le répertoire accessible au compte Football-Data.org, le moteur continue avec les autres sources et conserve l'exigence des 5 matchs ; aucun seuil n'est abaissé.
+- Sauvegarder le server.js actuellement en production.
+- Remplacer uniquement server.js par celui du ZIP.
+- Ne modifier aucune variable Render pour cette correction.
+- Déployer puis contrôler les lignes « Historique fusionné », « Identifiants historiques » et « Forme » dans les logs.
 
-Vérifications effectuées : node --check réussi. Aucun appel API réel ni test de production n'a été effectué. Le résultat dépend des équipes réellement accessibles avec la clé et le forfait Football-Data.org configurés.
+Vérifications effectuées : node --check réussi. Test local de normalisation réussi pour « Brentford F.C. » / « Brentford », « Blackburn Rovers FC » / « Blackburn Rovers » et « A.F.C. Bournemouth » / « Bournemouth ». Aucun appel réel aux API ni test de production n'a été effectué ; le comportement final devra être confirmé dans les logs Render après déploiement.

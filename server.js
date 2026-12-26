@@ -557,7 +557,12 @@ async function getOpenLigaTeamForm(teamName) {
   const path = `/getmatchesbyteam/${encodeURIComponent(teamName)}/16/0`;
   const raw = await openLigaGet(path);
   const normalized = (Array.isArray(raw) ? raw : []).map(normalizeOpenLigaMatch).filter(Boolean);
-  const form = summarizeRecentForm(normalized, teamName);
+  const resolvedTeamId = resolveTeamIdForRows(normalized, teamName);
+  if (!resolvedTeamId) {
+    console.info(`[OpenLigaDB] Équipe ${teamName} non reconnue dans les résultats retournés.`);
+    return null;
+  }
+  const form = summarizeRecentForm(normalized, resolvedTeamId);
   return form.played > 0 ? { ...form, source: 'OpenLigaDB' } : null;
 }
 async function getOpenLigaTodayFixtures() {
@@ -662,7 +667,9 @@ async function getSportScoreTeamForm(teamName) {
   const payload = await sportScoreGet(`/api/widget/team/?sport=football&slug=${encodeURIComponent(slug)}&limit=30`);
   const raw = Array.isArray(payload) ? payload : (payload.matches || payload.fixtures || payload.data?.matches || payload.data?.fixtures || payload.data || []);
   const rows = (Array.isArray(raw) ? raw : []).map(normalizeSportScoreMatch).filter(Boolean);
-  const form = summarizeRecentForm(rows, teamName);
+  const resolvedTeamId = resolveTeamIdForRows(rows, teamName);
+  if (!resolvedTeamId) return null;
+  const form = summarizeRecentForm(rows, resolvedTeamId);
   return form.played > 0 ? { ...form, source: 'SportScore' } : null;
 }
 // TheSportsDB peut aussi fournir un historique de résultats par équipe.
@@ -786,10 +793,24 @@ async function getSportmonksTeamForm(teamId, teamName) {
 // Normalisation commune des noms de clubs pour éviter les doublons dus aux
 // suffixes de présentation (FC, AFC, CF, SC, Club) entre fournisseurs.
 function normalizeClubName(value) {
+  // Retirer la ponctuation avant les suffixes : « Brentford F.C. »
+  // doit devenir « brentford », et non « brentford . ».
   return normalizeOddsText(value)
+    .replace(/\./g, '')
+    .replace(/'/g, ' ')
     .replace(/\b(?:fc|afc|cf|sc|club)\b/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+function resolveTeamIdForRows(rows, teamName) {
+  const wanted = normalizeClubName(teamName);
+  if (!wanted) return null;
+  for (const game of rows || []) {
+    for (const side of [game.teams?.home, game.teams?.away]) {
+      if (side?.id !== undefined && side?.id !== null && normalizeClubName(side.name) === wanted) return side.id;
+    }
+  }
+  return null;
 }
 function collectiveFixtureKey(row) {
   const home = normalizeClubName(row?.teams?.home?.name || '');
@@ -890,7 +911,12 @@ async function getFootyStatsTeamForm(teamName) {
       goals:{home:hg,away:ag},league:{name:raw.league_name || raw.competition_name || 'FootyStats'},source:'FootyStats'
     });
   }
-  const form = summarizeRecentForm(rows, teamName);
+  const resolvedTeamId = resolveTeamIdForRows(rows, teamName);
+  if (!resolvedTeamId) {
+    console.info(`[FootyStats] Équipe ${teamName} non reconnue dans les résultats importés.`);
+    return null;
+  }
+  const form = summarizeRecentForm(rows, resolvedTeamId);
   console.info(`[FootyStats] Historique importé ${teamName} : ${form.played}/5 résultat(s) terminés exploitables.`);
   return form.played > 0 ? { ...form, source:'FootyStats' } : null;
 }
@@ -975,10 +1001,11 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   }
   const conflicted = merged.filter(x => x._conflict).length;
   const verifiedRows = merged.filter(x => !x._conflict);
-  const contributingProviders = [...new Set(verifiedRows.flatMap(x => x._providers || [x._provider]).filter(Boolean))];
+  const latestFiveRows = verifiedRows.slice(0, 5);
+  const contributingProviders = [...new Set(latestFiveRows.flatMap(x => x._providers || [x._provider]).filter(Boolean))];
   const verified = verifiedRows.map(({_provider,_providers,_conflict,_conflictingProviders,...game}) => game);
   const combined = summarizeRecentForm(verified, '__target_team__');
-  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${forms.length} source(s), ${conflicted} conflit(s) écarté(s).`);
+  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${contributingProviders.length} source(s) ont contribué aux cinq matchs retenus, ${conflicted} conflit(s) écarté(s).`);
   if (combined.played < 5) {
     console.warn(`[Moteur] ${teamName} écartée : seulement ${combined.played}/5 matchs distincts vérifiables après fusion multi-source.`);
     return null;
