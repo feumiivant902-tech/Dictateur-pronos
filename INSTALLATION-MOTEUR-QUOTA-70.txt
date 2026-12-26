@@ -1,0 +1,19 @@
+DICTATEUR PRONOS — QUOTA NORMAL + SÉLECTIONS EXCEPTIONNELLES À 70 %
+
+Contenu :
+- server.js : mise à jour ciblée du moteur automatique.
+
+Règle :
+- Le quota quotidien normal reste de 5 pronostics.
+- Une fois ce quota atteint, le moteur continue à rechercher et analyser les matchs à chaque cycle.
+- Seuls les candidats dont la probabilité calculée par le moteur atteint au moins 70 % peuvent alors être publiés.
+- Le contrôle Gemini habituel reste appliqué ; Gemini ne modifie pas les probabilités.
+- Les règles de date, les contrôles anti-doublons et la limite technique d'analyse sont conservés.
+
+Installation Render :
+1. Fais une copie de sauvegarde de ton server.js actuel.
+2. Remplace uniquement server.js par celui du ZIP.
+3. Déploie sur Render.
+
+Ne remplace pas index.html : cette modification concerne uniquement le moteur serveur.
+Le fichier a passé le contrôle de syntaxe Node.js. Le comportement en production devra être confirmé après déploiement.
