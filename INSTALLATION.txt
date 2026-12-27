@@ -3,7 +3,13 @@ DICTATEUR PRONOS — INTÉGRATION GOAL API DANS LE COLLECTIF DES PRONOSTICS GRAT
 Cette archive ajoute GOAL API au moteur multi-sources des pronostics gratuits uniquement.
 Le parcours VIP / Montante VIP n'est pas raccordé à GOAL API et reste inchangé.
 
-Fonctionnalités ajoutées dans server.js :
+Correctifs complémentaires dans server.js :
+- Correspondance des clubs basée sur les alias explicites (dont Al Nassr, Al Wasl, Modena et Palermo), sans rapprochement approximatif par sous-chaîne.
+- Correction des identifiants The Odds API pour la Saudi Pro League et la Bundesliga 2 ; l’AFC Champions League Elite n’est plus envoyée à tort vers la Ligue des champions UEFA.
+- Récupération groupée des cotes par championnat avec cache de 20 minutes : une seule requête de cotes par championnat et fenêtre de cache, au lieu d’une requête par match. Le plafond de 450 crédits mensuels reste inchangé.
+- Si un championnat n’est pas clairement identifié ou n’est pas couvert par The Odds API, le moteur le signale et ne choisit pas arbitrairement une autre compétition.
+
+Fonctionnalités GOAL API déjà présentes dans server.js :
 - Authentification sécurisée par Authorization: Bearer avec GOAL_API_KEY.
 - Collecte des calendriers des quatre journées à venir via /fixtures/date/:date.
 - Normalisation des matchs, équipes, identifiants, dates UTC et statuts.
@@ -24,7 +30,7 @@ Installation :
 Périmètre :
 - GOAL API est activé uniquement lors de la collecte du moteur automatique des pronostics gratuits.
 - La collecte Montante VIP et les autres parcours qui appellent getCollectiveTodayFixtures() sans option ne consultent pas GOAL API.
-- Les règles de seuil, pondération, Gemini, PostgreSQL, interface et sélection des marchés ne sont pas modifiées.
+- Les règles de seuil, pondération 80/20, Gemini, PostgreSQL, interface et sélection des marchés ne sont pas modifiées. La montante VIP reste hors de l’intégration GOAL API ; le cache groupé des cotes est partagé uniquement par le connecteur The Odds API déjà utilisé par le moteur.
 
 Important — droits d'utilisation :
 Les conditions officielles GOAL API précisent que l'intégration des données dans des produits de paris peut nécessiter des licences supplémentaires auprès des ayants droit. L'ajout technique ne constitue pas une autorisation juridique. Avant d'exploiter ces données dans un service commercial de pronostics, demander une confirmation écrite à GOAL API et vérifier les droits applicables aux compétitions. Le VIP reste hors périmètre de ce patch.
@@ -32,3 +38,9 @@ Les conditions officielles GOAL API précisent que l'intégration des données d
 Vérifications locales :
 - node --check server.js doit réussir avec Node.js 22.
 - Le fonctionnement réel de la clé et la couverture effective doivent être confirmés après déploiement via les logs Render ; ils ne peuvent pas être testés depuis cet environnement.
+
+
+Limites de couverture des cotes :
+- Le catalogue officiel consulté de The Odds API liste la Ligue des champions UEFA mais pas l’AFC Champions League Elite. Le correctif évite donc la fausse correspondance UEFA ; il ne crée pas de cotes là où le fournisseur n’en propose pas.
+- Aucune nouvelle source de cotes gratuite n’a été branchée dans cette archive : les offres gratuites trouvées avec restriction à l’usage personnel/interne ne sont pas adaptées à un site public avec accès VIP payant sans autorisation commerciale écrite.
+- Le quota The Odds API déjà consommé ne peut pas être restauré par ce correctif. L’optimisation réduira les consommations futures après disponibilité du quota.

@@ -885,6 +885,11 @@ const CLUB_ALIAS_GROUPS = [
   ['hibernian', 'hibs', 'hibernian fc'],
   ['sint-truidense', 'sint-truiden', 'stvv', 'sint-truidense vv'],
   ['anderlecht', 'rsc anderlecht'],
+  // Clubs rencontrés dans les calendriers GOAL API et les compétitions internationales.
+  ['al nassr', 'al-nassr', 'al nassr fc', 'al-nassr fc'],
+  ['al wasl', 'al-wasl', 'al wasl fc'],
+  ['modena', 'modena fc', 'modena football club'],
+  ['palermo', 'palermo fc', 'us citta di palermo'],
   ['vicenza', 'lr vicenza', 'l r vicenza'],
   ['arezzo', 'ss arezzo'],
   // Écosse : adversaires fréquents de Hearts et Hibernian.
@@ -1467,6 +1472,8 @@ const THE_ODDS_API_REGION = process.env.THE_ODDS_API_REGION || 'eu';
 let oddsApiSportsCache = { expiresAt: 0, data: [] };
 const oddsApiEventsCache = new Map();
 const oddsApiEventOddsCache = new Map();
+// Un seul appel de cotes par championnat et fenêtre de cache, au lieu d'un appel par match.
+const oddsApiSportOddsCache = new Map();
 
 function oddsApiMonthKey() {
   const d = new Date();
@@ -1530,17 +1537,22 @@ async function getOddsApiSports() {
 }
 function oddsLeagueHints(name) {
   const n = normalizeOddsText(name);
+  // L'AFC Champions League Elite n'est pas listée dans le catalogue officiel
+  // The Odds API consulté : ne surtout pas la faire correspondre à l'UEFA UCL.
+  if (/\bafc\b|asian champions league|champions league elite|afc champions league/.test(n)) return null;
   const hints = [
-    [/premier league/, 'soccer_epl'], [/championship/, 'soccer_efl_champ'], [/ligue 1/, 'soccer_france_ligue_one'], [/ligue 2/, 'soccer_france_ligue_two'],
+    [/premier league/, 'soccer_epl'], [/\bchampionship\b/, 'soccer_efl_champ'], [/ligue 1/, 'soccer_france_ligue_one'], [/ligue 2/, 'soccer_france_ligue_two'],
     [/la liga 2|segunda division/, 'soccer_spain_segunda_division'], [/la liga|primera division/, 'soccer_spain_la_liga'],
-    [/2\.? bundesliga|bundesliga 2/, 'soccer_germany_bundesliga2'], [/bundesliga/, 'soccer_germany_bundesliga'],
-    [/serie a/, 'soccer_italy_serie_a'], [/serie b/, 'soccer_italy_serie_b'], [/eredivisie/, 'soccer_netherlands_eredivisie'],
-    [/primeira liga|liga portugal/, 'soccer_portugal_primeira_liga'], [/champions league|ligue des champions/, 'soccer_uefa_champs_league'],
+    [/2 bundesliga|bundesliga 2|zweite bundesliga/, 'soccer_germany_bundesliga2'], [/^bundesliga$|bundesliga germany/, 'soccer_germany_bundesliga'],
+    [/serie b|serie b italy/, 'soccer_italy_serie_b'], [/serie a|serie a italy/, 'soccer_italy_serie_a'], [/eredivisie/, 'soccer_netherlands_eredivisie'],
+    [/primeira liga|liga portugal/, 'soccer_portugal_primeira_liga'],
+    [/uefa champions league|champions league europe|ligue des champions/, 'soccer_uefa_champs_league'],
     [/europa league|ligue europa/, 'soccer_uefa_europa_league'], [/conference league/, 'soccer_uefa_europa_conference_league'],
     [/major league soccer|\bmls\b/, 'soccer_usa_mls'], [/brasileirao|brazil serie a/, 'soccer_brazil_campeonato'],
-    [/a league/, 'soccer_australia_aleague'], [/j league/, 'soccer_japan_j_league'], [/saudi pro league/, 'soccer_saudi_professional_league'],
-    [/belgian pro league|first division a/, 'soccer_belgium_first_div'], [/super lig/, 'soccer_turkey_super_league'],
-    [/scottish premiership/, 'soccer_scotland_premiership'], [/egyptian premier league/, 'soccer_egyptian_premier_league']
+    [/a league/, 'soccer_australia_aleague'], [/j league/, 'soccer_japan_j_league'], [/saudi pro league/, 'soccer_saudi_arabia_pro_league'],
+    [/belgian pro league|first division a|jupiler pro league/, 'soccer_belgium_first_div'], [/super lig/, 'soccer_turkey_super_league'],
+    [/scottish premiership|premiership scotland/, 'soccer_spl'], [/egyptian premier league/, 'soccer_egyptian_premier_league'],
+    [/africa cup of nations|coupe d afrique des nations|\bcan\b/, 'soccer_africa_cup_of_nations']
   ];
   return hints.find(([re]) => re.test(n))?.[1] || null;
 }
@@ -1559,57 +1571,53 @@ async function getOddsApiSportKey(leagueName) {
   return match?.key || null;
 }
 function comparableTeamName(value) {
-  // Utiliser le même référentiel d'alias que les historiques et calendriers :
-  // « KRC Genk », « Genk » ou « KRC Genk FC » désignent ainsi le même club.
   return normalizeClubName(value);
 }
 function teamNamesMatch(a,b) {
   const x = comparableTeamName(a), y = comparableTeamName(b);
-  if (!x || !y) return false;
-  // Rapprochement exact après normalisation/alias uniquement. Le fuzzy match
-  // par sous-chaîne pouvait associer deux clubs différents partageant un nom.
-  return x === y;
+  // Correspondance exacte après normalisation et alias explicites uniquement.
+  // Pas de sous-chaîne approximative : elle peut confondre deux clubs distincts.
+  return !!x && !!y && x === y;
 }
 async function getOddsApiRowsForFixture(fixture) {
   if (!process.env.THE_ODDS_API_KEY) return [];
   const leagueName = fixture.league?.name || '';
   const sportKey = await getOddsApiSportKey(leagueName);
-  if (!sportKey) { console.info(`[The Odds API] Aucun sport actif correspondant au championnat « ${leagueName} » (${fixture.teams?.home?.name || '?'} - ${fixture.teams?.away?.name || '?'}).`); return []; }
-  let events = oddsApiEventsCache.get(sportKey);
-  if (!events || events.expiresAt <= Date.now()) {
-    // The Odds API attend un timestamp UTC sans millisecondes : YYYY-MM-DDTHH:MM:SSZ.
-    const oddsApiUtcTimestamp = date => date.toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const from = oddsApiUtcTimestamp(new Date(Date.now()-2*60*60*1000));
-    const to = oddsApiUtcTimestamp(new Date(Date.now()+8*24*60*60*1000));
-    const qs = new URLSearchParams({ commenceTimeFrom: from, commenceTimeTo: to, dateFormat: 'iso' });
-    const data = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events?${qs}`);
-    events = { data: Array.isArray(data) ? data : [], expiresAt: Date.now()+20*60*1000 };
-    oddsApiEventsCache.set(sportKey, events);
-    console.info(`[The Odds API] ${sportKey}: ${events.data.length} événement(s) récupéré(s).`);
+  if (!sportKey) {
+    console.info(`[The Odds API] Aucun sport actif correspondant au championnat « ${leagueName} » (${fixture.teams?.home?.name || '?'} - ${fixture.teams?.away?.name || '?'}). Aucun autre championnat ne sera interrogé par approximation.`);
+    return [];
+  }
+  let cached = oddsApiSportOddsCache.get(sportKey);
+  if (!cached || cached.expiresAt <= Date.now()) {
+    const qs = new URLSearchParams({ regions: THE_ODDS_API_REGION, markets: 'h2h,totals,btts', oddsFormat: 'decimal', dateFormat: 'iso' });
+    // Endpoint championnat : récupère les rencontres et leurs cotes en une seule
+    // requête facturée, plutôt qu'une requête supplémentaire par rencontre.
+    const data = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/odds?${qs}`, { reserveCredits: 3 });
+    const events = Array.isArray(data) ? data : [];
+    cached = { data: events, expiresAt: Date.now() + 20 * 60 * 1000 };
+    oddsApiSportOddsCache.set(sportKey, cached);
+    console.info(`[The Odds API] ${sportKey}: ${events.length} événement(s) et cotes récupérés en une requête groupée.`);
   }
   const kickoff = new Date(fixture.fixture.date).getTime();
-  const event = events.data.find(e => teamNamesMatch(e.home_team, fixture.teams.home.name) && teamNamesMatch(e.away_team, fixture.teams.away.name) && Math.abs(new Date(e.commence_time).getTime()-kickoff) <= 18*60*60*1000);
-  if (!event) { console.info(`[The Odds API] Aucun événement correspondant à ${fixture.teams.home.name} - ${fixture.teams.away.name} (${leagueName}); ${events.data.length} événement(s) disponibles dans ${sportKey}.`); return []; }
-  const cacheKey = `${sportKey}:${event.id}`;
-  const cached = oddsApiEventOddsCache.get(cacheKey);
-  let eventOdds;
-  if (cached && cached.expiresAt > Date.now()) eventOdds = cached.data;
-  else {
-    const qs = new URLSearchParams({ regions: THE_ODDS_API_REGION, markets: 'h2h,totals,btts', oddsFormat: 'decimal', dateFormat: 'iso' });
-    eventOdds = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/events/${encodeURIComponent(event.id)}/odds?${qs}`, { reserveCredits: 3 });
-    oddsApiEventOddsCache.set(cacheKey, { data: eventOdds, expiresAt: Date.now()+20*60*1000 });
+  const event = cached.data.find(e => teamNamesMatch(e.home_team, fixture.teams.home.name) && teamNamesMatch(e.away_team, fixture.teams.away.name) && Math.abs(new Date(e.commence_time).getTime()-kickoff) <= 18*60*60*1000);
+  if (!event) {
+    console.info(`[The Odds API] Aucun événement correspondant à ${fixture.teams.home.name} - ${fixture.teams.away.name} (${leagueName}); ${cached.data.length} événement(s) disponibles dans ${sportKey}.`);
+    return [];
   }
-  if (!eventOdds || !Array.isArray(eventOdds.bookmakers)) { console.info(`[The Odds API] Événement ${event.id} trouvé, mais aucune liste de bookmakers exploitable.`); return []; }
-  console.info(`[The Odds API] ${fixture.teams.home.name} - ${fixture.teams.away.name}: ${eventOdds.bookmakers.length} bookmaker(s) reçu(s).`);
-  const bookmakers = eventOdds.bookmakers.map(book => ({
+  if (!Array.isArray(event.bookmakers) || !event.bookmakers.length) {
+    console.info(`[The Odds API] Événement ${event.id} trouvé, mais aucune liste de bookmakers exploitable.`);
+    return [];
+  }
+  console.info(`[The Odds API] ${fixture.teams.home.name} - ${fixture.teams.away.name}: ${event.bookmakers.length} bookmaker(s) reçu(s) depuis le cache groupé.`);
+  const bookmakers = event.bookmakers.map(book => ({
     name: book.title || book.key || 'Bookmaker',
     bets: (book.markets || []).map(market => ({
       name: market.key === 'h2h' ? 'Match Winner' : market.key === 'totals' ? 'Over/Under Goals' : market.key === 'btts' ? 'Both Teams to Score' : market.key,
       values: (market.outcomes || []).map(outcome => {
         let value = outcome.name;
         if (market.key === 'h2h') {
-          if (teamNamesMatch(outcome.name, event.home_team)) value = 'Home';
-          else if (teamNamesMatch(outcome.name, event.away_team)) value = 'Away';
+          if (normalizeClubName(outcome.name) === normalizeClubName(event.home_team)) value = 'Home';
+          else if (normalizeClubName(outcome.name) === normalizeClubName(event.away_team)) value = 'Away';
           else if (normalizeOddsText(outcome.name) === 'draw') value = 'Draw';
         } else if (market.key === 'totals') {
           value = `${outcome.name} ${outcome.point ?? ''}`.trim();
@@ -1620,7 +1628,6 @@ async function getOddsApiRowsForFixture(fixture) {
   }));
   return [{ bookmakers, source: 'The Odds API' }];
 }
-
 function normalizeOddsText(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
 }
@@ -1994,7 +2001,7 @@ function normalizeGoalApiFixture(row) {
   const status = finished ? 'FT' : live ? 'LIVE' : (statusRaw.includes('POST') ? 'PST' : 'NS');
   const scoreHome = row?.score?.fullTime?.home ?? row?.score?.home ?? row?.homeScore ?? row?.goals?.home ?? null;
   const scoreAway = row?.score?.fullTime?.away ?? row?.score?.away ?? row?.awayScore ?? row?.goals?.away ?? null;
-  const league = row?.league?.name || row?.competition?.name || row?.leagueName || row?.competitionName || 'Football';
+  const league = (typeof row?.league === 'string' ? row.league : null) || row?.league?.name || row?.league?.title || (typeof row?.competition === 'string' ? row.competition : null) || row?.competition?.name || row?.competition?.title || row?.tournament?.name || row?.tournament?.title || row?.leagueName || row?.competitionName || row?.tournamentName || 'Football';
   return {
     fixture: { id: `goal-api:${id}`, date: new Date(kickoff).toISOString(), status: { short: status } },
     teams: { home: { id: homeId ? `goal-api-team:${homeId}` : homeName, name: homeName }, away: { id: awayId ? `goal-api-team:${awayId}` : awayName, name: awayName } },
@@ -2257,12 +2264,7 @@ async function runAutomaticPredictionEngine() {
         await markAutoFixtureScanned(fixtureId, 'below_55_rejected');
         const highest = reliableMarkets[0]?.probability;
         const highestModel = rawMarkets.reduce((value, market) => Math.max(value, Number(market.ownProbability) || 0), 0);
-        const rejectionReason = oddsRows.length === 0
-        ? 'aucune cote exploitable reçue pour cette rencontre'
-        : markets.length === 0
-          ? 'aucun marché/cote ne correspond aux marchés calculés ou aux critères avantage/espérance'
-          : 'les marchés associés restent sous le seuil final de 55 %';
-      console.log(`Fixture ${fixtureId} écartée : ${rejectionReason}. Probabilité brute maximale parmi tous les marchés du modèle (non sélectionnable sans cote admissible) : ${highestModel ? highestModel.toFixed(1) + '%' : 'indisponible'} ; meilleure probabilité finale admissible : ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}.`);
+        console.log(`Fixture ${fixtureId} écartée : aucun marché ne satisfait simultanément les critères de cote/avantage/espérance et le seuil de 55 %. Probabilité modèle maximale avant confrontation aux cotes : ${highestModel ? highestModel.toFixed(1) + '%' : 'indisponible'} ; meilleure probabilité finale admissible : ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}.`);
         continue;
       }
       const describeForm = (name, form) => {
@@ -2586,7 +2588,7 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'calendrier et historique d’équipe confrontés aux autres sources ; pas de cotes fournies' },
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'historique local importé confronté au modèle lorsque cinq résultats terminés sont disponibles' },
       { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'calendrier et historique d’équipe ; résultats confrontés aux autres fournisseurs disponibles' },
-      { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'seule source de cotes actuellement branchée au moteur ; les autres fournisseurs contribuent aux calendriers et historiques' }
+      { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'source de cotes actuelle ; récupération groupée par championnat avec cache pour économiser le quota' }
     ];
     res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:false,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:process.env.THE_ODDS_API_KEY?['The Odds API']:[],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
