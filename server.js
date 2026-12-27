@@ -880,12 +880,45 @@ function baseNormalizeClubName(value) {
 // Alias explicites des clubs dont le nom varie selon les calendriers et APIs.
 // La forme canonique sert uniquement au rapprochement : le nom d'origine est conservé.
 const CLUB_ALIAS_GROUPS = [
+  // Clubs suivis dans les historiques récents et leurs variantes fournisseurs.
   ['hearts', 'heart of midlothian'],
   ['hibernian', 'hibs', 'hibernian fc'],
   ['sint-truidense', 'sint-truiden', 'stvv', 'sint-truidense vv'],
   ['anderlecht', 'rsc anderlecht'],
   ['vicenza', 'lr vicenza', 'l r vicenza'],
-  ['arezzo', 'ss arezzo']
+  ['arezzo', 'ss arezzo'],
+  // Écosse : adversaires fréquents de Hearts et Hibernian.
+  ['celtic', 'celtic fc'], ['rangers', 'rangers fc'],
+  ['aberdeen', 'aberdeen fc'], ['dundee united', 'dundee united fc'],
+  ['dundee', 'dundee fc'], ['st mirren', 'saint mirren', 'st mirren fc'],
+  ['motherwell', 'motherwell fc'], ['kilmarnock', 'kilmarnock fc'],
+  ['livingston', 'livingston fc'], ['ross county', 'ross county fc'],
+  ['st johnstone', 'saint johnstone', 'st johnstone fc'],
+  ['falkirk', 'falkirk fc'],
+  // Belgique : adversaires fréquents d'Anderlecht et de Sint-Truidense.
+  ['club brugge', 'club brugge kv', 'brugge'], ['genk', 'krc genk', 'krc genk fc'],
+  ['gent', 'kaa gent', 'ka gent', 'kaa gent fc'],
+  ['royal antwerp', 'royal antwerp fc', 'antwerp'],
+  ['union saint-gilloise', 'union sg', 'royal union saint-gilloise', 'union saint gilloise'],
+  ['standard liege', 'standard de liege', 'standard liege fc'],
+  ['charleroi', 'sporting charleroi', 'sporting charleroi fc'],
+  ['mechelen', 'kv mechelen'], ['cercle brugge', 'cercle brugge ksv'],
+  ['westerlo', 'kvc westerlo'], ['oh leuven', 'oud-heverlee leuven', 'oud heverlee leuven'],
+  ['kortrijk', 'kv kortrijk'], ['eupen', 'k as eupen'],
+  ['beerschot', 'k beerschot va'], ['dender', 'fcv dender eh'],
+  // Angleterre : harmonisation des adversaires des clubs de Premier League.
+  ['manchester city', 'man city'], ['manchester united', 'man united', 'man utd'],
+  ['tottenham hotspur', 'tottenham', 'spurs'], ['newcastle united', 'newcastle'],
+  ['west ham united', 'west ham'], ['wolverhampton wanderers', 'wolves'],
+  ['brighton and hove albion', 'brighton'], ['nottingham forest', 'nottm forest'],
+  ['leicester city', 'leicester'], ['ipswich town', 'ipswich'],
+  ['sheffield united', 'sheffield utd'], ['leeds united', 'leeds'],
+  ['luton town', 'luton'], ['southampton', 'southampton fc'],
+  ['burnley', 'burnley fc'], ['everton', 'everton fc'],
+  ['liverpool', 'liverpool fc'], ['arsenal', 'arsenal fc'],
+  ['chelsea', 'chelsea fc'], ['aston villa', 'aston villa fc'],
+  ['crystal palace', 'crystal palace fc'], ['brentford', 'brentford fc'],
+  ['fulham', 'fulham fc'], ['bournemouth', 'afc bournemouth']
 ];
 const CLUB_ALIAS_LOOKUP = new Map();
 for (const group of CLUB_ALIAS_GROUPS) {
@@ -1202,54 +1235,56 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
       });
     }
   }
-  // Comparaison des adversaires : les fournisseurs utilisent parfois des
-  // variantes (abréviations, suffixes ou noms historiques). On ne rapproche
-  // deux lignes que si le club ciblé joue du même côté, à date proche, et que
-  // les noms adverses sont identiques ou suffisamment proches.
-  const opponentNamesCompatible = (left, right) => {
-    const a = normalizeTeam(left), b = normalizeTeam(right);
-    if (!a || !b) return false;
-    if (a === b || a.includes(b) || b.includes(a)) return true;
-    const ta = new Set(a.split(' ').filter(x => x.length > 1));
-    const tb = new Set(b.split(' ').filter(x => x.length > 1));
-    const common = [...ta].filter(x => tb.has(x)).length;
-    return common > 0 && common / Math.max(ta.size, tb.size) >= 0.6;
-  };
+  // Regrouper les copies du même match (équipes canoniques, coup d'envoi à ±6 h).
+  // Certains fournisseurs inversent exceptionnellement domicile/extérieur : on
+  // reconnaît aussi cette permutation et on remet le score dans le sens du premier relevé.
   candidates.sort((a,b) => new Date(b.fixture.date) - new Date(a.fixture.date));
   const merged = [];
   for (const game of candidates) {
+    const keyHome = normalizeTeam(game.teams.home.name), keyAway = normalizeTeam(game.teams.away.name);
     const time = new Date(game.fixture.date).getTime();
-    const targetIsHome = String(game.teams.home.id) === '__target_team__';
-    const opponentName = targetIsHome ? game.teams.away.name : game.teams.home.name;
     const existing = merged.find(item => {
-      const itemTargetIsHome = String(item.teams.home.id) === '__target_team__';
-      const itemOpponent = itemTargetIsHome ? item.teams.away.name : item.teams.home.name;
-      return itemTargetIsHome === targetIsHome &&
-        Math.abs(new Date(item.fixture.date).getTime() - time) <= 18 * 60 * 60 * 1000 &&
-        opponentNamesCompatible(itemOpponent, opponentName);
+      const sameOrder = normalizeTeam(item.teams.home.name) === keyHome && normalizeTeam(item.teams.away.name) === keyAway;
+      const reverseOrder = normalizeTeam(item.teams.home.name) === keyAway && normalizeTeam(item.teams.away.name) === keyHome;
+      return (sameOrder || reverseOrder) && Math.abs(new Date(item.fixture.date).getTime() - time) <= 6 * 60 * 60 * 1000;
     });
     if (!existing) {
-      merged.push({ ...game, _providers: [game._provider] });
+      merged.push({ ...game, _observations: [{ provider: game._provider, home: Number(game.goals.home), away: Number(game.goals.away) }] });
       continue;
     }
-    const sameScore = Number(existing.goals.home) === Number(game.goals.home) && Number(existing.goals.away) === Number(game.goals.away);
-    if (!sameScore) {
-      existing._conflict = true;
-      existing._conflictingProviders = [...new Set([...(existing._conflictingProviders || existing._providers), game._provider])];
-    } else {
-      existing._providers = [...new Set([...existing._providers, game._provider])];
-    }
+    const reversed = normalizeTeam(existing.teams.home.name) === keyAway && normalizeTeam(existing.teams.away.name) === keyHome;
+    existing._observations.push({
+      provider: game._provider,
+      home: Number(reversed ? game.goals.away : game.goals.home),
+      away: Number(reversed ? game.goals.home : game.goals.away)
+    });
   }
-  const conflicted = merged.filter(x => x._conflict).length;
-  const verifiedRows = merged.filter(x => !x._conflict);
+  // Un désaccord isolé ne doit pas annuler deux confirmations concordantes.
+  // En revanche, une égalité sans majorité indépendante reste écartée.
+  const verifiedRows = [];
+  let conflicted = 0;
+  for (const item of merged) {
+    const scoreGroups = new Map();
+    for (const observation of item._observations) {
+      const key = `${observation.home}-${observation.away}`;
+      if (!scoreGroups.has(key)) scoreGroups.set(key, { home: observation.home, away: observation.away, providers: new Set() });
+      scoreGroups.get(key).providers.add(observation.provider);
+    }
+    const ranked = [...scoreGroups.values()].sort((a,b) => b.providers.size - a.providers.size);
+    if (ranked.length > 1) conflicted++;
+    if (ranked.length > 1 && (ranked[0].providers.size < 2 || ranked[0].providers.size === ranked[1].providers.size)) continue;
+    const winner = ranked[0];
+    verifiedRows.push({
+      ...item,
+      goals: { ...item.goals, home: winner.home, away: winner.away },
+      _providers: [...winner.providers]
+    });
+  }
   const latestFiveRows = verifiedRows.slice(0, 5);
-  const contributingProviders = [...new Set(latestFiveRows.flatMap(x => x._providers || [x._provider]).filter(Boolean))];
-  const verified = verifiedRows.map(({_provider,_providers,_conflict,_conflictingProviders,...game}) => game);
+  const contributingProviders = [...new Set(latestFiveRows.flatMap(x => x._providers || []).filter(Boolean))];
+  const verified = verifiedRows.map(({_provider,_providers,_observations,...game}) => game);
   const combined = summarizeRecentForm(verified, '__target_team__');
-  const providerCounts = forms.map(form => `${form.source || 'Source inconnue'}=${form._games.length}`).join(', ');
-  const retainedProviderCounts = contributingProviders.map(provider => `${provider}=${latestFiveRows.filter(row => (row._providers || [row._provider]).includes(provider)).length}`).join(', ') || 'aucune';
-  console.info(`[Moteur] Sources historiques ${teamName}: ${providerCounts || 'aucune'}.`);
-  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${contributingProviders.length} source(s) ont contribué aux cinq matchs retenus (${retainedProviderCounts}) ; ${conflicted} conflit(s) écarté(s).`);
+  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${contributingProviders.length} source(s) ont contribué aux cinq matchs retenus, ${conflicted} conflit(s) écarté(s).`);
   if (combined.played < 5) {
     console.warn(`[Moteur] ${teamName} écartée : seulement ${combined.played}/5 matchs distincts vérifiables après fusion multi-source.`);
     return null;
@@ -1264,8 +1299,8 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   const sourceConfidence = Math.min(1, weightedSourceScore / 2.5);
   const result = { ...combined, source: sourceLabel, sourcesCompared, sourceCount, sourceConfidence };
   result.comparisonNote = sourceCount >= 2
-    ? `${sourceCount} sources ont contribué aux résultats vérifiés ; historiques fusionnés après dédoublonnage ; ${conflicted} conflit(s) de score écarté(s).`
-    : `Historique fourni par une seule source (${sourceLabel}) ; aucune validation croisée indépendante ; ${conflicted} conflit(s) de score écarté(s).`;
+    ? `${sourceCount} sources ont contribué aux cinq résultats retenus ; historiques dédoublonnés ; ${conflicted} désaccord(s) de score détecté(s), arbitrés par consensus majoritaire ou écartés sans majorité.`
+    : `Historique fourni par une seule source (${sourceLabel}) ; aucune validation croisée indépendante ; ${conflicted} désaccord(s) de score détecté(s).`;
   result.sourceDisagreement = conflicted > 0;
   result._games = undefined;
   return result;

@@ -1,22 +1,26 @@
-DICTATEUR PRONOS — CORRECTIF FUSION DES HISTORIQUES MULTI-SOURCES
+DICTATEUR PRONOS — DERNIÈRE CORRECTION DE FUSION MULTI-SOURCES
 
 Fichiers inclus :
-- server.js : correction ciblée du rapprochement des matchs historiques et logs de diagnostic par fournisseur.
-- index.html : conservé strictement depuis le ZIP précédent, sans modification.
+- server.js : normalisation élargie des noms de clubs et arbitrage des résultats historiques entre fournisseurs.
+- index.html : conservé strictement identique à la version précédente.
 
-Ce correctif :
-1. Conserve les collecteurs historiques existants (Sportmonks, Football-Data.org, OpenFootball, FootyStats et autres sources activées).
-2. Améliore le dédoublonnage lorsque deux sources écrivent des variantes proches du nom de l'adversaire : même équipe ciblée à domicile/extérieur, date à moins de 18 heures et adversaire identique ou suffisamment proche.
-3. Continue d'écarter les résultats contradictoires pour un même match au lieu de choisir arbitrairement un score.
-4. Ajoute dans les logs le nombre de matchs bruts reçus par chaque source et le nombre de matchs retenus par source dans les cinq résultats fusionnés. Cela permet de voir précisément pourquoi une source ne contribue pas au top 5.
-5. Ne change ni les seuils de publication, ni les calculs de probabilités, ni Gemini, ni les règles de montante, ni l'interface.
+Corrections apportées :
+1. Alias élargis pour les adversaires courants en Écosse, Belgique et Angleterre, afin que les mêmes rencontres puissent être reconnues malgré les variantes de noms entre APIs.
+2. Rapprochement d'un même match avec domicile/extérieur inversés par un fournisseur ; les scores sont alors remis dans le sens du premier relevé avant comparaison.
+3. Arbitrage des désaccords de score par consensus indépendant : si au moins deux fournisseurs distincts confirment le même score et qu'ils sont majoritaires, le résultat est conservé. En cas d'égalité ou d'absence de majorité, le match est écarté. Un résultat provenant d'une seule source reste utilisable mais est explicitement signalé comme non confirmé.
+4. Les seuils de pronostics, Gemini, les cotes, les règles de publication automatique, la montante VIP, la base PostgreSQL, l'authentification et l'interface n'ont pas été modifiés.
+5. Aucune variable d'environnement supplémentaire n'est requise.
 
 Installation :
-1. Sauvegarder les fichiers actuels.
-2. Remplacer server.js, index.html et INSTALLATION.txt par ceux de cette archive.
-3. Commit/push sur GitHub puis attendre que Render affiche LIVE.
-4. Vérifier les logs sur Hibernian, Hearts, Sint-Truidense et Anderlecht. Rechercher les lignes « Sources historiques » et « Historique fusionné ».
+- Remplacer uniquement server.js dans le dépôt GitHub par celui du ZIP.
+- Ne pas remplacer index.html : il est inclus à titre de référence et reste inchangé.
+- Commit/push, puis attendre que Render affiche LIVE.
 
-À savoir : un HTTP 403 Football-Data.org signifie que le forfait/abonnement ne permet pas cet endpoint ou cette compétition. Un alias de club ne peut pas corriger cette restriction. OpenFootball et les autres sources continuent de fonctionner indépendamment.
+Contrôles effectués :
+- Syntaxe JavaScript vérifiée avec node --check server.js.
+- Comparaison binaire : index.html est identique au fichier de la version précédente.
 
-Contrôle effectué : node --check server.js (syntaxe valide). Le correctif n'a pas été exécuté contre les API réelles ni contre la base PostgreSQL de production ; la vérification finale se fera dans les logs Render après déploiement.
+Limites connues :
+- Une réponse HTTP 403 de Football-Data.org pour une compétition non incluse dans l'abonnement ne peut pas être corrigée par le rapprochement des noms.
+- Si The Odds API ne propose pas de sport actif correspondant à une compétition, aucune cote ne peut être récupérée pour cette compétition. Cette correction ne modifie pas les clés de sport de The Odds API.
+- Les alias améliorent la correspondance des noms, mais ne créent pas de données lorsqu'un fournisseur ne couvre pas une ligue ou une saison.
