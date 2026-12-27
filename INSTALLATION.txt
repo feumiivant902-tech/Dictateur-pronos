@@ -1,25 +1,31 @@
-DICTATEUR PRONOS — MISE À JOUR ODDfeeds (couverture des championnats)
+PATCH CIBLÉ — DICTATEUR PRONOS
 
-CONTENU
-- server.js : version mise à jour du serveur, basée sur l'intégration OddFeeds déjà en place.
-
-MODIFICATIONS
-- Étend la sélection des pays OddFeeds aux championnats d'Écosse et de Belgique, ainsi qu'aux Pays-Bas, Portugal, Turquie, Arabie saoudite et Irlande, en plus des pays déjà ciblés.
-- Ajoute quelques variantes de noms pour Hearts, Hibernian, Sint-Truidense et Anderlecht.
-- Ajoute des logs de diagnostic indiquant les pays détectés, les championnats/matchs indexés et le nombre de correspondances.
-- Conserve le rapprochement strict des équipes et des dates : aucune association approximative dangereuse.
-- Ne change pas le modèle statistique, Gemini, le seuil de publication de 55 %, la pondération 80/20, les règles de la montante VIP, la base PostgreSQL ni les autres fichiers.
+Fichiers inclus :
+- server.js : ajout des routes de publication/gestion des combinés manuels, du déblocage par crédits et de l'historique des achats de coupons.
+- index.html : ajout du module administrateur « Acheteurs de coupons ».
 
 INSTALLATION
-1. Sauvegarder le server.js actuellement déployé.
-2. Décompresser cette archive.
-3. Remplacer uniquement server.js dans le dépôt GitHub par celui de l'archive.
-4. Vérifier dans Render > Environment que ODDFEEDS_KEY est toujours configurée. Ne jamais publier cette clé.
-5. Enregistrer et lancer le déploiement.
-6. Vérifier les logs OddFeeds : pays prioritaires détectés, index des matchs, correspondances et nombre de bookmakers.
+1. Fais une copie de sauvegarde des deux fichiers actuellement déployés.
+2. Remplace server.js et index.html par ceux de cette archive.
+3. Déploie normalement sur Render.
+4. Au démarrage, PostgreSQL crée automatiquement les nouvelles tables et ajoute les colonnes de suivi nécessaires. Aucune suppression des tables existantes n'est effectuée.
+5. Dans Administration, ouvre « Acheteurs de coupons » pour consulter les achats individuels payés avec des crédits.
+
+COMPTABILISATION
+- Les achats de combinés manuels payés en crédits sont enregistrés avec le nombre exact de crédits dépensés.
+- Les tickets Premium débloqués avec des crédits sont également listés.
+- Les accès accordés par abonnement VIP sont classés séparément et ne sont pas comptés comme achats individuels.
+- Les anciens accès dont l'ancienne base ne permet pas de savoir s'ils provenaient de crédits ou du VIP sont signalés comme « non classés » et exclus du total des achats.
+
+CORRECTION DE LA PUBLICATION DES COMBINÉS
+Le formulaire HTML appelait /api/admin/manual-combinations, mais le server.js fourni ne contenait ni cette route ni les tables associées. Les routes CRUD, la lecture publique et le déblocage des combinés ont été ajoutés. Une réponse JSON 404 est aussi renvoyée pour les routes API inconnues afin d'éviter les réponses HTML invalides.
+
+VÉRIFICATIONS EFFECTUÉES
+- node --check server.js : réussi.
+- Extraction du JavaScript intégré à index.html puis node --check : réussi.
+- Les routes et appels frontend ont été contrôlés statiquement.
+- Aucun test de connexion à la base PostgreSQL de production n'a été exécuté.
+- Aucun déploiement Render ni push GitHub n'a été effectué.
 
 IMPORTANT
-- node --check a été exécuté avec succès sur le fichier fourni.
-- Aucun appel API live ni déploiement Render n'a été réalisé depuis cet environnement.
-- L'intégration OddFeeds conserve pour le moment le marché 1X2. Les identifiants officiels Over/Under et BTTS ne sont pas publiquement vérifiables dans la documentation accessible sans connexion ; ils ne sont donc pas devinés ni activés. Ils pourront être ajoutés après vérification dans la documentation complète ou dans le Playground OddFeeds.
-- L'index de matchs est mis en cache 12 minutes et les cotes 8 minutes ; l'API est limitée à 10 requêtes/minute et 1 000 requêtes/mois sur l'offre gratuite. Le code conserve sa file d'attente et ses limites d'appels.
+Le patch ne modifie pas les sources statistiques, OddFeeds, Gemini, les seuils du moteur, les pronostics automatiques ni l'automatisation des montantes VIP.

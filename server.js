@@ -152,6 +152,28 @@ async function initDatabase() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (user_id, ticket_id)
     );
+    ALTER TABLE unlocks ADD COLUMN IF NOT EXISTS access_type TEXT NOT NULL DEFAULT 'legacy';
+    ALTER TABLE unlocks ADD COLUMN IF NOT EXISTS credits_spent INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS manual_combinations (
+      id BIGSERIAL PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      total_odds NUMERIC(10,3) NOT NULL,
+      access_type TEXT NOT NULL DEFAULT 'free' CHECK (access_type IN ('free','vip','paid')),
+      price_credits INTEGER NOT NULL DEFAULT 1 CHECK (price_credits >= 1),
+      result_status TEXT NOT NULL DEFAULT 'pending' CHECK (result_status IN ('pending','won','lost')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS manual_combination_unlocks (
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      combination_id BIGINT NOT NULL REFERENCES manual_combinations(id) ON DELETE CASCADE,
+      credits_spent INTEGER NOT NULL DEFAULT 1,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, combination_id)
+    );
+    CREATE INDEX IF NOT EXISTS manual_combination_unlocks_created_idx
+      ON manual_combination_unlocks(created_at DESC);
     CREATE TABLE IF NOT EXISTS announcements (
       id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
       priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal','important','urgent')),
@@ -3655,7 +3677,7 @@ app.get('/api/tickets', async (req, res) => {
     if (u && !isAdmin) {
       const active = await pool.query('SELECT 1 FROM users WHERE id=$1 AND premium_until>NOW()', [uid]);
       if (active.rowCount) {
-        await pool.query("INSERT INTO unlocks(user_id,ticket_id) SELECT $1,id FROM tickets WHERE status='published' AND result_status='pending' AND (is_premium=TRUE OR is_montante=TRUE) ON CONFLICT DO NOTHING", [uid]);
+        await pool.query("INSERT INTO unlocks(user_id,ticket_id,access_type,credits_spent) SELECT $1,id,'subscription',0 FROM tickets WHERE status='published' AND result_status='pending' AND (is_premium=TRUE OR is_montante=TRUE) ON CONFLICT DO NOTHING", [uid]);
       }
     }
     const result = await pool.query(`
@@ -3699,11 +3721,15 @@ app.post('/api/tickets/:id/unlock', user, async (req, res) => {
     const already = await client.query('SELECT 1 FROM unlocks WHERE user_id=$1 AND ticket_id=$2', [req.session.user.id, id]);
     if (already.rowCount) { await client.query('COMMIT'); return res.json({ ok: true }); }
     const premium = await client.query('SELECT 1 FROM users WHERE id=$1 AND premium_until>NOW()', [req.session.user.id]);
+    let accessType = 'subscription';
+    let creditsSpent = 0;
     if (!premium.rowCount) {
       const debit = await client.query('UPDATE users SET credits=credits-1 WHERE id=$1 AND credits>=1', [req.session.user.id]);
       if (debit.rowCount === 0) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Crédit insuffisant.' }); }
+      accessType = 'credits';
+      creditsSpent = 1;
     }
-    await client.query('INSERT INTO unlocks(user_id,ticket_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [req.session.user.id, id]);
+    await client.query('INSERT INTO unlocks(user_id,ticket_id,access_type,credits_spent) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING', [req.session.user.id, id, accessType, creditsSpent]);
     await client.query('COMMIT');
     res.json({ ok: true });
   } catch (error) { await client.query('ROLLBACK'); console.error(error); res.status(500).json({ error: 'Impossible de débloquer ce ticket.' }); }
@@ -3828,6 +3854,181 @@ app.get('/api/admin/payments', admin, async (req, res) => {
     res.json({ payments: r.rows });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les paiements.' }); }
 });
+
+// Combinés manuels : publication, accès et achats individuels.
+app.get('/api/manual-combinations', async (req, res) => {
+  try {
+    const uid = req.session.user?.id || 0;
+    const isAdmin = !!req.session.user?.is_admin;
+    const r = await pool.query(`
+      SELECT c.*,
+        CASE WHEN c.access_type='free' OR $2::boolean
+          OR (c.access_type='vip' AND EXISTS(SELECT 1 FROM users u WHERE u.id=$1 AND u.premium_until>NOW()))
+          OR EXISTS(SELECT 1 FROM manual_combination_unlocks x WHERE x.user_id=$1 AND x.combination_id=c.id)
+          THEN TRUE ELSE FALSE END AS unlocked
+      FROM manual_combinations c
+      ORDER BY c.id DESC
+      LIMIT 200
+    `, [uid, isAdmin]);
+    res.json({ combinations: r.rows.map(c => ({...c, id:Number(c.id), content:c.unlocked ? c.content : null})) });
+  } catch (error) {
+    console.error('Chargement combinés manuels:', error);
+    res.status(500).json({ error: 'Impossible de charger les combinés.' });
+  }
+});
+
+app.post('/api/manual-combinations/:id/unlock', user, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({error:'Combiné invalide.'});
+    await client.query('BEGIN');
+    const combo = await client.query("SELECT * FROM manual_combinations WHERE id=$1 FOR UPDATE", [id]);
+    if (!combo.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({error:'Combiné introuvable.'}); }
+    if (combo.rows[0].access_type !== 'paid') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({error:'Ce combiné ne se débloque pas avec des crédits.'});
+    }
+    const already = await client.query('SELECT 1 FROM manual_combination_unlocks WHERE user_id=$1 AND combination_id=$2', [req.session.user.id,id]);
+    if (already.rowCount) { await client.query('COMMIT'); return res.json({ok:true}); }
+    const cost = Math.max(1, Number(combo.rows[0].price_credits) || 1);
+    const debit = await client.query('UPDATE users SET credits=credits-$1 WHERE id=$2 AND credits >= $1', [cost,req.session.user.id]);
+    if (!debit.rowCount) { await client.query('ROLLBACK'); return res.status(400).json({error:`Crédit insuffisant. Ce combiné coûte ${cost} crédit(s).`}); }
+    await client.query(
+      'INSERT INTO manual_combination_unlocks(user_id,combination_id,credits_spent) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+      [req.session.user.id,id,cost]
+    );
+    await client.query('COMMIT');
+    res.json({ok:true});
+  } catch (error) {
+    await client.query('ROLLBACK').catch(()=>{});
+    console.error('Déblocage combiné manuel:',error);
+    res.status(500).json({error:'Impossible de débloquer ce combiné.'});
+  } finally { client.release(); }
+});
+
+app.get('/api/admin/manual-combinations', admin, async (req,res) => {
+  try {
+    const r = await pool.query('SELECT * FROM manual_combinations ORDER BY id DESC LIMIT 300');
+    res.json({combinations:r.rows.map(c=>({...c,id:Number(c.id)}))});
+  } catch(error) {
+    console.error('Admin combinés manuels:',error);
+    res.status(500).json({error:'Impossible de charger les combinés manuels.'});
+  }
+});
+
+app.post('/api/admin/manual-combinations', admin, async (req,res) => {
+  try {
+    const title=String(req.body.title||'').trim().slice(0,160);
+    const content=String(req.body.content||'').trim().slice(0,20000);
+    const odds=Number(req.body.total_odds);
+    const access=String(req.body.access_type||'free');
+    const price=Math.max(1,Math.min(10000,Math.floor(Number(req.body.price_credits)||1)));
+    if(!content) return res.status(400).json({error:'Collez le contenu complet du combiné.'});
+    if(!Number.isFinite(odds)||odds<1||odds>100000) return res.status(400).json({error:'Saisissez une cote totale valide.'});
+    if(!['free','vip','paid'].includes(access)) return res.status(400).json({error:'Type d’accès invalide.'});
+    const r=await pool.query(
+      'INSERT INTO manual_combinations(title,content,total_odds,access_type,price_credits) VALUES($1,$2,$3,$4,$5) RETURNING id',
+      [title,content,odds,access,price]
+    );
+    res.json({ok:true,id:Number(r.rows[0].id)});
+  } catch(error) {
+    console.error('Publication combiné manuel:',error);
+    res.status(500).json({error:'Impossible de publier le combiné.'});
+  }
+});
+
+app.put('/api/admin/manual-combinations/:id', admin, async (req,res) => {
+  try {
+    const id=Number(req.params.id);
+    const title=String(req.body.title||'').trim().slice(0,160);
+    const content=String(req.body.content||'').trim().slice(0,20000);
+    const odds=Number(req.body.total_odds);
+    const access=String(req.body.access_type||'free');
+    const price=Math.max(1,Math.min(10000,Math.floor(Number(req.body.price_credits)||1)));
+    if(!Number.isSafeInteger(id)||id<=0||!content) return res.status(400).json({error:'Données du combiné invalides.'});
+    if(!Number.isFinite(odds)||odds<1||odds>100000) return res.status(400).json({error:'Saisissez une cote totale valide.'});
+    if(!['free','vip','paid'].includes(access)) return res.status(400).json({error:'Type d’accès invalide.'});
+    const r=await pool.query(
+      'UPDATE manual_combinations SET title=$1,content=$2,total_odds=$3,access_type=$4,price_credits=$5,updated_at=NOW() WHERE id=$6',
+      [title,content,odds,access,price,id]
+    );
+    if(!r.rowCount) return res.status(404).json({error:'Combiné introuvable.'});
+    res.json({ok:true});
+  } catch(error) {
+    console.error('Modification combiné manuel:',error);
+    res.status(500).json({error:'Impossible de modifier le combiné.'});
+  }
+});
+
+app.post('/api/admin/manual-combinations/:id/result', admin, async (req,res) => {
+  try {
+    const result=String(req.body.result_status||'');
+    if(!['pending','won','lost'].includes(result)) return res.status(400).json({error:'Résultat invalide.'});
+    const r=await pool.query('UPDATE manual_combinations SET result_status=$1,updated_at=NOW() WHERE id=$2',[result,Number(req.params.id)]);
+    if(!r.rowCount) return res.status(404).json({error:'Combiné introuvable.'});
+    res.json({ok:true});
+  } catch(error) {
+    console.error('Résultat combiné manuel:',error);
+    res.status(500).json({error:'Impossible de mettre à jour le résultat.'});
+  }
+});
+
+app.delete('/api/admin/manual-combinations/:id', admin, async (req,res) => {
+  try {
+    const r=await pool.query('DELETE FROM manual_combinations WHERE id=$1',[Number(req.params.id)]);
+    if(!r.rowCount) return res.status(404).json({error:'Combiné introuvable.'});
+    res.json({ok:true});
+  } catch(error) {
+    console.error('Suppression combiné manuel:',error);
+    res.status(500).json({error:'Impossible de supprimer le combiné.'});
+  }
+});
+
+// Historique des coupons effectivement payés avec des crédits.
+// Les accès inclus dans un abonnement VIP et les anciennes lignes non classifiables sont exclus.
+app.get('/api/admin/coupon-purchases', admin, async (req,res) => {
+  try {
+    const [purchases, summary] = await Promise.all([
+      pool.query(`
+        SELECT * FROM (
+          SELECT 'Pronostic Premium'::text AS coupon_type,
+            t.id AS coupon_id,
+            COALESCE(t.prediction, t.home || ' - ' || t.away) AS coupon_name,
+            u.name AS user_name, u.email AS user_email,
+            x.credits_spent, x.created_at AS purchased_at
+          FROM unlocks x
+          JOIN users u ON u.id=x.user_id
+          JOIN tickets t ON t.id=x.ticket_id
+          WHERE x.access_type='credits'
+          UNION ALL
+          SELECT 'Combiné manuel'::text AS coupon_type,
+            c.id AS coupon_id, COALESCE(NULLIF(c.title,''),'Combiné #'||c.id) AS coupon_name,
+            u.name AS user_name, u.email AS user_email,
+            x.credits_spent, x.created_at AS purchased_at
+          FROM manual_combination_unlocks x
+          JOIN users u ON u.id=x.user_id
+          JOIN manual_combinations c ON c.id=x.combination_id
+        ) purchases
+        ORDER BY purchased_at DESC
+        LIMIT 500
+      `),
+      pool.query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM unlocks WHERE access_type='credits') +
+          (SELECT COUNT(*)::int FROM manual_combination_unlocks) AS total_purchases,
+          (SELECT COALESCE(SUM(credits_spent),0)::int FROM unlocks WHERE access_type='credits') +
+          (SELECT COALESCE(SUM(credits_spent),0)::int FROM manual_combination_unlocks) AS total_credits,
+          (SELECT COUNT(*)::int FROM unlocks WHERE access_type='legacy') AS legacy_unclassified
+      `)
+    ]);
+    res.json({purchases:purchases.rows,summary:summary.rows[0]});
+  } catch(error) {
+    console.error('Historique achats coupons:',error);
+    res.status(500).json({error:'Impossible de charger les acheteurs de coupons.'});
+  }
+});
+
 app.delete('/api/admin/tickets/:id', admin, async (req, res) => {
   try { await pool.query('DELETE FROM tickets WHERE id=$1', [Number(req.params.id)]); res.json({ ok: true }); }
   catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de supprimer le pronostic.' }); }
@@ -3843,6 +4044,8 @@ app.post('/api/admin/payments/:id/reject', admin, async (req, res) => {
   try { await pool.query("UPDATE payments SET status='rejected' WHERE id=$1 AND status='pending'", [Number(req.params.id)]); res.json({ ok: true }); }
   catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de refuser la demande.' }); }
 });
+
+app.all('/api/*', (req,res) => res.status(404).json({error:'Route API introuvable.'}));
 
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
