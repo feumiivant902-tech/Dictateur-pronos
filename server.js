@@ -868,15 +868,38 @@ async function getSportmonksTeamForm(teamId, teamName) {
 
 // Normalisation commune des noms de clubs pour éviter les doublons dus aux
 // suffixes de présentation (FC, AFC, CF, SC, Club) entre fournisseurs.
-function normalizeClubName(value) {
-  // Retirer la ponctuation avant les suffixes : « Brentford F.C. »
-  // doit devenir « brentford », et non « brentford . ».
+function baseNormalizeClubName(value) {
+  // Normalisation de base commune à tous les fournisseurs.
   return normalizeOddsText(value)
     .replace(/\./g, '')
     .replace(/'/g, ' ')
     .replace(/\b(?:fc|afc|cf|sc|club)\b/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+// Alias explicites des clubs dont le nom varie selon les calendriers et APIs.
+// La forme canonique sert uniquement au rapprochement : le nom d'origine est conservé.
+const CLUB_ALIAS_GROUPS = [
+  ['hearts', 'heart of midlothian'],
+  ['hibernian', 'hibs', 'hibernian fc'],
+  ['sint-truidense', 'sint-truiden', 'stvv', 'sint-truidense vv'],
+  ['anderlecht', 'rsc anderlecht'],
+  ['vicenza', 'lr vicenza', 'l r vicenza'],
+  ['arezzo', 'ss arezzo']
+];
+const CLUB_ALIAS_LOOKUP = new Map();
+for (const group of CLUB_ALIAS_GROUPS) {
+  const canonical = baseNormalizeClubName(group[0]);
+  for (const alias of group) CLUB_ALIAS_LOOKUP.set(baseNormalizeClubName(alias), canonical);
+}
+function normalizeClubName(value) {
+  const base = baseNormalizeClubName(value);
+  return CLUB_ALIAS_LOOKUP.get(base) || base;
+}
+function clubSearchTerms(value) {
+  const canonical = normalizeClubName(value);
+  const group = CLUB_ALIAS_GROUPS.find(items => items.some(alias => baseNormalizeClubName(alias) === canonical));
+  return [...new Set([String(value || '').trim(), ...(group || [])].filter(Boolean))];
 }
 function resolveTeamIdForRows(rows, teamName) {
   const wanted = normalizeClubName(teamName);
@@ -959,17 +982,18 @@ async function getCollectiveTodayFixtures() {
 
 async function getFootyStatsTeamForm(teamName) {
   if (!teamName) return null;
-  const wanted = normalizeOddsText(teamName);
+  const wanted = normalizeClubName(teamName);
+  const searchTerms = clubSearchTerms(teamName).map(term => `%${term.replace(/[\\%_]/g, '')}%`);
+  const searchClauses = searchTerms.map((_, index) => `(LOWER(home_name) LIKE LOWER($${index+1}) OR LOWER(away_name) LIKE LOWER($${index+1}))`);
   const result = await pool.query(`
     SELECT match_date,home_name,away_name,match_status,raw_data
     FROM consensus_footystats_matches
-    WHERE match_date IS NOT NULL
-      AND (LOWER(home_name) LIKE LOWER($1) OR LOWER(away_name) LIKE LOWER($1))
+    WHERE match_date IS NOT NULL AND (${searchClauses.join(' OR ')})
     ORDER BY match_date DESC LIMIT 500
-  `, [`%${String(teamName).trim().replace(/[\\%_]/g, '')}%`]);
+  `, searchTerms);
   const rows = [];
   for (const row of result.rows) {
-    const home = normalizeOddsText(row.home_name), away = normalizeOddsText(row.away_name);
+    const home = normalizeClubName(row.home_name), away = normalizeClubName(row.away_name);
     if (home !== wanted && away !== wanted) continue;
     const raw = row.raw_data && typeof row.raw_data === 'object' ? row.raw_data : {};
     const rawHg = raw.homeGoalCount ?? raw.home_goals ?? raw.home_score ?? raw.homeScore ?? raw.home_team_score;
@@ -1001,7 +1025,7 @@ async function getFootyStatsTeamForm(teamName) {
 // Import quotidien des résultats terminés dans PostgreSQL ; cette source
 // enrichit l'historique du modèle mais ne sert jamais aux matchs en direct.
 const OPENFOOTBALL_BASE = 'https://raw.githubusercontent.com/openfootball/football.json/master';
-const OPENFOOTBALL_DEFAULT_LEAGUES = ['en.1','en.2','de.1','es.1','it.1','fr.1','pt.1','nl.1'];
+const OPENFOOTBALL_DEFAULT_LEAGUES = ['en.1','en.2','en.3','en.4','de.1','de.2','es.1','es.2','it.1','it.2','fr.1','fr.2','pt.1','nl.1','sco.1','be.1','at.1','gr.1','tr.1'];
 let openFootballSyncPromise = null;
 let openFootballLastSyncAt = 0;
 const OPENFOOTBALL_SYNC_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1087,12 +1111,14 @@ async function getOpenFootballTeamForm(teamName) {
   try { await syncOpenFootballData(); }
   catch (error) { console.warn('[OpenFootball] Synchronisation historique impossible :',error.message || error); }
   const wanted = normalizeClubName(teamName);
+  const searchTerms = clubSearchTerms(teamName).map(term => `%${term.replace(/[\\%_]/g,'')}%`);
+  const searchClauses = searchTerms.map((_, index) => `(LOWER(home_name) LIKE LOWER($${index+1}) OR LOWER(away_name) LIKE LOWER($${index+1}))`);
   const result = await pool.query(`
     SELECT match_id,match_date,home_name,away_name,home_goals,away_goals,league_name
     FROM consensus_openfootball_matches
-    WHERE LOWER(home_name) LIKE LOWER($1) OR LOWER(away_name) LIKE LOWER($1)
-    ORDER BY match_date DESC LIMIT 300
-  `,[`%${String(teamName).trim().replace(/[\\%_]/g,'')}%`]);
+    WHERE ${searchClauses.join(' OR ')}
+    ORDER BY match_date DESC LIMIT 500
+  `,searchTerms);
   const rows = result.rows.filter(row => normalizeClubName(row.home_name) === wanted || normalizeClubName(row.away_name) === wanted).map(row => ({
     fixture:{id:`openfootball:${row.match_id}`,date:new Date(row.match_date).toISOString(),status:{short:'FT'}},
     teams:{home:{id:row.home_name,name:row.home_name},away:{id:row.away_name,name:row.away_name}},
@@ -1211,12 +1237,14 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
     return null;
   }
 
-  // Pondération de la fiabilité des sources ayant confirmé les résultats retenus.
-  const weights = { 'Sportmonks': 1.25, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
+  // Indice descriptif de diversité/fiabilité des sources ayant confirmé les résultats retenus.
+  const weights = { 'Sportmonks': 1.25, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'OpenFootball': 0.95, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
   const sourcesCompared = contributingProviders;
   const sourceCount = sourcesCompared.length;
   const sourceLabel = sourceCount >= 2 ? 'Consensus multi-sources' : (sourcesCompared[0] || 'Source unique');
-  const result = { ...combined, source: sourceLabel, sourcesCompared, sourceCount };
+  const weightedSourceScore = sourcesCompared.reduce((sum, name) => sum + (weights[name] || 0.5), 0);
+  const sourceConfidence = Math.min(1, weightedSourceScore / 2.5);
+  const result = { ...combined, source: sourceLabel, sourcesCompared, sourceCount, sourceConfidence };
   result.comparisonNote = sourceCount >= 2
     ? `${sourceCount} sources ont contribué aux résultats vérifiés ; historiques fusionnés après dédoublonnage ; ${conflicted} conflit(s) de score écarté(s).`
     : `Historique fourni par une seule source (${sourceLabel}) ; aucune validation croisée indépendante ; ${conflicted} conflit(s) de score écarté(s).`;
