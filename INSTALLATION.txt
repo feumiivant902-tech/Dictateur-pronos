@@ -1,37 +1,31 @@
-DICTATEUR PRONOS — INTÉGRATION DES AVIS PRÉDICTIFS OUVERTS
+DICTATEUR PRONOS — CORRECTION CIBLÉE THE OPEN MODEL
 
-Fichiers inclus :
-- server.js : ajout de deux flux publics d'avis prédictifs avec licence CC BY 4.0.
-- index.html : conservé strictement identique à la version précédente.
+Cette archive corrige uniquement le connecteur d'avis prédictifs The Open Model dans server.js.
 
-Nouvelles sources consultatives :
-1. The Open Model : https://theopenmodel.com/data/predictions.json
-   - Probabilités 1X2 publiques des rencontres publiées avant le coup d'envoi.
-   - Licence CC BY 4.0 ; attribution The Open Model et lien vers theopenmodel.com.
-2. Football Analytics : https://footballanalytics.pro/data/upcoming.json
-   - Avis 1X2 public pour les rencontres à venir ; les probabilités détaillées des matchs à venir ne sont pas incluses dans ce flux.
-   - Licence CC BY 4.0 ; attribution Football Analytics et lien vers footballanalytics.pro/data.
+Source officielle vérifiée :
+https://theopenmodel.com/data/predictions.json
+Documentation et licence : https://theopenmodel.com/data/
+Licence des données : CC BY 4.0 (attribution obligatoire à The Open Model avec lien vers https://theopenmodel.com/).
 
-Fonctionnement :
-- Les flux sont consultés côté serveur, sans clé API et sans nouvel abonnement.
-- Cache de 30 minutes ; délai maximal de 9 secondes par source.
-- Une panne ou une réponse invalide d'une source n'interrompt pas le moteur.
-- Rapprochement par équipes normalisées et coup d'envoi à +/- 6 heures.
-- Les avis sont ajoutés comme contexte consultatif à l'analyse et au contrôle Gemini.
-- Ils ne modifient pas les probabilités, les cotes, la pondération 80/20, le seuil de 55 %, le quota, les dates ni la sélection du moteur.
-- Les avis futurs sont filtrés sur une fenêtre de 10 jours et les matchs terminés sont ignorés.
-- Attribution CC BY 4.0 ajoutée à l'analyse lorsque des avis sont effectivement rapprochés.
+Corrections apportées :
+- Le connecteur utilise uniquement The Open Model. Football Analytics a été retiré de ce patch ciblé.
+- Lecture du véritable format JSON : objet contenant "rows", avec "date", "home", "away", "p.h", "p.d", "p.a", "pick" et "lockedOn".
+- Validation des probabilités (valeurs entre 0 et 1 et somme proche de 1).
+- Normalisation de quelques noms de clubs différents entre le calendrier DICTATEUR PRONOS et The Open Model, notamment Coventry/Coventry City et Forest/Nottingham Forest.
+- Logs plus explicites : nombre de lignes lues, rencontres futures disponibles et date de mise à jour du flux.
+- Cache de 30 minutes et délai maximal de 12 secondes. En cas de panne, le moteur continue sans cette source.
+- Les avis restent consultatifs : ils ne modifient pas les probabilités propres au moteur, la pondération 80/20, le seuil de 55 %, les cotes, les dates ni la sélection des pronostics.
+- Attribution CC BY 4.0 ajoutée à l'analyse lorsqu'un avis est effectivement rapproché d'un match.
 
 Installation :
-- Remplacer uniquement server.js dans le dépôt GitHub par celui du ZIP.
-- Ne pas remplacer index.html : il est inclus à titre de référence et reste inchangé.
-- Aucun nouvel environnement Render, aucune clé et aucune migration PostgreSQL ne sont nécessaires.
-- Commit/push, puis attendre que Render affiche LIVE.
+1. Remplacer uniquement server.js dans le dépôt GitHub par celui de cette archive.
+2. Ne pas remplacer index.html : il est inclus uniquement comme copie de référence, inchangée.
+3. Aucun nouvel environnement Render, aucune clé API et aucune migration PostgreSQL ne sont nécessaires.
+4. Commit/push puis attendre que Render affiche LIVE.
 
-Contrôles effectués localement :
-- Syntaxe JavaScript vérifiée avec node --check server.js.
-- ZIP vérifié et index.html comparé au fichier de la version de base : inchangé.
-- Les appels HTTP aux deux sources sont isolés et échouent sans bloquer le moteur.
+Vérifications locales effectuées :
+- node --check server.js : réussi avec Node.js 22.
+- Test isolé du parseur sur un exemple correspondant exactement au schéma JSON officiel : réussi.
+- index.html comparé à la version précédente : inchangé.
 
-Limite :
-- Le conteneur de préparation ne permet pas de joindre directement les serveurs externes. Les réponses HTTP en production devront donc être confirmées dans les logs Render après déploiement.
+Important : la disponibilité du flux au moment de l'exécution Render devra être confirmée par les nouveaux logs [Avis externes].
