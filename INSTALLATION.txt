@@ -1,54 +1,25 @@
-DICTATEUR PRONOS — INTÉGRATION GOAL API DANS LE COLLECTIF DES PRONOSTICS GRATUITS
+DICTATEUR PRONOS — MISE À JOUR ODDfeeds (couverture des championnats)
 
-Cette archive ajoute GOAL API au moteur multi-sources des pronostics gratuits uniquement.
-Le parcours VIP / Montante VIP n'est pas raccordé à GOAL API et reste inchangé.
+CONTENU
+- server.js : version mise à jour du serveur, basée sur l'intégration OddFeeds déjà en place.
 
-Correctifs complémentaires dans server.js :
-- Correspondance des clubs basée sur les alias explicites (dont Al Nassr, Al Wasl, Modena et Palermo), sans rapprochement approximatif par sous-chaîne.
-- Correction des identifiants The Odds API pour la Saudi Pro League et la Bundesliga 2 ; l’AFC Champions League Elite n’est plus envoyée à tort vers la Ligue des champions UEFA.
-- Récupération groupée des cotes par championnat avec cache de 20 minutes : une seule requête de cotes par championnat et fenêtre de cache, au lieu d’une requête par match. Le plafond de 450 crédits mensuels reste inchangé.
-- Si un championnat n’est pas clairement identifié ou n’est pas couvert par The Odds API, le moteur le signale et ne choisit pas arbitrairement une autre compétition.
+MODIFICATIONS
+- Étend la sélection des pays OddFeeds aux championnats d'Écosse et de Belgique, ainsi qu'aux Pays-Bas, Portugal, Turquie, Arabie saoudite et Irlande, en plus des pays déjà ciblés.
+- Ajoute quelques variantes de noms pour Hearts, Hibernian, Sint-Truidense et Anderlecht.
+- Ajoute des logs de diagnostic indiquant les pays détectés, les championnats/matchs indexés et le nombre de correspondances.
+- Conserve le rapprochement strict des équipes et des dates : aucune association approximative dangereuse.
+- Ne change pas le modèle statistique, Gemini, le seuil de publication de 55 %, la pondération 80/20, les règles de la montante VIP, la base PostgreSQL ni les autres fichiers.
 
-Fonctionnalités GOAL API déjà présentes dans server.js :
-- Authentification sécurisée par Authorization: Bearer avec GOAL_API_KEY.
-- Collecte des calendriers des quatre journées à venir via /fixtures/date/:date.
-- Normalisation des matchs, équipes, identifiants, dates UTC et statuts.
-- Fusion/dédoublonnage avec les sources calendrier déjà présentes.
-- Récupération des résultats récents d'une équipe via /teams/:id/results lorsque l'identifiant GOAL API est disponible.
-- Participation au contrôle croisé des historiques avec les autres fournisseurs.
-- Cache mémoire (25 minutes pour calendriers, 6 heures pour historiques), délais d'attente et pause automatique après HTTP 429.
-- Logs [GOAL API] pour les rencontres reçues, erreurs et quota restant lorsqu'il est communiqué.
-- Aucun appel aux endpoints de cotes ou prédictions propriétaires de GOAL API.
+INSTALLATION
+1. Sauvegarder le server.js actuellement déployé.
+2. Décompresser cette archive.
+3. Remplacer uniquement server.js dans le dépôt GitHub par celui de l'archive.
+4. Vérifier dans Render > Environment que ODDFEEDS_KEY est toujours configurée. Ne jamais publier cette clé.
+5. Enregistrer et lancer le déploiement.
+6. Vérifier les logs OddFeeds : pays prioritaires détectés, index des matchs, correspondances et nombre de bookmakers.
 
-Installation :
-1. Remplacer uniquement server.js dans le dépôt GitHub par celui de cette archive.
-2. Conserver index.html et les autres fichiers existants.
-3. Dans Render > Environment, vérifier que GOAL_API_KEY existe. Ne pas publier sa valeur.
-4. Commit/push puis attendre que Render affiche LIVE.
-5. Consulter les logs et rechercher [GOAL API]. Une réponse HTTP 401 indique une clé refusée ; 403 des droits insuffisants ; 429 une limite/quota ; 5xx une panne fournisseur.
-
-Périmètre :
-- GOAL API est activé uniquement lors de la collecte du moteur automatique des pronostics gratuits.
-- La collecte Montante VIP et les autres parcours qui appellent getCollectiveTodayFixtures() sans option ne consultent pas GOAL API.
-- Les règles de seuil, pondération 80/20, Gemini, PostgreSQL, interface et sélection des marchés ne sont pas modifiées. La montante VIP reste hors de l’intégration GOAL API ; le cache groupé des cotes est partagé uniquement par le connecteur The Odds API déjà utilisé par le moteur.
-
-Important — droits d'utilisation :
-Les conditions officielles GOAL API précisent que l'intégration des données dans des produits de paris peut nécessiter des licences supplémentaires auprès des ayants droit. L'ajout technique ne constitue pas une autorisation juridique. Avant d'exploiter ces données dans un service commercial de pronostics, demander une confirmation écrite à GOAL API et vérifier les droits applicables aux compétitions. Le VIP reste hors périmètre de ce patch.
-
-Vérifications locales :
-- node --check server.js doit réussir avec Node.js 22.
-- Le fonctionnement réel de la clé et la couverture effective doivent être confirmés après déploiement via les logs Render ; ils ne peuvent pas être testés depuis cet environnement.
-
-
-Limites de couverture des cotes :
-- Le catalogue officiel consulté de The Odds API liste la Ligue des champions UEFA mais pas l’AFC Champions League Elite. Le correctif évite donc la fausse correspondance UEFA ; il ne crée pas de cotes là où le fournisseur n’en propose pas.
-- Aucune nouvelle source de cotes gratuite n’a été branchée dans cette archive : les offres gratuites trouvées avec restriction à l’usage personnel/interne ne sont pas adaptées à un site public avec accès VIP payant sans autorisation commerciale écrite.
-- Le quota The Odds API déjà consommé ne peut pas être restauré par ce correctif. L’optimisation réduira les consommations futures après disponibilité du quota.
-
-
-CORRECTIF QUOTAS ET PROTECTION SPORTMONKS (27/12/2026)
-- Les appels Sportmonks sont désormais sérialisés avec un intervalle minimal de 800 ms.
-- Après HTTP 429, toutes les routes Sportmonks sont suspendues jusqu'au Retry-After ; si cet en-tête manque, pause d'une heure (fenêtre de reset documentée).
-- Le plafond mensuel The Odds API est mémorisé pour le mois en cours : une fois atteint, le moteur cesse les tentatives répétées et reprend automatiquement au mois suivant.
-- Aucun seuil de publication, calcul de probabilité, marché, clé API, règle VIP ou règle de montante n'a été modifié.
-- Aucune nouvelle source de cotes n'est activée : les offres gratuites trouvées peuvent être limitées à l'usage interne et ne donnent pas nécessairement des droits d'affichage commercial.
+IMPORTANT
+- node --check a été exécuté avec succès sur le fichier fourni.
+- Aucun appel API live ni déploiement Render n'a été réalisé depuis cet environnement.
+- L'intégration OddFeeds conserve pour le moment le marché 1X2. Les identifiants officiels Over/Under et BTTS ne sont pas publiquement vérifiables dans la documentation accessible sans connexion ; ils ne sont donc pas devinés ni activés. Ils pourront être ajoutés après vérification dans la documentation complète ou dans le Playground OddFeeds.
+- L'index de matchs est mis en cache 12 minutes et les cotes 8 minutes ; l'API est limitée à 10 requêtes/minute et 1 000 requêtes/mois sur l'offre gratuite. Le code conserve sa file d'attente et ses limites d'appels.

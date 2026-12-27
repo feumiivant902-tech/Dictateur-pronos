@@ -921,10 +921,10 @@ function baseNormalizeClubName(value) {
 // La forme canonique sert uniquement au rapprochement : le nom d'origine est conservé.
 const CLUB_ALIAS_GROUPS = [
   // Clubs suivis dans les historiques récents et leurs variantes fournisseurs.
-  ['hearts', 'heart of midlothian'],
+  ['hearts', 'heart of midlothian', 'heart of midlothian fc'],
   ['hibernian', 'hibs', 'hibernian fc'],
-  ['sint-truidense', 'sint-truiden', 'stvv', 'sint-truidense vv'],
-  ['anderlecht', 'rsc anderlecht'],
+  ['sint-truidense', 'sint-truiden', 'stvv', 'sint-truidense vv', 'sint truiden vv', 'st truiden'],
+  ['anderlecht', 'rsc anderlecht', 'rsc anderlecht fc'],
   // Clubs rencontrés dans les calendriers GOAL API et les compétitions internationales.
   ['al nassr', 'al-nassr', 'al nassr fc', 'al-nassr fc'],
   ['al wasl', 'al-wasl', 'al wasl fc'],
@@ -1961,8 +1961,9 @@ async function getOddFeedsMatchIndex() {
   if (!Array.isArray(countries) || !countries.length) return [];
   // Priorité aux championnats majeurs demandés ; inclut les compétitions
   // internationales lorsque le fournisseur les classe sous Europe/World.
-  const wanted = new Set(['england','spain','italy','germany','france','cameroon','europe','world','international']);
+  const wanted = new Set(['england','scotland','belgium','netherlands','portugal','spain','italy','germany','france','turkey','saudi arabia','ireland','cameroon','europe','world','international']);
   const selected = countries.filter(c=>wanted.has(normalizeOddsText(c.name)) && Number(c.prematch_leagues_cnt||0)>0);
+  console.info(`[OddFeeds] ${selected.length} pays/territoire(s) prioritaires avec cotes pré-match détectés : ${selected.map(c=>c.name).join(', ') || 'aucun'}.`);
   if (!selected.length) return [];
   let leagues = await oddFeedsCached('leagues',ODDFEEDS_CACHE_MS,async()=>{
     const all=[];
@@ -1984,7 +1985,9 @@ async function getOddFeedsMatchIndex() {
     }
     return all;
   });
-  return Array.isArray(matches)?matches:[];
+  const usableMatches=Array.isArray(matches)?matches:[];
+  console.info(`[OddFeeds] Index prêt : ${activeLeagueIds.length} championnat(s) actif(s), ${usableMatches.length} match(s) pré-match indexé(s).`);
+  return usableMatches;
 }
 function oddFeedsRowsToBookmakers(data) {
   const rows = Array.isArray(data?.prematch) ? data.prematch : [];
@@ -2027,6 +2030,7 @@ async function preloadOddFeedsOddsForFixtures(fixtures) {
   }
   const ids=[...new Set(matched.map(m=>Number(m.id)).filter(Number.isFinite))]
     .filter(id=>{const c=oddFeedsOddsCache.get(String(id));return !c||c.expiresAt<=Date.now();});
+  console.info(`[OddFeeds] Correspondance des rencontres : ${matched.length}/${fixtures.length} ; ${ids.length} match(s) nécessitent une actualisation des cotes.`);
   // Un appel OddFeeds couvre jusqu'à 25 matchs pour une seule unité de quota.
   for (let i=0;i<ids.length;i+=25) {
     const batch=ids.slice(i,i+25);
