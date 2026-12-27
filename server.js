@@ -1893,6 +1893,172 @@ async function getFiveDollarFootballRowsForFixture(fixture) {
   return rows;
 }
 
+
+// OddFeeds : agrégateur de cotes multi-bookmakers avec licence autorisant
+// l'affichage des prix dérivés sur le site. Plan Free : 1 000 requêtes/mois,
+// 10/minute ; les listes sont mises en cache et les cotes sont demandées par lots.
+const ODDFEEDS_API_URL = 'https://oddfeeds.com/api/v1/feeds';
+const oddFeedsCache = { countries:null, leagues:null, matches:null };
+const oddFeedsOddsCache = new Map();
+let oddFeedsRequestQueue = Promise.resolve();
+let oddFeedsLastRequestAt = 0;
+let oddFeedsPausedUntil = 0;
+let oddFeedsPauseReason = '';
+const ODDFEEDS_MIN_GAP_MS = 6100; // marge de sécurité sous les 10 requêtes/minute
+const ODDFEEDS_CACHE_MS = 20 * 60 * 1000;
+function oddFeedsUtcMs(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return NaN;
+  return Date.parse(/(?:Z|[+-]\d\d:\d\d)$/i.test(raw) ? raw : `${raw}Z`);
+}
+function oddFeedsRetryDelay(response) {
+  const raw = response?.headers?.get?.('retry-after');
+  if (raw) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.min(24*60*60*1000, seconds*1000);
+    const date = Date.parse(raw);
+    if (Number.isFinite(date) && date > Date.now()) return Math.min(24*60*60*1000, date-Date.now());
+  }
+  return 60*1000;
+}
+async function oddFeedsPost(body) {
+  const key = String(process.env.ODDFEEDS_KEY || '').trim();
+  if (!key) return null;
+  const run = async () => {
+    if (Date.now() < oddFeedsPausedUntil) throw new Error(`OddFeeds suspendue (${oddFeedsPauseReason || 'limite API'} ; reprise dans ${Math.ceil((oddFeedsPausedUntil-Date.now())/1000)} s).`);
+    const delay = Math.max(0, ODDFEEDS_MIN_GAP_MS - (Date.now()-oddFeedsLastRequestAt));
+    if (delay) await wait(delay);
+    if (Date.now() < oddFeedsPausedUntil) throw new Error('OddFeeds temporairement suspendue après une limitation API.');
+    oddFeedsLastRequestAt = Date.now();
+    const response = await fetch(ODDFEEDS_API_URL, {
+      method:'POST', headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json',Accept:'application/json'},
+      body:JSON.stringify(body), signal:AbortSignal.timeout(20000)
+    });
+    if (response.status === 429 || response.status >= 500) {
+      const delayMs = response.status === 429 ? oddFeedsRetryDelay(response) : 30000;
+      oddFeedsPausedUntil = Date.now()+delayMs;
+      oddFeedsPauseReason = `HTTP ${response.status}`;
+      const detail = await response.text().catch(()=> '');
+      throw new Error(`HTTP ${response.status}${detail ? ` : ${detail.slice(0,160)}` : ''}; pause ${Math.ceil(delayMs/1000)} s`);
+    }
+    const payload = await response.json().catch(()=>null);
+    if (!response.ok || payload?.status !== 'ok') throw new Error(`HTTP ${response.status}: ${payload?.error || 'réponse OddFeeds invalide'}`);
+    return payload.data ?? null;
+  };
+  const task = oddFeedsRequestQueue.then(run,run);
+  oddFeedsRequestQueue = task.then(()=>undefined,()=>undefined);
+  return task;
+}
+async function oddFeedsCached(key, ttl, loader) {
+  const entry = oddFeedsCache[key];
+  if (entry && entry.expiresAt>Date.now()) return entry.data;
+  const data = await loader();
+  oddFeedsCache[key] = {data,expiresAt:Date.now()+ttl};
+  return data;
+}
+async function getOddFeedsMatchIndex() {
+  const countries = await oddFeedsCached('countries',ODDFEEDS_CACHE_MS,()=>oddFeedsPost({prematch:true,inplay:false}));
+  if (!Array.isArray(countries) || !countries.length) return [];
+  // Priorité aux championnats majeurs demandés ; inclut les compétitions
+  // internationales lorsque le fournisseur les classe sous Europe/World.
+  const wanted = new Set(['england','spain','italy','germany','france','cameroon','europe','world','international']);
+  const selected = countries.filter(c=>wanted.has(normalizeOddsText(c.name)) && Number(c.prematch_leagues_cnt||0)>0);
+  if (!selected.length) return [];
+  let leagues = await oddFeedsCached('leagues',ODDFEEDS_CACHE_MS,async()=>{
+    const all=[];
+    for (let i=0;i<selected.length;i+=100) {
+      const batch = await oddFeedsPost({scope:'leagues',tournament_ids:selected.slice(i,i+100).map(c=>Number(c.id)).filter(Number.isFinite)});
+      if (Array.isArray(batch)) all.push(...batch);
+    }
+    return all;
+  });
+  if (!Array.isArray(leagues)) leagues=[];
+  const countryIds = new Set(selected.map(c=>Number(c.id)));
+  const activeLeagueIds = [...new Set(leagues.filter(l=>countryIds.has(Number(l.tournament_id)) && Number(l.prematch_matches_cnt||0)>0).map(l=>Number(l.id)).filter(Number.isFinite))];
+  if (!activeLeagueIds.length) return [];
+  const matches = await oddFeedsCached('matches',12*60*1000,async()=>{
+    const all=[];
+    for (let i=0;i<activeLeagueIds.length;i+=100) {
+      const batch=await oddFeedsPost({scope:'matches',league_ids:activeLeagueIds.slice(i,i+100)});
+      if (Array.isArray(batch)) all.push(...batch);
+    }
+    return all;
+  });
+  return Array.isArray(matches)?matches:[];
+}
+function oddFeedsRowsToBookmakers(data) {
+  const rows = Array.isArray(data?.prematch) ? data.prematch : [];
+  const grouped = new Map();
+  for (const row of rows) {
+    // 1X2 temps réglementaire uniquement ; écarter live, lay et niveaux secondaires.
+    if (Number(row.active)!==1 || Number(row.period_id)!==1 || Number(row.hc)!==0 ||
+        ![2,3,4].includes(Number(row.type_id)) || Number(row.back_lay_id||0)!==0 || Number(row.order||1)!==1) continue;
+    const price=Number(row.price);
+    if (!Number.isFinite(price) || price<=1 || !row.bookmaker?.name) continue;
+    const book=String(row.bookmaker.name);
+    if (!grouped.has(book)) grouped.set(book,{name:book,values:{}});
+    const target=grouped.get(book);
+    const side=({2:'Home',3:'Draw',4:'Away'})[Number(row.type_id)];
+    // Si doublon, conserver la meilleure cote valide du bookmaker.
+    target.values[side]=Math.max(Number(target.values[side])||0,price);
+  }
+  const bookmakers=[];
+  for (const book of grouped.values()) {
+    if (['Home','Draw','Away'].every(k=>Number(book.values[k])>1)) {
+      bookmakers.push({name:book.name,bets:[{name:'Match Winner',values:[
+        {value:'Home',odd:book.values.Home},{value:'Draw',odd:book.values.Draw},{value:'Away',odd:book.values.Away}
+      ]}]});
+    }
+  }
+  return bookmakers;
+}
+async function preloadOddFeedsOddsForFixtures(fixtures) {
+  if (!String(process.env.ODDFEEDS_KEY||'').trim() || !Array.isArray(fixtures) || !fixtures.length) return;
+  const matches=await getOddFeedsMatchIndex();
+  const matched=[];
+  for (const fixture of fixtures) {
+    const kickoff=new Date(fixture?.fixture?.date).getTime();
+    if (!Number.isFinite(kickoff) || kickoff<=Date.now()) continue;
+    const match=matches.find(m=>teamNamesMatch(m?.teams?.home,fixture?.teams?.home?.name) &&
+      teamNamesMatch(m?.teams?.away,fixture?.teams?.away?.name) && Math.abs(oddFeedsUtcMs(m.start)-kickoff)<=6*60*60*1000 &&
+      Number(m?.active?.prematch)===1);
+    if (match?.id) matched.push(match);
+    else console.info(`[OddFeeds] Aucun rapprochement exact pour ${fixture?.teams?.home?.name||'?'} - ${fixture?.teams?.away?.name||'?'} .`);
+  }
+  const ids=[...new Set(matched.map(m=>Number(m.id)).filter(Number.isFinite))]
+    .filter(id=>{const c=oddFeedsOddsCache.get(String(id));return !c||c.expiresAt<=Date.now();});
+  // Un appel OddFeeds couvre jusqu'à 25 matchs pour une seule unité de quota.
+  for (let i=0;i<ids.length;i+=25) {
+    const batch=ids.slice(i,i+25);
+    const data=await oddFeedsPost({scope:'odds',match_ids:batch,odd_type_ids:[2,3,4],odd_period_ids:[1]});
+    const prematch=Array.isArray(data?.prematch)?data.prematch:[];
+    const inplay=Array.isArray(data?.inplay)?data.inplay:[];
+    for (const id of batch) {
+      oddFeedsOddsCache.set(String(id),{data:{prematch:prematch.filter(row=>String(row.match_id)===String(id)),inplay:inplay.filter(row=>String(row.match_id)===String(id))},expiresAt:Date.now()+8*60*1000});
+    }
+    console.info(`[OddFeeds] Lot ${Math.floor(i/25)+1}: ${batch.length} match(s) interrogé(s) en une requête.`);
+  }
+}
+async function getOddFeedsRowsForFixture(fixture) {
+  if (!String(process.env.ODDFEEDS_KEY||'').trim()) return [];
+  const fixtureTime=new Date(fixture?.fixture?.date).getTime();
+  if (!Number.isFinite(fixtureTime) || fixtureTime<=Date.now()) return [];
+  const matches=await getOddFeedsMatchIndex();
+  const match=matches.find(m=>teamNamesMatch(m?.teams?.home,fixture?.teams?.home?.name) &&
+    teamNamesMatch(m?.teams?.away,fixture?.teams?.away?.name) && Math.abs(oddFeedsUtcMs(m.start)-fixtureTime)<=6*60*60*1000 &&
+    Number(m?.active?.prematch)===1);
+  if (!match?.id) return [];
+  const cacheKey=String(match.id);
+  let cached=oddFeedsOddsCache.get(cacheKey);
+  if (!cached || cached.expiresAt<=Date.now()) {
+    await preloadOddFeedsOddsForFixtures([fixture]);
+    cached=oddFeedsOddsCache.get(cacheKey);
+  }
+  const bookmakers=oddFeedsRowsToBookmakers(cached?.data);
+  console.info(`[OddFeeds] ${fixture.teams.home.name} - ${fixture.teams.away.name}: ${bookmakers.length} bookmaker(s) avec 1X2 complet.`);
+  return bookmakers.length?[{source:'OddFeeds',bookmakers}]:[];
+}
+
 function normalizeOddsText(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
 }
@@ -2485,6 +2651,10 @@ async function runAutomaticPredictionEngine() {
     const toAnalyze = unseen.slice(0, scanLimit);
     console.info(`[Moteur] Analyse lancée sur ${toAnalyze.length} rencontre(s) (limite technique : ${scanLimit}).`);
     const candidates = [];
+    if (process.env.ODDFEEDS_KEY) {
+      try { await preloadOddFeedsOddsForFixtures(toAnalyze); }
+      catch (e) { console.warn('[OddFeeds] Préchargement des cotes du moteur classique impossible :',e.message); }
+    }
     // Les flux externes sont récupérés une seule fois par cycle. Leur panne ne bloque
     // jamais le moteur et leurs avis restent séparés du calcul statistique 80/20.
     const externalOpinions = await getExternalPredictionOpinions();
@@ -2523,6 +2693,10 @@ async function runAutomaticPredictionEngine() {
       if (process.env.FIVEDOLLAR_API_KEY) {
         try { const before = oddsRows.length; const received = await getFiveDollarFootballRowsForFixture(item); oddsRows = oddsRows.concat(received); console.info(`[Cotes] Fixture ${fixtureId}: 5DollarFootballAPI a fourni ${oddsRows.length-before} ligne(s) de bookmaker.`); }
         catch (e) { console.warn(`[Cotes] 5DollarFootballAPI en erreur pour fixture ${fixtureId}:`, e.message); }
+      }
+      if (process.env.ODDFEEDS_KEY) {
+        try { const before = oddsRows.length; const received = await getOddFeedsRowsForFixture(item); oddsRows = oddsRows.concat(received); console.info(`[Cotes] Fixture ${fixtureId}: OddFeeds a fourni ${oddsRows.length-before} ligne(s) de bookmaker.`); }
+        catch (e) { console.warn(`[Cotes] OddFeeds en erreur pour fixture ${fixtureId}:`, e.message); }
       }
       const markets = attachOddsAndFilterMarkets(rawMarkets, oddsRows);
       console.info(`[Cotes] Fixture ${fixtureId}: ${oddsRows.length} ligne(s) reçue(s), ${markets.length} marché(s) associé(s) après rapprochement.`);
@@ -2858,9 +3032,10 @@ app.get('/api/admin/auto-engine', admin, async (req,res) => {
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'historique local importé confronté au modèle lorsque cinq résultats terminés sont disponibles' },
       { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'calendrier et historique d’équipe ; résultats confrontés aux autres fournisseurs disponibles' },
       { id:'oddsApi', name:'The Odds API', configured:!!process.env.THE_ODDS_API_KEY, roles:['odds'], engineUse:'source de cotes actuelle ; récupération groupée par championnat avec cache pour économiser le quota' },
-      { id:'fiveDollarOdds', name:'5DollarFootballAPI', configured:!!(process.env.FIVEDOLLAR_API_KEY && process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED === 'true'), roles:['odds'], engineUse:'cotes Bet365 complémentaires ; couverture Free limitée aux cinq grands championnats, cache par rencontre et protection 60 requêtes/heure + 20/minute' }
+      { id:'fiveDollarOdds', name:'5DollarFootballAPI', configured:!!(process.env.FIVEDOLLAR_API_KEY && process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED === 'true'), roles:['odds'], engineUse:'cotes Bet365 complémentaires ; couverture Free limitée aux cinq grands championnats, cache par rencontre et protection 60 requêtes/heure + 20/minute' },
+      { id:'oddFeeds', name:'OddFeeds', configured:!!process.env.ODDFEEDS_KEY, roles:['odds'], engineUse:'agrégation multi-bookmakers ; offre Free 1 000 requêtes/mois et 10/minute ; cotes 1X2 pré-match, cache et rapprochement strict des équipes et horaires' }
     ];
-    res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:false,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:[...(process.env.THE_ODDS_API_KEY?['The Odds API']:[]),...(process.env.FIVEDOLLAR_API_KEY && process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED === 'true'?['5DollarFootballAPI']:[])],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
+    res.json({...autoEngineState,dailyUsed:daily.used,dailyRemaining:daily.remaining,dailyLimit:AUTO_DAILY_LIMIT,enabled:process.env.AUTO_PUBLISH_ENABLED!=='false',keyConfigured:false,oddsApiConfigured:!!process.env.THE_ODDS_API_KEY,oddsSources:[...(process.env.THE_ODDS_API_KEY?['The Odds API']:[]),...(process.env.FIVEDOLLAR_API_KEY && process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED === 'true'?['5DollarFootballAPI']:[]),...(process.env.ODDFEEDS_KEY?['OddFeeds']:[])],providers,oddsApiMonthlyBudget:THE_ODDS_API_MONTHLY_BUDGET,sports:['football'],intervalHours:6,maxAnalysesPerRun:AUTO_SCAN_LIMIT,review:counts.rows[0]});
   } catch(e){res.status(500).json({error:'Impossible de charger le statut du moteur.'});}
 });
 app.get('/api/admin/auto-engine/review', admin, async (req,res)=>{
@@ -3080,6 +3255,10 @@ async function runAutomaticMontanteEngine() {
         console.info(`[Montante] ${message}`);
         return {ok:true,published:0,unavailable:true,message,targetDate:day};
       }
+      if (process.env.ODDFEEDS_KEY) {
+        try { await preloadOddFeedsOddsForFixtures(upcoming); }
+        catch (e) { console.warn('[OddFeeds] Préchargement des cotes de la montante impossible :',e.message); }
+      }
       const candidates=[];
       for (const item of upcoming) {
         let homeForm, awayForm;
@@ -3091,6 +3270,7 @@ async function runAutomaticMontanteEngine() {
         let odds=[];
         if (process.env.THE_ODDS_API_KEY) { try { odds=odds.concat(await getOddsApiRowsForFixture(item)); } catch(e) { console.warn('Cotes montante The Odds API:',e.message); } }
         if (process.env.FIVEDOLLAR_API_KEY) { try { odds=odds.concat(await getFiveDollarFootballRowsForFixture(item)); } catch(e) { console.warn('Cotes montante 5DollarFootballAPI:',e.message); } }
+        if (process.env.ODDFEEDS_KEY) { try { odds=odds.concat(await getOddFeedsRowsForFixture(item)); } catch(e) { console.warn('Cotes montante OddFeeds:',e.message); } }
         const eligible=attachOddsAndFilterMarkets(raw,odds).filter(m=>Number(m.odds)>=1.20 && Number(m.probability)>=70 && Number(m.edge)>=2 && Number(m.expectedValue)>0);
         if (!eligible.length) continue;
         const best=eligible[0];
@@ -3186,11 +3366,11 @@ async function runAutomaticMontanteEngine() {
   } finally { montanteRunning=false; }
 }
 app.get('/api/admin/montante-automation',admin,async(req,res)=>{
-  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.SPORTMONKS_API_TOKEN||process.env.FOOTBALL_DATA_API_KEY||process.env.THE_ODDS_API_KEY||(process.env.FIVEDOLLAR_API_KEY&&process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED==='true')),oddsConfigured:!!(process.env.THE_ODDS_API_KEY||(process.env.FIVEDOLLAR_API_KEY&&process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED==='true')),aiConfigured:!!process.env.GEMINI_API_KEY}); }
+  try { const [state,history]=await Promise.all([getMontanteAutomationState(),pool.query(`SELECT * FROM montante_automation_runs ORDER BY run_date DESC LIMIT 20`)]); res.json({state,history:history.rows,running:montanteRunning,configured:!!(process.env.SPORTMONKS_API_TOKEN||process.env.FOOTBALL_DATA_API_KEY||process.env.THE_ODDS_API_KEY||(process.env.FIVEDOLLAR_API_KEY&&process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED==='true')||process.env.ODDFEEDS_KEY),oddsConfigured:!!(process.env.THE_ODDS_API_KEY||(process.env.FIVEDOLLAR_API_KEY&&process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED==='true')||process.env.ODDFEEDS_KEY),aiConfigured:!!process.env.GEMINI_API_KEY}); }
   catch(e){res.status(500).json({error:'Impossible de charger l’automatisation des montantes.'});}
 });
 app.post('/api/admin/montante-automation/start',admin,async(req,res)=>{
-  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY&&!(process.env.FIVEDOLLAR_API_KEY&&process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED==='true'))return res.status(400).json({error:'Configurez une source de cotes vérifiable : The Odds API ou 5DollarFootballAPI avec son attribution publique activée.'});
+  try { const rawDays=Number(req.body.days); if(!Number.isInteger(rawDays)||rawDays<1||rawDays>90)return res.status(400).json({error:'La durée doit être comprise entre 1 et 90 jours.'}); const days=rawDays; if(!process.env.GEMINI_API_KEY)return res.status(400).json({error:'GEMINI_API_KEY est nécessaire pour le contrôle IA des montantes VIP.'}); if(!process.env.THE_ODDS_API_KEY&&!(process.env.FIVEDOLLAR_API_KEY&&process.env.FIVEDOLLAR_ATTRIBUTION_CONFIRMED==='true')&&!process.env.ODDFEEDS_KEY)return res.status(400).json({error:'Configurez une source de cotes vérifiable : The Odds API, 5DollarFootballAPI avec son attribution publique, ou OddFeeds.'});
     const r=await pool.query(`UPDATE montante_automation SET enabled=TRUE,starts_at=NOW(),ends_at=NOW()+($1::int * INTERVAL '1 day'),last_publish_date=NULL,last_message=$2,updated_at=NOW() WHERE id=1 RETURNING *`,[days,`Automatisation activée pour ${days} jour(s).`]); res.json({ok:true,state:r.rows[0],message:`Automatisation activée pour ${days} jour(s).`}); setImmediate(()=>runAutomaticMontanteEngine());
   }catch(e){res.status(500).json({error:'Impossible de démarrer l’automatisation.'});}
 });

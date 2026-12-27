@@ -1,0 +1,39 @@
+DICTATEUR PRONOS — Ajout de la source de cotes OddFeeds
+
+CONTENU
+- server.js : version actuelle du serveur avec l'intégration OddFeeds.
+
+AVANT DE REMPLACER LE FICHIER
+1. Fais une sauvegarde de ton server.js actuel.
+2. Remplace uniquement server.js par celui de cette archive. Ne remplace pas les autres fichiers.
+3. Dans Render > ton service > Environment, ajoute :
+   ODDFEEDS_KEY = ta clé API OddFeeds (ne la partage pas dans le chat).
+4. Enregistre puis déclenche un déploiement.
+
+OBTENIR LA CLÉ GRATUITE
+- Ouvre https://oddfeeds.com/
+- Crée un compte gratuit et confirme ton adresse e-mail.
+- Récupère la clé API dans ton compte.
+- Le plan gratuit annoncé comprend 1 000 requêtes par mois et 10 requêtes par minute.
+
+CE QUE FAIT CETTE INTÉGRATION
+- Consulte les rencontres pré-match couvertes dans les championnats prioritaires : Angleterre, Espagne, Italie, Allemagne, France, ainsi que certaines compétitions internationales et le Cameroun si présents dans le flux.
+- Rapproche les matchs par noms exacts des équipes et coup d'envoi à ±6 heures.
+- Récupère les cotes 1X2 temps réglementaire (domicile/nul/extérieur), pour tous les bookmakers disponibles sur la clé.
+- Exclut les cotes live, les prix lay, les niveaux secondaires et les lignes handicap.
+- Regroupe jusqu'à 25 matchs par requête Odds et met les calendriers/cotes en cache pour économiser le quota.
+- Ajoute OddFeeds au moteur de pronostics classique ET à la montante VIP.
+- Les cotes alimentent uniquement le poids existant de 20 % ; le modèle statistique reste à 80 %.
+
+LIMITES / TRANSPARENCE
+- Cette première intégration OddFeeds exploite le marché 1X2 uniquement. Les marchés buts et BTTS ne sont pas activés tant que leurs identifiants officiels n'ont pas été confirmés.
+- La couverture dépend des matchs et bookmakers réellement présents sur le compte gratuit.
+- L'API OddFeeds fournit des cotes, pas les résultats finaux ni les statistiques d'équipes.
+- La source ne s'active que si ODDFEEDS_KEY est renseignée.
+- Le code a passé node --check. Aucun appel réel à l'API n'a été exécuté, car aucune clé privée n'a été fournie ; le déploiement Render reste à faire par toi.
+
+RÈGLES EXISTANTES CONSERVÉES
+- Seuil de publication de 55 %.
+- Pondération 80 % modèle / 20 % cotes.
+- Critères de valeur/edge existants inchangés.
+- Aucun changement aux sources historiques, à Gemini, aux dates ou aux autres fonctions du site.
