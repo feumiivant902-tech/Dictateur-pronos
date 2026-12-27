@@ -280,6 +280,9 @@ async function initDatabase() {
     INSERT INTO consensus_sources(id,name,source_type,status,enabled)
       VALUES('sportmonks','Sportmonks','fixtures_statistics','prepared',FALSE)
       ON CONFLICT(id) DO NOTHING;
+    INSERT INTO consensus_sources(id,name,source_type,status,enabled)
+      VALUES('openfootball','OpenFootball (CC0)','historical_results','prepared',TRUE)
+      ON CONFLICT(id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS consensus_footystats_leagues (
       league_id TEXT NOT NULL, season_id TEXT NOT NULL, league_name TEXT NOT NULL DEFAULT '',
       country TEXT NOT NULL DEFAULT '', season_name TEXT NOT NULL DEFAULT '',
@@ -298,6 +301,16 @@ async function initDatabase() {
       imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(season_id,match_id)
     );
     CREATE INDEX IF NOT EXISTS consensus_footystats_matches_date_idx ON consensus_footystats_matches(match_date);
+    CREATE TABLE IF NOT EXISTS consensus_openfootball_matches (
+      match_id TEXT PRIMARY KEY, season_id TEXT NOT NULL, league_code TEXT NOT NULL,
+      league_name TEXT NOT NULL DEFAULT '', match_date TIMESTAMPTZ NOT NULL,
+      home_name TEXT NOT NULL, away_name TEXT NOT NULL,
+      home_goals INTEGER NOT NULL, away_goals INTEGER NOT NULL,
+      raw_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+      imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS consensus_openfootball_team_date_idx
+      ON consensus_openfootball_matches(match_date DESC);
     CREATE INDEX IF NOT EXISTS consensus_checks_source_date_idx ON consensus_source_checks(source_id,checked_at DESC);
     CREATE INDEX IF NOT EXISTS auto_engine_scans_date_idx ON auto_engine_scans(scan_date, scanned_at DESC);
     CREATE INDEX IF NOT EXISTS learning_predictions_league_idx ON learning_predictions(league, learned_at DESC);
@@ -984,6 +997,115 @@ async function getFootyStatsTeamForm(teamName) {
   return form.played > 0 ? { ...form, source:'FootyStats' } : null;
 }
 
+// OpenFootball (CC0) : jeux de données JSON publics, sans clé API.
+// Import quotidien des résultats terminés dans PostgreSQL ; cette source
+// enrichit l'historique du modèle mais ne sert jamais aux matchs en direct.
+const OPENFOOTBALL_BASE = 'https://raw.githubusercontent.com/openfootball/football.json/master';
+const OPENFOOTBALL_DEFAULT_LEAGUES = ['en.1','en.2','de.1','es.1','it.1','fr.1','pt.1','nl.1'];
+let openFootballSyncPromise = null;
+let openFootballLastSyncAt = 0;
+const OPENFOOTBALL_SYNC_TTL_MS = 24 * 60 * 60 * 1000;
+function openFootballSeasonKeys() {
+  const current = currentFootballSeason();
+  const fmt = year => `${year}-${String(year + 1).slice(-2)}`;
+  return [fmt(current), fmt(current - 1)];
+}
+function openFootballLeagueCodes() {
+  return String(process.env.OPENFOOTBALL_LEAGUES || OPENFOOTBALL_DEFAULT_LEAGUES.join(','))
+    .split(',').map(x => x.trim().toLowerCase()).filter(x => /^[a-z0-9-]+\.\d+$/.test(x)).slice(0, 20);
+}
+function normalizeOpenFootballMatch(match, season, leagueCode, leagueName) {
+  const home = String(match?.team1 || match?.home || '').trim();
+  const away = String(match?.team2 || match?.away || '').trim();
+  const date = match?.date;
+  // Un simple tableau score:[0,0] peut être un placeholder de match à venir ;
+  // seuls les champs de score final explicitement publiés sont acceptés.
+  const score = match?.score?.ft || match?.score?.full_time;
+  if (!home || !away || !date || !Array.isArray(score) || score.length < 2) return null;
+  const hg = Number(score[0]), ag = Number(score[1]);
+  const parsedDate = new Date(`${String(date).slice(0,10)}T12:00:00Z`);
+  if (!Number.isInteger(hg) || !Number.isInteger(ag) || hg < 0 || ag < 0 || !Number.isFinite(parsedDate.getTime())) return null;
+  const stable = `${season}:${leagueCode}:${String(date).slice(0,10)}:${normalizeClubName(home)}:${normalizeClubName(away)}`;
+  return {
+    match_id: stable, season_id: season, league_code: leagueCode,
+    league_name: String(leagueName || leagueCode), match_date: parsedDate.toISOString(),
+    home_name: home, away_name: away, home_goals: hg, away_goals: ag, raw_data: match
+  };
+}
+async function fetchOpenFootballDataset(season, leagueCode) {
+  const url = `${OPENFOOTBALL_BASE}/${season}/${leagueCode}.json`;
+  const response = await fetch(url, { headers:{Accept:'application/json','User-Agent':'DICTATEUR-PRONOS/1.0'}, signal:AbortSignal.timeout(15000) });
+  if (!response.ok) throw new Error(`${leagueCode} ${season} : HTTP ${response.status}`);
+  const payload = await response.json();
+  if (!Array.isArray(payload?.matches)) throw new Error(`${leagueCode} ${season} : format JSON inattendu`);
+  return (payload.matches || []).map(m => normalizeOpenFootballMatch(m, season, leagueCode, payload.name || leagueCode)).filter(Boolean);
+}
+async function syncOpenFootballData(force = false) {
+  if (!force && openFootballLastSyncAt && Date.now() - openFootballLastSyncAt < OPENFOOTBALL_SYNC_TTL_MS) return { skipped:true };
+  if (openFootballSyncPromise) return openFootballSyncPromise;
+  openFootballSyncPromise = (async () => {
+    const started = Date.now();
+    const leagues = openFootballLeagueCodes();
+    const seasons = openFootballSeasonKeys();
+    const tasks = [];
+    for (const season of seasons) for (const league of leagues) tasks.push({season,league});
+    const outcomes = await Promise.allSettled(tasks.map(x => fetchOpenFootballDataset(x.season, x.league)));
+    const records = [];
+    const errors = [];
+    let successfulFiles = 0;
+    outcomes.forEach((result, index) => {
+      if (result.status === 'fulfilled') { successfulFiles++; records.push(...result.value); }
+      else errors.push(String(result.reason?.message || result.reason).slice(0,180));
+    });
+    // Les jeux de données sont importés par lots afin de limiter les écritures PostgreSQL.
+    let imported = 0;
+    for (let offset=0; offset<records.length; offset+=100) {
+      const batch = records.slice(offset, offset+100);
+      const values = [], params = [];
+      for (const row of batch) {
+        const n = params.length;
+        values.push(`($${n+1},$${n+2},$${n+3},$${n+4},$${n+5},$${n+6},$${n+7},$${n+8},$${n+9},$${n+10}::jsonb)`);
+        params.push(row.match_id,row.season_id,row.league_code,row.league_name,row.match_date,row.home_name,row.away_name,row.home_goals,row.away_goals,JSON.stringify(row.raw_data));
+      }
+      const result = await pool.query(`INSERT INTO consensus_openfootball_matches(match_id,season_id,league_code,league_name,match_date,home_name,away_name,home_goals,away_goals,raw_data) VALUES ${values.join(',')} ON CONFLICT(match_id) DO UPDATE SET league_name=EXCLUDED.league_name,match_date=EXCLUDED.match_date,home_goals=EXCLUDED.home_goals,away_goals=EXCLUDED.away_goals,raw_data=EXCLUDED.raw_data,imported_at=NOW()`,params);
+      imported += result.rowCount || 0;
+    }
+    const ok = successfulFiles > 0;
+    const message = ok
+      ? `${successfulFiles}/${tasks.length} fichiers lus ; ${records.length} résultats terminés disponibles (${imported} lignes insérées ou actualisées).${errors.length ? ` ${errors.length} fichier(s) indisponible(s).` : ''}`
+      : `Aucun fichier OpenFootball n'a pu être lu. ${errors.slice(0,3).join(' | ')}`;
+    await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status=$1,last_message=$2,status=$3,enabled=TRUE,updated_at=NOW() WHERE id='openfootball'`,[ok?'connected':'error',message,ok?'connected':'error']).catch(()=>{});
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,response_count,message) VALUES('openfootball',$1,$2,$3)`,[ok,records.length,message]).catch(()=>{});
+    if (ok) openFootballLastSyncAt = Date.now();
+    console.info(`[OpenFootball] ${message} Durée ${Date.now()-started} ms.`);
+    return {ok,successfulFiles,totalFiles:tasks.length,records:records.length,imported,message};
+  })().finally(() => { openFootballSyncPromise = null; });
+  return openFootballSyncPromise;
+}
+async function getOpenFootballTeamForm(teamName) {
+  if (!teamName) return null;
+  try { await syncOpenFootballData(); }
+  catch (error) { console.warn('[OpenFootball] Synchronisation historique impossible :',error.message || error); }
+  const wanted = normalizeClubName(teamName);
+  const result = await pool.query(`
+    SELECT match_id,match_date,home_name,away_name,home_goals,away_goals,league_name
+    FROM consensus_openfootball_matches
+    WHERE LOWER(home_name) LIKE LOWER($1) OR LOWER(away_name) LIKE LOWER($1)
+    ORDER BY match_date DESC LIMIT 300
+  `,[`%${String(teamName).trim().replace(/[\\%_]/g,'')}%`]);
+  const rows = result.rows.filter(row => normalizeClubName(row.home_name) === wanted || normalizeClubName(row.away_name) === wanted).map(row => ({
+    fixture:{id:`openfootball:${row.match_id}`,date:new Date(row.match_date).toISOString(),status:{short:'FT'}},
+    teams:{home:{id:row.home_name,name:row.home_name},away:{id:row.away_name,name:row.away_name}},
+    goals:{home:Number(row.home_goals),away:Number(row.away_goals)},
+    league:{name:row.league_name || 'OpenFootball'},source:'OpenFootball'
+  }));
+  const resolvedTeamId = resolveTeamIdForRows(rows, teamName);
+  if (!resolvedTeamId) return null;
+  const form = summarizeRecentForm(rows,resolvedTeamId);
+  console.info(`[OpenFootball] Historique ${teamName} : ${form.played}/5 résultat(s) terminés exploitables.`);
+  return form.played ? {...form,source:'OpenFootball'} : null;
+}
+
 async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   if (!teamId && !teamName) return null;
   const attempts = [];
@@ -1013,6 +1135,7 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   if (fdId) attempts.push(bounded('Football-Data.org', () => getFootballDataTeamForm(fdId)));
   if (smId) attempts.push(bounded('Sportmonks', () => getSportmonksTeamForm(smId, teamName)));
   if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(bounded('OpenLigaDB', () => getOpenLigaTeamForm(teamName)));
+  attempts.push(bounded('OpenFootball', () => getOpenFootballTeamForm(teamName), 30000));
   if (process.env.SPORTSCORE_ENABLED === 'true') attempts.push(bounded('SportScore', () => getSportScoreTeamForm(teamName)));
   if (Date.now() >= theSportsDbPausedUntil) attempts.push(bounded('TheSportsDB', () => getTheSportsDbTeamForm(teamName), 20000));
   attempts.push(bounded('FootyStats', () => getFootyStatsTeamForm(teamName), 15000));
@@ -2175,18 +2298,32 @@ app.post('/api/admin/consensus/footystats/test', admin, async (req,res) => {
   }
 });
 
+app.post('/api/admin/openfootball/sync', admin, async (req,res) => {
+  try {
+    const result = await syncOpenFootballData(true);
+    res.status(result.ok ? 200 : 502).json(result);
+  } catch (error) {
+    const message = String(error.message || error).slice(0,220);
+    await pool.query(`UPDATE consensus_sources SET last_checked_at=NOW(),last_status='error',last_message=$1,status='error',updated_at=NOW() WHERE id='openfootball'`,[message]).catch(()=>{});
+    await pool.query(`INSERT INTO consensus_source_checks(source_id,ok,message) VALUES('openfootball',FALSE,$1)`,[message]).catch(()=>{});
+    res.status(502).json({ok:false,message});
+  }
+});
+
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
   try {
     const [counts, daily] = await Promise.all([
       pool.query("SELECT COUNT(*) FILTER(WHERE status='pending')::int AS pending, COUNT(*) FILTER(WHERE status='approved')::int AS approved, COUNT(*) FILTER(WHERE status='rejected')::int AS rejected FROM auto_prediction_reviews"),
       getAutoDailyUsage()
     ]);
+    const openFootballStatus = await pool.query(`SELECT status,last_status,last_message,last_checked_at FROM consensus_sources WHERE id='openfootball'`).catch(()=>({rows:[]}));
+    const openFootballRow = openFootballStatus.rows[0] || {};
     const providers = [
       { id:'openLigaDB', name:'OpenLigaDB', configured:process.env.OPENLIGADB_ENABLED === 'true', roles:['fixtures','results','recent form'], engineUse:'secours intégré ; accès commercial à confirmer auprès du fournisseur' },
       { id:'sportScore', name:'SportScore', configured:process.env.SPORTSCORE_ENABLED === 'true', roles:['fixtures','live scores','recent form','standings','player stats'], engineUse:'secours intégré ; attribution visible Powered by SportScore requise', lastSuccess:sportScoreHealth.lastSuccess, lastError:sportScoreHealth.lastError },
       { id:'espn', name:'ESPN public scoreboard', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit pour les rencontres ; statistiques de forme et cotes à vérifier séparément' },
       { id:'theSportsDb', name:'TheSportsDB', configured:true, roles:['fixtures','scores'], engineUse:'secours gratuit de calendrier ; disponibilité et couverture à vérifier ; ne fournit pas les cotes nécessaires' },
-      { id:'openFootball', name:'OpenFootball (CC0)', configured:false, roles:['historical fixtures','historical results'], engineUse:'catalogue informatif uniquement ; source non branchée à la collecte historique du moteur' },
+      { id:'openFootball', name:'OpenFootball (CC0)', configured:openFootballRow.last_status === 'connected', roles:['historical fixtures','historical results','recent form'], engineUse:'résultats historiques CC0 importés dans PostgreSQL et confrontés aux autres historiques ; aucune clé API requise', lastSuccess:openFootballRow.last_status === 'connected' ? openFootballRow.last_checked_at : null, lastError:openFootballRow.last_status === 'error' ? openFootballRow.last_message : null },
       { id:'footballData', name:'Football-Data.org', configured:!!(process.env.FOOTBALL_DATA_API_KEY || process.env.FOOTBALL_DATA_API_TOKEN), roles:['fixtures','results'], engineUse:'calendrier et historique d’équipe confrontés aux autres sources ; pas de cotes fournies' },
       { id:'footyStats', name:'FootyStats', configured:!!process.env.FOOTYSTATS_API_KEY, roles:['statistics'], engineUse:'historique local importé confronté au modèle lorsque cinq résultats terminés sont disponibles' },
       { id:'sportmonks', name:'Sportmonks', configured:!!process.env.SPORTMONKS_API_TOKEN, roles:['fixtures','league metadata'], engineUse:'calendrier et historique d’équipe ; résultats confrontés aux autres fournisseurs disponibles' },
