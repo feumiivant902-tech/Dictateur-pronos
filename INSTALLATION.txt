@@ -1,31 +1,34 @@
-DICTATEUR PRONOS — CORRECTION CIBLÉE THE OPEN MODEL
+DICTATEUR PRONOS — INTÉGRATION GOAL API DANS LE COLLECTIF DES PRONOSTICS GRATUITS
 
-Cette archive corrige uniquement le connecteur d'avis prédictifs The Open Model dans server.js.
+Cette archive ajoute GOAL API au moteur multi-sources des pronostics gratuits uniquement.
+Le parcours VIP / Montante VIP n'est pas raccordé à GOAL API et reste inchangé.
 
-Source officielle vérifiée :
-https://theopenmodel.com/data/predictions.json
-Documentation et licence : https://theopenmodel.com/data/
-Licence des données : CC BY 4.0 (attribution obligatoire à The Open Model avec lien vers https://theopenmodel.com/).
-
-Corrections apportées :
-- Le connecteur utilise uniquement The Open Model. Football Analytics a été retiré de ce patch ciblé.
-- Lecture du véritable format JSON : objet contenant "rows", avec "date", "home", "away", "p.h", "p.d", "p.a", "pick" et "lockedOn".
-- Validation des probabilités (valeurs entre 0 et 1 et somme proche de 1).
-- Normalisation de quelques noms de clubs différents entre le calendrier DICTATEUR PRONOS et The Open Model, notamment Coventry/Coventry City et Forest/Nottingham Forest.
-- Logs plus explicites : nombre de lignes lues, rencontres futures disponibles et date de mise à jour du flux.
-- Cache de 30 minutes et délai maximal de 12 secondes. En cas de panne, le moteur continue sans cette source.
-- Les avis restent consultatifs : ils ne modifient pas les probabilités propres au moteur, la pondération 80/20, le seuil de 55 %, les cotes, les dates ni la sélection des pronostics.
-- Attribution CC BY 4.0 ajoutée à l'analyse lorsqu'un avis est effectivement rapproché d'un match.
+Fonctionnalités ajoutées dans server.js :
+- Authentification sécurisée par Authorization: Bearer avec GOAL_API_KEY.
+- Collecte des calendriers des quatre journées à venir via /fixtures/date/:date.
+- Normalisation des matchs, équipes, identifiants, dates UTC et statuts.
+- Fusion/dédoublonnage avec les sources calendrier déjà présentes.
+- Récupération des résultats récents d'une équipe via /teams/:id/results lorsque l'identifiant GOAL API est disponible.
+- Participation au contrôle croisé des historiques avec les autres fournisseurs.
+- Cache mémoire (25 minutes pour calendriers, 6 heures pour historiques), délais d'attente et pause automatique après HTTP 429.
+- Logs [GOAL API] pour les rencontres reçues, erreurs et quota restant lorsqu'il est communiqué.
+- Aucun appel aux endpoints de cotes ou prédictions propriétaires de GOAL API.
 
 Installation :
 1. Remplacer uniquement server.js dans le dépôt GitHub par celui de cette archive.
-2. Ne pas remplacer index.html : il est inclus uniquement comme copie de référence, inchangée.
-3. Aucun nouvel environnement Render, aucune clé API et aucune migration PostgreSQL ne sont nécessaires.
+2. Conserver index.html et les autres fichiers existants.
+3. Dans Render > Environment, vérifier que GOAL_API_KEY existe. Ne pas publier sa valeur.
 4. Commit/push puis attendre que Render affiche LIVE.
+5. Consulter les logs et rechercher [GOAL API]. Une réponse HTTP 401 indique une clé refusée ; 403 des droits insuffisants ; 429 une limite/quota ; 5xx une panne fournisseur.
 
-Vérifications locales effectuées :
-- node --check server.js : réussi avec Node.js 22.
-- Test isolé du parseur sur un exemple correspondant exactement au schéma JSON officiel : réussi.
-- index.html comparé à la version précédente : inchangé.
+Périmètre :
+- GOAL API est activé uniquement lors de la collecte du moteur automatique des pronostics gratuits.
+- La collecte Montante VIP et les autres parcours qui appellent getCollectiveTodayFixtures() sans option ne consultent pas GOAL API.
+- Les règles de seuil, pondération, Gemini, PostgreSQL, interface et sélection des marchés ne sont pas modifiées.
 
-Important : la disponibilité du flux au moment de l'exécution Render devra être confirmée par les nouveaux logs [Avis externes].
+Important — droits d'utilisation :
+Les conditions officielles GOAL API précisent que l'intégration des données dans des produits de paris peut nécessiter des licences supplémentaires auprès des ayants droit. L'ajout technique ne constitue pas une autorisation juridique. Avant d'exploiter ces données dans un service commercial de pronostics, demander une confirmation écrite à GOAL API et vérifier les droits applicables aux compétitions. Le VIP reste hors périmètre de ce patch.
+
+Vérifications locales :
+- node --check server.js doit réussir avec Node.js 22.
+- Le fonctionnement réel de la clé et la couverture effective doivent être confirmés après déploiement via les logs Render ; ils ne peuvent pas être testés depuis cet environnement.

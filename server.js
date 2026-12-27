@@ -1021,9 +1021,10 @@ function collectiveFixtureKey(row) {
   const day = doualaDateFor(row?.fixture?.date);
   return home && away && day ? `${home}|${away}|${day}` : null;
 }
-async function getCollectiveTodayFixtures() {
+async function getCollectiveTodayFixtures({ includeGoalApi = false } = {}) {
   const providers = [];
   if (process.env.SPORTMONKS_API_TOKEN) providers.push(['Sportmonks', getSportmonksTodayFixtures]);
+  if (includeGoalApi && goalApiKey()) providers.push(['GOAL API', getGoalApiTodayFixtures]);
   if (footballDataToken()) providers.push(['Football-Data.org', getFootballDataTodayFixtures]);
   if (process.env.OPENLIGADB_ENABLED === 'true') providers.push(['OpenLigaDB', getOpenLigaTodayFixtures]);
   if (process.env.SPORTSCORE_ENABLED === 'true') providers.push(['SportScore', getSportScoreTodayFixtures]);
@@ -1239,6 +1240,7 @@ async function getOpenFootballTeamForm(teamName) {
 async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   if (!teamId && !teamName) return null;
   const attempts = [];
+  let goalId = sourceIds['GOAL API'] || (String(teamId || '').startsWith('goal-api-team:') ? teamId : null);
   let fdId = sourceIds['Football-Data.org'] || (String(teamId || '').startsWith('football-data-team:') ? teamId : null);
   let smId = sourceIds.Sportmonks || (String(teamId || '').startsWith('sportmonks-team:') ? teamId : null);
   // ESPN et les autres calendriers n'exposent pas toujours l'ID Sportmonks :
@@ -1262,6 +1264,7 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
     Promise.resolve().then(task),
     new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} : délai maximal de ${Math.round(timeoutMs/1000)} s dépassé`)), timeoutMs))
   ]);
+  if (goalId) attempts.push(bounded('GOAL API', () => getGoalApiTeamForm(goalId)));
   if (fdId) attempts.push(bounded('Football-Data.org', () => getFootballDataTeamForm(fdId)));
   if (smId) attempts.push(bounded('Sportmonks', () => getSportmonksTeamForm(smId, teamName)));
   if (process.env.OPENLIGADB_ENABLED === 'true') attempts.push(bounded('OpenLigaDB', () => getOpenLigaTeamForm(teamName)));
@@ -1362,7 +1365,7 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   }
 
   // Indice descriptif de diversité/fiabilité des sources ayant confirmé les résultats retenus.
-  const weights = { 'Sportmonks': 1.25, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'OpenFootball': 0.95, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
+  const weights = { 'Sportmonks': 1.25, 'GOAL API': 1.15, 'Football-Data.org': 1.15, 'FootyStats': 1.10, 'OpenLigaDB': 1.0, 'OpenFootball': 0.95, 'SportScore': 0.85, 'TheSportsDB': 0.70 };
   const sourcesCompared = contributingProviders;
   const sourceCount = sourcesCompared.length;
   const sourceLabel = sourceCount >= 2 ? 'Consensus multi-sources' : (sourcesCompared[0] || 'Source unique');
@@ -1934,6 +1937,90 @@ async function markAutoFixtureScanned(fixtureId, outcome) {
 }
 
 
+// GOAL API : fournisseur membre du collectif (fixtures + historiques d'équipe).
+// Cache mémoire, requêtes datées et aucun recours aux prédictions/cotes payantes de l'API.
+const goalApiCache = new Map();
+let goalApiPausedUntil = 0;
+function goalApiKey() { return process.env.GOAL_API_KEY || ''; }
+async function goalApiGet(pathname, ttlMs = 30 * 60 * 1000) {
+  const key = goalApiKey();
+  if (!key) throw new Error('GOAL_API_KEY absente');
+  if (Date.now() < goalApiPausedUntil) throw new Error(`GOAL API en pause après limitation (reprise dans ${Math.ceil((goalApiPausedUntil-Date.now())/60000)} min)`);
+  const cached = goalApiCache.get(pathname);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  const response = await fetch(`https://api.goal-api.com/v1${pathname}`, {
+    headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.0' },
+    signal: AbortSignal.timeout(14000)
+  });
+  if (response.status === 429) {
+    const retry = Number(response.headers.get('Retry-After'));
+    goalApiPausedUntil = Date.now() + Math.max(5, Math.min(60, Number.isFinite(retry) && retry > 0 ? retry : 15*60)) * 1000;
+    throw new Error(`GOAL API HTTP 429 ; pause automatique jusqu'à ${new Date(goalApiPausedUntil).toISOString()}`);
+  }
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(`GOAL API HTTP ${response.status}${detail ? ` : ${detail.slice(0,160)}` : ''}`);
+  }
+  const payload = await response.json();
+  if (payload?.success === false) throw new Error(`GOAL API réponse success=false : ${payload.message || 'erreur fournisseur'}`);
+  const data = payload?.data ?? payload;
+  goalApiCache.set(pathname, { data, expiresAt: Date.now() + ttlMs });
+  const remaining = response.headers.get('X-RateLimit-Remaining');
+  if (remaining !== null) console.info(`[GOAL API] Quota restant annoncé : ${remaining}.`);
+  return data;
+}
+function goalApiRows(payload) {
+  if (Array.isArray(payload)) return payload;
+  for (const key of ['fixtures','matches','results','items']) if (Array.isArray(payload?.[key])) return payload[key];
+  return [];
+}
+function normalizeGoalApiFixture(row) {
+  const home = row?.homeTeam || row?.home || row?.teams?.home;
+  const away = row?.awayTeam || row?.away || row?.teams?.away;
+  const kickoff = row?.kickoffUtc || row?.utcDate || row?.date || row?.fixture?.date;
+  const id = row?.id || row?.fixtureId || row?.fixture?.id;
+  const homeName = typeof home === 'string' ? home : (home?.name || home?.teamName || home?.displayName);
+  const awayName = typeof away === 'string' ? away : (away?.name || away?.teamName || away?.displayName);
+  const homeId = typeof home === 'object' ? (home?.id || home?.teamId) : null;
+  const awayId = typeof away === 'object' ? (away?.id || away?.teamId) : null;
+  if (!id || !homeName || !awayName || !kickoff || !Number.isFinite(new Date(kickoff).getTime())) return null;
+  const statusRaw = String(row?.status?.short || row?.status || row?.matchStatus || row?.state || 'NS').toUpperCase();
+  const finished = ['FT','AET','PEN','FINISHED','FULL_TIME','COMPLETED'].includes(statusRaw);
+  const live = ['LIVE','IN_PLAY','1H','2H','HT','HALF_TIME'].includes(statusRaw);
+  const status = finished ? 'FT' : live ? 'LIVE' : (statusRaw.includes('POST') ? 'PST' : 'NS');
+  const scoreHome = row?.score?.fullTime?.home ?? row?.score?.home ?? row?.homeScore ?? row?.goals?.home ?? null;
+  const scoreAway = row?.score?.fullTime?.away ?? row?.score?.away ?? row?.awayScore ?? row?.goals?.away ?? null;
+  const league = row?.league?.name || row?.competition?.name || row?.leagueName || row?.competitionName || 'Football';
+  return {
+    fixture: { id: `goal-api:${id}`, date: new Date(kickoff).toISOString(), status: { short: status } },
+    teams: { home: { id: homeId ? `goal-api-team:${homeId}` : homeName, name: homeName }, away: { id: awayId ? `goal-api-team:${awayId}` : awayName, name: awayName } },
+    goals: { home: scoreHome, away: scoreAway }, league: { name: league }, source: 'GOAL API'
+  };
+}
+async function getGoalApiTodayFixtures() {
+  if (!goalApiKey()) return [];
+  const dates = [0,1,2,3].map(offset => doualaDateOffset(offset));
+  const settled = await Promise.allSettled(dates.map(date => goalApiGet(`/fixtures/date/${encodeURIComponent(date)}`, 25*60*1000)));
+  const rows = [];
+  settled.forEach((result, index) => {
+    if (result.status === 'rejected') { console.warn(`[GOAL API] Calendrier ${dates[index]} indisponible : ${result.reason?.message || result.reason}`); return; }
+    rows.push(...goalApiRows(result.value).map(normalizeGoalApiFixture).filter(Boolean));
+  });
+  const unique = [...new Map(rows.map(row => [String(row.fixture.id), row])).values()]
+    .filter(row => new Date(row.fixture.date) > new Date() && !['FT','AET','PEN','CANC','PST'].includes(row.fixture.status.short));
+  console.info(`[GOAL API] ${unique.length} rencontre(s) futures normalisées sur ${dates.length} journées consultées.`);
+  return unique;
+}
+async function getGoalApiTeamForm(teamId) {
+  const rawId = String(teamId || '').startsWith('goal-api-team:') ? String(teamId).slice('goal-api-team:'.length) : '';
+  if (!rawId || !goalApiKey()) return null;
+  const payload = await goalApiGet(`/teams/${encodeURIComponent(rawId)}/results`, 6*60*60*1000);
+  const rows = goalApiRows(payload).map(normalizeGoalApiFixture).filter(Boolean);
+  const form = summarizeRecentForm(rows, `goal-api-team:${rawId}`);
+  console.info(`[GOAL API] Historique équipe ${rawId} : ${form.played}/5 résultat(s) terminés exploitables.`);
+  return form.played > 0 ? { ...form, source: 'GOAL API' } : null;
+}
+
 // Football-Data.org v4 : source complémentaire de calendrier et d'historique.
 // Les appels sont espacés et mis en cache pour respecter le quota gratuit (10/min).
 const footballDataCache = new Map();
@@ -2085,7 +2172,7 @@ async function runAutomaticPredictionEngine() {
     let fixtures = [];
     let fixtureProvider = 'collectif';
     try {
-      fixtures = await getCollectiveTodayFixtures();
+      fixtures = await getCollectiveTodayFixtures({ includeGoalApi: true });
     } catch (error) {
       console.warn('[Moteur] Collecte collective des calendriers en erreur :', error.message);
     }
