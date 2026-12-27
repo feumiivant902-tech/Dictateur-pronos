@@ -929,6 +929,74 @@ function normalizeClubName(value) {
   const base = baseNormalizeClubName(value);
   return CLUB_ALIAS_LOOKUP.get(base) || base;
 }
+
+// Avis prédictifs externes ouverts (CC BY 4.0). Ces avis sont consultatifs :
+// ils ne modifient JAMAIS les probabilités, marchés, seuils ou décisions du modèle.
+const externalPredictionCache = { expiresAt: 0, rows: [] };
+function externalPredictionRows(payload, source) {
+  const rows = Array.isArray(payload) ? payload : Array.isArray(payload?.rows) ? payload.rows
+    : Array.isArray(payload?.predictions) ? payload.predictions : Array.isArray(payload?.data) ? payload.data : [];
+  return rows.map(row => {
+    const home = row.home || row.home_team || row.homeTeam;
+    const away = row.away || row.away_team || row.awayTeam;
+    const kickoff = row.date || row.kickoff || row.kickoff_utc || row.fixture?.date;
+    if (!home || !away || !kickoff || !Number.isFinite(new Date(kickoff).getTime())) return null;
+    const probabilities = row.p || row.probabilities || {};
+    let pick = String(row.pick || row.modelPick || '').toLowerCase();
+    if (pick === '1') pick = 'home';
+    if (pick === 'x') pick = 'draw';
+    if (pick === '2') pick = 'away';
+    if (!pick && [probabilities.h, probabilities.d, probabilities.a].every(v => Number.isFinite(Number(v)))) {
+      const values = [['home',Number(probabilities.h)],['draw',Number(probabilities.d)],['away',Number(probabilities.a)]];
+      pick = values.sort((a,b)=>b[1]-a[1])[0][0];
+    }
+    const p = {
+      home: Number(probabilities.h ?? row.p_home ?? row.pHome),
+      draw: Number(probabilities.d ?? row.p_draw ?? row.pDraw),
+      away: Number(probabilities.a ?? row.p_away ?? row.pAway)
+    };
+    return { source, home:String(home), away:String(away), kickoff:new Date(kickoff).toISOString(), pick,
+      probabilities:Object.values(p).every(Number.isFinite) ? p : null,
+      written:row.pick_written_utc || row.lockedOn || row.written || null };
+  }).filter(Boolean);
+}
+async function getExternalPredictionOpinions() {
+  if (externalPredictionCache.expiresAt > Date.now()) return externalPredictionCache.rows;
+  const endpoints = [
+    { source:'The Open Model', url:'https://theopenmodel.com/data/predictions.json' },
+    { source:'Football Analytics', url:'https://footballanalytics.pro/data/upcoming.json' }
+  ];
+  const results = await Promise.all(endpoints.map(async endpoint => {
+    try {
+      const response = await fetch(endpoint.url, { headers:{Accept:'application/json','User-Agent':'DICTATEUR-PRONOS/1.0'}, signal:AbortSignal.timeout(9000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      const rows = externalPredictionRows(payload, endpoint.source);
+      console.info(`[Avis externes] ${endpoint.source}: ${rows.length} prévision(s) reçue(s).`);
+      return rows;
+    } catch (error) {
+      console.warn(`[Avis externes] ${endpoint.source} indisponible : ${error.message}. Le moteur continue sans cette source.`);
+      return [];
+    }
+  }));
+  const now = Date.now();
+  const merged = results.flat().filter(row => {
+    const kickoff = new Date(row.kickoff).getTime();
+    return kickoff > now && kickoff < now + 10 * 24 * 60 * 60 * 1000;
+  });
+  externalPredictionCache.rows = merged;
+  externalPredictionCache.expiresAt = Date.now() + 30 * 60 * 1000;
+  return merged;
+}
+function getExternalOpinionForFixture(rows, fixture) {
+  const home = normalizeClubName(fixture.teams?.home?.name);
+  const away = normalizeClubName(fixture.teams?.away?.name);
+  const kickoff = new Date(fixture.fixture?.date).getTime();
+  if (!home || !away || !Number.isFinite(kickoff)) return [];
+  return (rows || []).filter(row => normalizeClubName(row.home) === home && normalizeClubName(row.away) === away
+    && Math.abs(new Date(row.kickoff).getTime() - kickoff) <= 6 * 60 * 60 * 1000);
+}
+
 function clubSearchTerms(value) {
   const canonical = normalizeClubName(value);
   const group = CLUB_ALIAS_GROUPS.find(items => items.some(alias => baseNormalizeClubName(alias) === canonical));
@@ -2051,6 +2119,10 @@ async function runAutomaticPredictionEngine() {
     const toAnalyze = unseen.slice(0, scanLimit);
     console.info(`[Moteur] Analyse lancée sur ${toAnalyze.length} rencontre(s) (limite technique : ${scanLimit}).`);
     const candidates = [];
+    // Les flux externes sont récupérés une seule fois par cycle. Leur panne ne bloque
+    // jamais le moteur et leurs avis restent séparés du calcul statistique 80/20.
+    const externalOpinions = await getExternalPredictionOpinions();
+    console.info(`[Avis externes] ${externalOpinions.length} avis futurs disponibles pour rapprochement.`);
     for (const item of toAnalyze) {
       analyzed++;
       const fixtureId = String(item.fixture.id);
@@ -2104,7 +2176,14 @@ async function runAutomaticPredictionEngine() {
       const marketSummary = reliableMarkets.slice(0,3).map(m => `${m.label}: ${m.probability.toFixed(1)}%, cote ${m.odds.toFixed(2)}, probabilité bookmaker ${m.oddsProbability.toFixed(1)}%, avantage ${m.edge.toFixed(1)} points`).join(' • ');
       const modelDetail = buildIndependentModel(homeForm, awayForm);
       const analysis = `SÉLECTION DU MOTEUR • Marché retenu : ${best.label}. Probabilité estimée : ${best.probability.toFixed(1)}%. Cote vérifiée : ${best.odds.toFixed(2)} chez ${best.bookmaker}. Avantage estimé face à la probabilité bookmaker : ${best.edge.toFixed(1)} points ; espérance théorique : ${(best.expectedValue*100).toFixed(1)}% par unité. Calcul : 80% modèle indépendant de Poisson et 20% probabilité bookmaker normalisée. Les moyennes de buts sont ramenées prudemment vers une moyenne générale afin de limiter les excès dus aux petits échantillons ; cinq matchs récents terminés au minimum sont exigés pour chaque équipe. ${formNote} Indication du modèle : buts attendus calculés par le modèle de Poisson — domicile ${modelDetail?.expectedGoalsHome?.toFixed(2) ?? 'n.d.'}, extérieur ${modelDetail?.expectedGoalsAway?.toFixed(2) ?? 'n.d.'} ; ce ne sont pas des xG issus des tirs. Autres marchés admissibles examinés : ${marketSummary}. Apprentissage : ajustements prudents uniquement à partir de résultats réellement réglés. Ces probabilités sont des estimations, pas des garanties.`;
-      candidates.push({ item, fixtureId, best, analysis, markets: [best] });
+      const externalAdvice = getExternalOpinionForFixture(externalOpinions, item);
+      const externalNote = externalAdvice.length ? ` AVIS EXTERNES CONSULTATIFS (non intégrés au calcul des probabilités) : ${externalAdvice.map(row => {
+        const pickLabel = row.pick === 'home' ? `victoire ${row.home}` : row.pick === 'away' ? `victoire ${row.away}` : row.pick === 'draw' ? 'match nul' : 'avis 1X2 non précisé';
+        const probabilityText = row.probabilities ? ` ; probabilités ${Math.round(row.probabilities.home*100)}% / ${Math.round(row.probabilities.draw*100)}% / ${Math.round(row.probabilities.away*100)}%` : '';
+        return `${row.source} : ${pickLabel}${probabilityText}`;
+      }).join(' | ')}. Attribution : The Open Model (theopenmodel.com), CC BY 4.0 ; Football Analytics (footballanalytics.pro/data), CC BY 4.0. Ces avis sont des références indépendantes à vérifier, pas des preuves ni des recommandations à copier.` : '';
+      candidates.push({ item, fixtureId, best, analysis: analysis + externalNote, markets: [best], externalAdvice });
+      if (externalAdvice.length) console.info(`[Avis externes][Rapprochement] ${fixtureId} ${item.teams.home.name} - ${item.teams.away.name}: ${externalAdvice.map(x=>x.source).join(', ')} ; aucun effet sur la probabilité calculée.`);
     }
 
     candidates.sort((a,b) => b.best.edge - a.best.edge || b.best.probability - a.best.probability || new Date(a.item.fixture.date)-new Date(b.item.fixture.date));
