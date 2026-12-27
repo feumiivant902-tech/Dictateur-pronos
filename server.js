@@ -1202,17 +1202,32 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
       });
     }
   }
-  // Regrouper les copies du même match (équipes identiques, coup d'envoi à ±6 h).
+  // Comparaison des adversaires : les fournisseurs utilisent parfois des
+  // variantes (abréviations, suffixes ou noms historiques). On ne rapproche
+  // deux lignes que si le club ciblé joue du même côté, à date proche, et que
+  // les noms adverses sont identiques ou suffisamment proches.
+  const opponentNamesCompatible = (left, right) => {
+    const a = normalizeTeam(left), b = normalizeTeam(right);
+    if (!a || !b) return false;
+    if (a === b || a.includes(b) || b.includes(a)) return true;
+    const ta = new Set(a.split(' ').filter(x => x.length > 1));
+    const tb = new Set(b.split(' ').filter(x => x.length > 1));
+    const common = [...ta].filter(x => tb.has(x)).length;
+    return common > 0 && common / Math.max(ta.size, tb.size) >= 0.6;
+  };
   candidates.sort((a,b) => new Date(b.fixture.date) - new Date(a.fixture.date));
   const merged = [];
   for (const game of candidates) {
-    const keyHome = normalizeTeam(game.teams.home.name), keyAway = normalizeTeam(game.teams.away.name);
     const time = new Date(game.fixture.date).getTime();
-    const existing = merged.find(item =>
-      normalizeTeam(item.teams.home.name) === keyHome &&
-      normalizeTeam(item.teams.away.name) === keyAway &&
-      Math.abs(new Date(item.fixture.date).getTime() - time) <= 6 * 60 * 60 * 1000
-    );
+    const targetIsHome = String(game.teams.home.id) === '__target_team__';
+    const opponentName = targetIsHome ? game.teams.away.name : game.teams.home.name;
+    const existing = merged.find(item => {
+      const itemTargetIsHome = String(item.teams.home.id) === '__target_team__';
+      const itemOpponent = itemTargetIsHome ? item.teams.away.name : item.teams.home.name;
+      return itemTargetIsHome === targetIsHome &&
+        Math.abs(new Date(item.fixture.date).getTime() - time) <= 18 * 60 * 60 * 1000 &&
+        opponentNamesCompatible(itemOpponent, opponentName);
+    });
     if (!existing) {
       merged.push({ ...game, _providers: [game._provider] });
       continue;
@@ -1231,7 +1246,10 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
   const contributingProviders = [...new Set(latestFiveRows.flatMap(x => x._providers || [x._provider]).filter(Boolean))];
   const verified = verifiedRows.map(({_provider,_providers,_conflict,_conflictingProviders,...game}) => game);
   const combined = summarizeRecentForm(verified, '__target_team__');
-  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${contributingProviders.length} source(s) ont contribué aux cinq matchs retenus, ${conflicted} conflit(s) écarté(s).`);
+  const providerCounts = forms.map(form => `${form.source || 'Source inconnue'}=${form._games.length}`).join(', ');
+  const retainedProviderCounts = contributingProviders.map(provider => `${provider}=${latestFiveRows.filter(row => (row._providers || [row._provider]).includes(provider)).length}`).join(', ') || 'aucune';
+  console.info(`[Moteur] Sources historiques ${teamName}: ${providerCounts || 'aucune'}.`);
+  console.info(`[Moteur] Historique fusionné ${teamName}: ${combined.played}/5 matchs récents distincts et vérifiés ; ${contributingProviders.length} source(s) ont contribué aux cinq matchs retenus (${retainedProviderCounts}) ; ${conflicted} conflit(s) écarté(s).`);
   if (combined.played < 5) {
     console.warn(`[Moteur] ${teamName} écartée : seulement ${combined.played}/5 matchs distincts vérifiables après fusion multi-source.`);
     return null;

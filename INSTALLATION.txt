@@ -1,16 +1,22 @@
-DICTATEUR PRONOS — CORRECTION MULTI-SOURCES / ALIAS CLUBS
+DICTATEUR PRONOS — CORRECTIF FUSION DES HISTORIQUES MULTI-SOURCES
 
 Fichiers inclus :
-- server.js : correspondance des noms de clubs entre fournisseurs, recherche OpenFootball et FootyStats par alias, couverture OpenFootball élargie.
-- index.html : conservé depuis la version précédente, sans modification de l'interface.
+- server.js : correction ciblée du rapprochement des matchs historiques et logs de diagnostic par fournisseur.
+- index.html : conservé strictement depuis le ZIP précédent, sans modification.
 
-Corrections :
-1. Alias de clubs : Hearts / Heart of Midlothian, Hibernian / Hibs, Sint-Truidense / Sint-Truiden / STVV, Anderlecht / RSC Anderlecht, Vicenza / LR Vicenza, Arezzo / SS Arezzo.
-2. Les recherches historiques OpenFootball et FootyStats utilisent les alias connus avant de comparer les noms normalisés.
-3. Couverture OpenFootball élargie aux ligues présentes dans le dépôt public : Angleterre niveaux 1 à 4, Allemagne 1-2, Espagne 1-2, Italie 1-2, France 1-2, Portugal, Pays-Bas, Écosse, Belgique, Autriche, Grèce et Turquie.
-4. OpenFootball est inclus dans la fiche de diversité des sources. Un historique provenant d'une source unique reste explicitement signalé comme non confirmé indépendamment ; il n'est pas présenté comme un consensus.
+Ce correctif :
+1. Conserve les collecteurs historiques existants (Sportmonks, Football-Data.org, OpenFootball, FootyStats et autres sources activées).
+2. Améliore le dédoublonnage lorsque deux sources écrivent des variantes proches du nom de l'adversaire : même équipe ciblée à domicile/extérieur, date à moins de 18 heures et adversaire identique ou suffisamment proche.
+3. Continue d'écarter les résultats contradictoires pour un même match au lieu de choisir arbitrairement un score.
+4. Ajoute dans les logs le nombre de matchs bruts reçus par chaque source et le nombre de matchs retenus par source dans les cinq résultats fusionnés. Cela permet de voir précisément pourquoi une source ne contribue pas au top 5.
+5. Ne change ni les seuils de publication, ni les calculs de probabilités, ni Gemini, ni les règles de montante, ni l'interface.
 
-Installation : remplacer server.js et index.html par ceux du ZIP dans le dépôt GitHub, commit/push, puis attendre Render LIVE.
-Aucune nouvelle variable d'environnement n'est requise. La synchronisation OpenFootball peut importer davantage de fichiers et prendra plus longtemps au premier lancement. Les fichiers absents dans une saison seront signalés comme non disponibles sans bloquer les autres ligues.
+Installation :
+1. Sauvegarder les fichiers actuels.
+2. Remplacer server.js, index.html et INSTALLATION.txt par ceux de cette archive.
+3. Commit/push sur GitHub puis attendre que Render affiche LIVE.
+4. Vérifier les logs sur Hibernian, Hearts, Sint-Truidense et Anderlecht. Rechercher les lignes « Sources historiques » et « Historique fusionné ».
 
-Contrôle effectué : node --check server.js (syntaxe valide).
+À savoir : un HTTP 403 Football-Data.org signifie que le forfait/abonnement ne permet pas cet endpoint ou cette compétition. Un alias de club ne peut pas corriger cette restriction. OpenFootball et les autres sources continuent de fonctionner indépendamment.
+
+Contrôle effectué : node --check server.js (syntaxe valide). Le correctif n'a pas été exécuté contre les API réelles ni contre la base PostgreSQL de production ; la vérification finale se fera dans les logs Render après déploiement.
