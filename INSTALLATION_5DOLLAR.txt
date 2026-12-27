@@ -1,0 +1,33 @@
+DICTATEUR PRONOS — correctif serveur 5DollarFootballAPI
+
+CONTENU
+- server.js : correctif ciblé du serveur fourni.
+Ce ZIP n'est PAS une archive complète du projet : il ne contient pas package.json,
+index.html ni les autres ressources du site.
+
+INSTALLATION
+1. Sauvegardez le server.js actuellement déployé.
+2. Remplacez server.js par celui de cette archive.
+3. Dans Render > Environment, ajoutez :
+   FIVEDOLLAR_API_KEY = votre clé privée 5DollarFootballAPI
+4. AVANT d'activer la source, ajoutez dans le pied de page public de index.html
+   l'attribution obligatoire de l'offre gratuite :
+   <a href="https://5dollarfootballapi.com">Football data by 5DollarFootballAPI</a>
+5. Après avoir vérifié que cette attribution est visible sur le site, ajoutez :
+   FIVEDOLLAR_ATTRIBUTION_CONFIRMED = true
+6. Redéployez le service.
+
+COMPORTEMENT
+- Cotes Bet365 ajoutées au moteur classique et à la montante VIP.
+- Le forfait Free couvre les cinq grands championnats uniquement.
+- Quotas protégés : 60 requêtes/heure et 20 requêtes/minute.
+- Cache des calendriers et des cotes ; appels sérialisés ; pause après HTTP 429.
+- Les cotes in-play ne sont jamais utilisées pour une rencontre à venir.
+- Les lignes asiatiques non prises en charge par le modèle ne sont pas arrondies.
+- Les critères existants de probabilité, cote, avantage et espérance sont conservés.
+- Aucune cote n'est inventée.
+- La source reste inactive tant que l'attribution n'est pas confirmée.
+
+SÉCURITÉ
+Ne placez jamais la clé dans index.html, dans le code public ou dans un message.
+Elle doit rester uniquement dans les variables d'environnement Render.
