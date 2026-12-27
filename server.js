@@ -1533,7 +1533,7 @@ function oddsLeagueHints(name) {
   const hints = [
     [/premier league/, 'soccer_epl'], [/championship/, 'soccer_efl_champ'], [/ligue 1/, 'soccer_france_ligue_one'], [/ligue 2/, 'soccer_france_ligue_two'],
     [/la liga 2|segunda division/, 'soccer_spain_segunda_division'], [/la liga|primera division/, 'soccer_spain_la_liga'],
-    [/bundesliga/, 'soccer_germany_bundesliga'], [/2 bundesliga/, 'soccer_germany_bundesliga2'],
+    [/2\.? bundesliga|bundesliga 2/, 'soccer_germany_bundesliga2'], [/bundesliga/, 'soccer_germany_bundesliga'],
     [/serie a/, 'soccer_italy_serie_a'], [/serie b/, 'soccer_italy_serie_b'], [/eredivisie/, 'soccer_netherlands_eredivisie'],
     [/primeira liga|liga portugal/, 'soccer_portugal_primeira_liga'], [/champions league|ligue des champions/, 'soccer_uefa_champs_league'],
     [/europa league|ligue europa/, 'soccer_uefa_europa_league'], [/conference league/, 'soccer_uefa_europa_conference_league'],
@@ -1559,12 +1559,16 @@ async function getOddsApiSportKey(leagueName) {
   return match?.key || null;
 }
 function comparableTeamName(value) {
-  return normalizeOddsText(value).replace(/\b(fc|cf|afc|sc|club|football club)\b/g, ' ').replace(/\s+/g,' ').trim();
+  // Utiliser le même référentiel d'alias que les historiques et calendriers :
+  // « KRC Genk », « Genk » ou « KRC Genk FC » désignent ainsi le même club.
+  return normalizeClubName(value);
 }
 function teamNamesMatch(a,b) {
   const x = comparableTeamName(a), y = comparableTeamName(b);
   if (!x || !y) return false;
-  return x === y || (Math.min(x.length,y.length) >= 7 && (x.includes(y) || y.includes(x)));
+  // Rapprochement exact après normalisation/alias uniquement. Le fuzzy match
+  // par sous-chaîne pouvait associer deux clubs différents partageant un nom.
+  return x === y;
 }
 async function getOddsApiRowsForFixture(fixture) {
   if (!process.env.THE_ODDS_API_KEY) return [];
@@ -1604,8 +1608,8 @@ async function getOddsApiRowsForFixture(fixture) {
       values: (market.outcomes || []).map(outcome => {
         let value = outcome.name;
         if (market.key === 'h2h') {
-          if (normalizeOddsText(outcome.name) === normalizeOddsText(event.home_team)) value = 'Home';
-          else if (normalizeOddsText(outcome.name) === normalizeOddsText(event.away_team)) value = 'Away';
+          if (teamNamesMatch(outcome.name, event.home_team)) value = 'Home';
+          else if (teamNamesMatch(outcome.name, event.away_team)) value = 'Away';
           else if (normalizeOddsText(outcome.name) === 'draw') value = 'Draw';
         } else if (market.key === 'totals') {
           value = `${outcome.name} ${outcome.point ?? ''}`.trim();
@@ -2253,7 +2257,12 @@ async function runAutomaticPredictionEngine() {
         await markAutoFixtureScanned(fixtureId, 'below_55_rejected');
         const highest = reliableMarkets[0]?.probability;
         const highestModel = rawMarkets.reduce((value, market) => Math.max(value, Number(market.ownProbability) || 0), 0);
-        console.log(`Fixture ${fixtureId} écartée : aucun marché ne satisfait simultanément les critères de cote/avantage/espérance et le seuil de 55 %. Probabilité modèle maximale avant confrontation aux cotes : ${highestModel ? highestModel.toFixed(1) + '%' : 'indisponible'} ; meilleure probabilité finale admissible : ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}.`);
+        const rejectionReason = oddsRows.length === 0
+        ? 'aucune cote exploitable reçue pour cette rencontre'
+        : markets.length === 0
+          ? 'aucun marché/cote ne correspond aux marchés calculés ou aux critères avantage/espérance'
+          : 'les marchés associés restent sous le seuil final de 55 %';
+      console.log(`Fixture ${fixtureId} écartée : ${rejectionReason}. Probabilité brute maximale parmi tous les marchés du modèle (non sélectionnable sans cote admissible) : ${highestModel ? highestModel.toFixed(1) + '%' : 'indisponible'} ; meilleure probabilité finale admissible : ${Number.isFinite(highest) ? highest.toFixed(1) + '%' : 'aucune'}.`);
         continue;
       }
       const describeForm = (name, form) => {
