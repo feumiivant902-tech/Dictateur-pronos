@@ -1,20 +1,41 @@
-DICTATEUR PRONOS — CORRECTIF CIBLÉ : CONSERVATION DES TICKETS + MONTANTE 70 %
+DICTATEUR PRONOS — INTÉGRATION OPENFOOTBALL (CC0)
 
-Contenu : server.js et index.html uniquement.
+Fichiers inclus :
+- server.js : synchronisation OpenFootball et intégration à l'historique du moteur.
+- index.html : bouton administrateur « Synchroniser maintenant » et état réel de la source.
 
-Corrections dans server.js :
-- Seuil minimal de probabilité pour chaque sélection de la Montante : 70 %.
-- Un seul coupon Montante publié par date Africa/Douala ; il n'est pas remplacé le même jour, même si le ticket est gagné, perdu ou terminé.
-- Suppression de l'archivage automatique des pronostics au coup d'envoi.
-- Les pronostics classiques restent visibles pendant leur match et tant que le résultat est en attente.
-- La Montante du jour reste visible toute la journée, même après le résultat final.
-- Les tickets archivés manuellement restent accessibles dans les outils administrateur existants.
+CE QUI CHANGE
+- OpenFootball est récupéré depuis les fichiers JSON publics officiels, sans clé API.
+- Les résultats terminés sont importés dans PostgreSQL (table consensus_openfootball_matches).
+- Le moteur confronte cet historique aux historiques déjà fournis par Football-Data.org,
+  FootyStats, Sportmonks et les autres collecteurs actifs.
+- La synchronisation automatique est limitée à une fois par 24 heures.
+- L'administrateur peut déclencher une synchronisation avec le bouton « Synchroniser maintenant ».
+- OpenFootball sert uniquement à l'historique et à la forme des équipes : pas aux cotes,
+  ni aux scores en direct, ni à la génération des calendriers du jour.
 
-Installation :
-1. Faire une sauvegarde des deux fichiers actuels.
-2. Remplacer server.js et index.html par les fichiers de cette archive.
-3. Ne modifier aucune variable d'environnement Render.
-4. Envoyer les deux fichiers sur GitHub et attendre que Render passe à Live.
+INSTALLATION
+1. Sauvegarder les fichiers actuels server.js et index.html.
+2. Remplacer ces deux fichiers dans le dépôt GitHub par ceux de cette archive.
+3. Ne supprimer et ne modifier aucune variable d'environnement Render.
+4. Commit/push sur GitHub et attendre que Render affiche « Live ».
+5. Se connecter au site avec le compte administrateur.
+6. Ouvrir le tableau de bord du moteur et appuyer sur « Synchroniser maintenant » dans
+   la ligne OpenFootball (CC0).
+7. Attendre le message de synchronisation. Le statut passe à CONFIGURÉ après une
+   réponse valide des jeux de données. Le détail du nombre de fichiers et résultats
+   importés apparaît dans le message et dans les logs Render.
 
-Important : ce correctif ne modifie pas les sources de données, les calculs statistiques, le quota normal ni Gemini.
-La mémoire d'apprentissage nécessite une vérification complémentaire : dans le code actuel, elle n'enregistre que les tickets réglés avec un score vérifié et un marché identifiable. Les tickets réglés manuellement sans score ne sont pas intégrés aux profils d'équipes.
+CONFIGURATION OPTIONNELLE
+Aucune clé API ni variable Render n'est nécessaire. Pour modifier la liste des ligues,
+la variable OPENFOOTBALL_LEAGUES peut être définie comme une liste séparée par des virgules.
+Par défaut : en.1,en.2,de.1,es.1,it.1,fr.1,pt.1,nl.1.
+
+PRÉCAUTIONS
+- Les jeux de données sont publics et sous licence CC0, mais leur couverture et leur
+  fraîcheur varient selon les championnats.
+- Les résultats sans score final exploitable sont ignorés.
+- Une indisponibilité partielle d'un championnat n'empêche pas les autres fichiers
+  d'être importés.
+- Aucun autre fournisseur, calcul statistique, seuil de pronostic, règle de ticket,
+  montante VIP ou intégration Gemini n'est volontairement modifié.
