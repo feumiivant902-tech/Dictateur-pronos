@@ -44,3 +44,11 @@ Limites de couverture des cotes :
 - Le catalogue officiel consulté de The Odds API liste la Ligue des champions UEFA mais pas l’AFC Champions League Elite. Le correctif évite donc la fausse correspondance UEFA ; il ne crée pas de cotes là où le fournisseur n’en propose pas.
 - Aucune nouvelle source de cotes gratuite n’a été branchée dans cette archive : les offres gratuites trouvées avec restriction à l’usage personnel/interne ne sont pas adaptées à un site public avec accès VIP payant sans autorisation commerciale écrite.
 - Le quota The Odds API déjà consommé ne peut pas être restauré par ce correctif. L’optimisation réduira les consommations futures après disponibilité du quota.
+
+
+CORRECTIF QUOTAS ET PROTECTION SPORTMONKS (27/12/2026)
+- Les appels Sportmonks sont désormais sérialisés avec un intervalle minimal de 800 ms.
+- Après HTTP 429, toutes les routes Sportmonks sont suspendues jusqu'au Retry-After ; si cet en-tête manque, pause d'une heure (fenêtre de reset documentée).
+- Le plafond mensuel The Odds API est mémorisé pour le mois en cours : une fois atteint, le moteur cesse les tentatives répétées et reprend automatiquement au mois suivant.
+- Aucun seuil de publication, calcul de probabilité, marché, clé API, règle VIP ou règle de montante n'a été modifié.
+- Aucune nouvelle source de cotes n'est activée : les offres gratuites trouvées peuvent être limitées à l'usage interne et ne donnent pas nécessairement des droits d'affichage commercial.

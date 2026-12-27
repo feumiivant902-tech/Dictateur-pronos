@@ -779,6 +779,46 @@ async function getTheSportsDbTeamForm(teamName) {
   return form.played > 0 ? { ...form, source: 'TheSportsDB' } : null;
 }
 
+// Protection globale Sportmonks : les recherches d'équipes, historiques et calendriers
+// partagent le même quota. Les appels sont sérialisés et un HTTP 429 suspend
+// toutes les routes Sportmonks jusqu'au Retry-After (ou 1 h par défaut).
+let sportmonksPausedUntil = 0;
+let sportmonksRequestQueue = Promise.resolve();
+let sportmonksLastRequestAt = 0;
+function sportmonksRetryDelayMs(response) {
+  const raw = response?.headers?.get?.('retry-after');
+  if (raw) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.min(24 * 60 * 60 * 1000, seconds * 1000);
+    const date = Date.parse(raw);
+    if (Number.isFinite(date) && date > Date.now()) return Math.min(24 * 60 * 60 * 1000, date - Date.now());
+  }
+  // La documentation Sportmonks indique un reset horaire après dépassement.
+  return 60 * 60 * 1000;
+}
+async function sportmonksFetch(url, timeoutMs = 15000) {
+  const run = async () => {
+    if (Date.now() < sportmonksPausedUntil) {
+      throw new Error(`Sportmonks temporairement suspendu après HTTP 429 (reprise dans ${Math.ceil((sportmonksPausedUntil-Date.now())/60000)} min)`);
+    }
+    const wait = Math.max(0, 800 - (Date.now() - sportmonksLastRequestAt));
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    if (Date.now() < sportmonksPausedUntil) {
+      throw new Error(`Sportmonks temporairement suspendu après HTTP 429 (reprise dans ${Math.ceil((sportmonksPausedUntil-Date.now())/60000)} min)`);
+    }
+    sportmonksLastRequestAt = Date.now();
+    const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status === 429) {
+      sportmonksPausedUntil = Date.now() + sportmonksRetryDelayMs(response);
+      console.warn(`[Sportmonks] HTTP 429 : toutes les requêtes suspendues jusqu'à ${new Date(sportmonksPausedUntil).toISOString()}.`);
+    }
+    return response;
+  };
+  const task = sportmonksRequestQueue.then(run, run);
+  sportmonksRequestQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+
 // Résolution réelle des équipes Sportmonks par nom (API v3 /teams/search/{name}).
 // Les résultats positifs et négatifs sont mis en cache 12 h pour limiter les appels.
 const sportmonksTeamSearchCache = new Map();
@@ -792,7 +832,7 @@ async function resolveSportmonksTeamId(teamName) {
   const url = new URL(`https://api.sportmonks.com/v3/football/teams/search/${encodeURIComponent(String(teamName).trim())}`);
   url.searchParams.set('api_token', token);
   url.searchParams.set('per_page', '50');
-  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+  const response = await sportmonksFetch(url, 10000);
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = payload?.message || payload?.error || '';
@@ -835,7 +875,7 @@ async function getSportmonksTeamForm(teamId, teamName) {
   url.searchParams.set('include', 'participants;scores;state;league');
   url.searchParams.set('per_page', '50');
   url.searchParams.set('order', 'desc');
-  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const response = await sportmonksFetch(url, 15000);
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = payload?.message || payload?.error || '';
@@ -1474,6 +1514,10 @@ const oddsApiEventsCache = new Map();
 const oddsApiEventOddsCache = new Map();
 // Un seul appel de cotes par championnat et fenêtre de cache, au lieu d'un appel par match.
 const oddsApiSportOddsCache = new Map();
+// Mémorise le mois déjà bloqué pour ne pas interroger PostgreSQL à chaque match
+// lorsque le plafond mensuel est atteint. Le blocage se lève automatiquement au mois suivant.
+let oddsApiBudgetBlockedMonth = null;
+let oddsApiBudgetWarningMonth = null;
 
 function oddsApiMonthKey() {
   const d = new Date();
@@ -1481,8 +1525,16 @@ function oddsApiMonthKey() {
 }
 async function reserveOddsApiCredits(estimatedCredits = 3) {
   const month = oddsApiMonthKey();
+  if (oddsApiBudgetBlockedMonth === month) return false;
   await pool.query(`INSERT INTO odds_api_monthly_budget(month_key,credits_reserved) VALUES($1,0) ON CONFLICT(month_key) DO NOTHING`, [month]);
   const r = await pool.query(`UPDATE odds_api_monthly_budget SET credits_reserved=credits_reserved+$2,updated_at=NOW() WHERE month_key=$1 AND credits_reserved+$2 <= $3 RETURNING credits_reserved`, [month, estimatedCredits, THE_ODDS_API_MONTHLY_BUDGET]);
+  if (!r.rowCount) {
+    oddsApiBudgetBlockedMonth = month;
+    if (oddsApiBudgetWarningMonth !== month) {
+      oddsApiBudgetWarningMonth = month;
+      console.warn(`[The Odds API] Plafond mensuel de ${THE_ODDS_API_MONTHLY_BUDGET} crédits atteint : appels suspendus jusqu'au mois suivant.`);
+    }
+  }
   return r.rowCount > 0;
 }
 async function reconcileOddsApiCredits(estimatedCredits = 3, actualCredits = null) {
@@ -1500,8 +1552,9 @@ async function oddsApiRequest(pathname, { reserveCredits = 0 } = {}) {
   if (!key) throw new Error('THE_ODDS_API_KEY manquante');
   let reserved = false;
   if (reserveCredits > 0) {
+    if (oddsApiBudgetBlockedMonth === oddsApiMonthKey()) throw new Error('Plafond mensuel The Odds API atteint ; appels suspendus jusqu’au mois suivant.');
     reserved = await reserveOddsApiCredits(reserveCredits);
-    if (!reserved) throw new Error('Budget mensuel The Odds API protégé atteint (450 crédits réservés).');
+    if (!reserved) throw new Error('Plafond mensuel The Odds API atteint ; appels suspendus jusqu’au mois suivant.');
   }
   try {
     const response = await fetch(`https://api.the-odds-api.com/v4${pathname}`, {
@@ -1581,6 +1634,7 @@ function teamNamesMatch(a,b) {
 }
 async function getOddsApiRowsForFixture(fixture) {
   if (!process.env.THE_ODDS_API_KEY) return [];
+  if (oddsApiBudgetBlockedMonth === oddsApiMonthKey()) return [];
   const leagueName = fixture.league?.name || '';
   const sportKey = await getOddsApiSportKey(leagueName);
   if (!sportKey) {
@@ -2133,7 +2187,7 @@ async function getSportmonksTodayFixtures() {
   url.searchParams.set('api_token', token);
   url.searchParams.set('include', 'participants;league;state');
   url.searchParams.set('per_page', '100');
-  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const response = await sportmonksFetch(url, 15000);
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = payload?.message || payload?.error || '';
