@@ -162,9 +162,11 @@ async function initDatabase() {
       access_type TEXT NOT NULL DEFAULT 'free' CHECK (access_type IN ('free','vip','paid')),
       price_credits INTEGER NOT NULL DEFAULT 1 CHECK (price_credits >= 1),
       result_status TEXT NOT NULL DEFAULT 'pending' CHECK (result_status IN ('pending','won','lost')),
+      selections JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE manual_combinations ADD COLUMN IF NOT EXISTS selections JSONB NOT NULL DEFAULT '[]'::jsonb;
     CREATE TABLE IF NOT EXISTS manual_combination_unlocks (
       user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       combination_id BIGINT NOT NULL REFERENCES manual_combinations(id) ON DELETE CASCADE,
@@ -3855,6 +3857,66 @@ app.get('/api/admin/payments', admin, async (req, res) => {
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les paiements.' }); }
 });
 
+// Extraction automatique des sélections d'un coupon collé par l'administrateur.
+// Gemini ne fournit que la structure ; le règlement exige ensuite un match et un score vérifiés.
+async function extractManualCouponSelections(content) {
+  if (!process.env.GEMINI_API_KEY) return [];
+  const prompt = `Extrais toutes les sélections de ce coupon sportif. N'invente aucune information. Réponds uniquement en JSON strict sous la forme {"selections":[{"sport":"football","home":"équipe domicile","away":"équipe extérieur","date":"YYYY-MM-DD","market":"1|N|2|1X|X2|12|OVER_0_5|UNDER_0_5|OVER_1_5|UNDER_1_5|OVER_2_5|UNDER_2_5|OVER_3_5|UNDER_3_5|OVER_4_5|UNDER_4_5|BTTS_YES|BTTS_NO","choice":"libellé exact"}]}. Pour les marchés non pris en charge, une équipe manquante, une date absente ou illisible, laisse la valeur vide et ne devine pas. Convertis uniquement les libellés clairement équivalents vers les codes autorisés. Si aucun match identifiable, retourne selections vide. Coupon :\n${content}`;
+  try {
+    const raw = await generateGemini([{ role: 'user', parts: [{ text: prompt }] }], { responseMimeType: 'application/json', maxOutputTokens: 3000 }, 35000);
+    const clean = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    const parsed = JSON.parse(clean);
+    if (!Array.isArray(parsed.selections)) return [];
+    const allowed = new Set(['1','N','2','1X','X2','12','OVER_0_5','UNDER_0_5','OVER_1_5','UNDER_1_5','OVER_2_5','UNDER_2_5','OVER_3_5','UNDER_3_5','OVER_4_5','UNDER_4_5','BTTS_YES','BTTS_NO']);
+    return parsed.selections.slice(0,30).map(x => ({
+      sport: String(x.sport || 'football').slice(0,30),
+      home: String(x.home || '').trim().slice(0,120),
+      away: String(x.away || '').trim().slice(0,120),
+      date: /^\d{4}-\d{2}-\d{2}$/.test(String(x.date || '')) ? String(x.date) : '',
+      market: allowed.has(String(x.market || '').toUpperCase()) ? String(x.market).toUpperCase() : '',
+      choice: String(x.choice || '').trim().slice(0,180)
+    }));
+  } catch (error) {
+    console.warn('[Coupon manuel] Extraction IA indisponible :', error.message);
+    return [];
+  }
+}
+function normalizeCouponTeam(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/\b(fc|cf|sc|ac|as|afc|club|football|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
+}
+async function settleManualCombinations() {
+  const pending = await pool.query(`SELECT id,selections FROM manual_combinations WHERE result_status='pending' AND jsonb_typeof(selections)='array' AND jsonb_array_length(selections)>0 ORDER BY id ASC LIMIT 50`);
+  let settled = 0;
+  for (const combo of pending.rows) {
+    const legs = Array.isArray(combo.selections) ? combo.selections : [];
+    let allWon = true, anyLost = false, fullyResolved = legs.length > 0;
+    for (const leg of legs) {
+      if (!leg.home || !leg.away || !leg.date || !leg.market) { fullyResolved = false; break; }
+      const candidates = await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE source_fixture_id IS NOT NULL AND kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date ORDER BY id DESC LIMIT 300`, [leg.date]);
+      const homeKey = normalizeCouponTeam(leg.home), awayKey = normalizeCouponTeam(leg.away);
+      const match = candidates.rows.find(t => {
+        const h = normalizeCouponTeam(t.home), a = normalizeCouponTeam(t.away);
+        return h && a && ((h === homeKey && a === awayKey) || (h.includes(homeKey) || homeKey.includes(h)) && (a.includes(awayKey) || awayKey.includes(a)));
+      });
+      if (!match) { fullyResolved = false; break; }
+      const score = await getFixtureResultFromSources(match);
+      if (!score) { fullyResolved = false; break; }
+      const won = evaluateMarketResult(leg.market, score.home, score.away);
+      if (won === null) { fullyResolved = false; break; }
+      if (!won) { anyLost = true; allWon = false; break; }
+    }
+    // Une sélection perdante suffit à faire perdre le combiné ; sinon toutes doivent être vérifiées.
+    if (anyLost || (fullyResolved && allWon)) {
+      const result = anyLost ? 'lost' : 'won';
+      const updated = await pool.query(`UPDATE manual_combinations SET result_status=$1,updated_at=NOW() WHERE id=$2 AND result_status='pending'`, [result, combo.id]);
+      if (updated.rowCount) settled++;
+    }
+  }
+  if (settled) console.log(`[Règlement coupons manuels] ${settled} combiné(s) réglé(s).`);
+  return { checked: pending.rowCount, settled };
+}
+
 // Combinés manuels : publication, accès et achats individuels.
 app.get('/api/manual-combinations', async (req, res) => {
   try {
@@ -3927,11 +3989,12 @@ app.post('/api/admin/manual-combinations', admin, async (req,res) => {
     if(!content) return res.status(400).json({error:'Collez le contenu complet du combiné.'});
     if(!Number.isFinite(odds)||odds<1||odds>100000) return res.status(400).json({error:'Saisissez une cote totale valide.'});
     if(!['free','vip','paid'].includes(access)) return res.status(400).json({error:'Type d’accès invalide.'});
+    const selections = await extractManualCouponSelections(content);
     const r=await pool.query(
-      'INSERT INTO manual_combinations(title,content,total_odds,access_type,price_credits) VALUES($1,$2,$3,$4,$5) RETURNING id',
-      [title,content,odds,access,price]
+      'INSERT INTO manual_combinations(title,content,total_odds,access_type,price_credits,selections) VALUES($1,$2,$3,$4,$5,$6::jsonb) RETURNING id',
+      [title,content,odds,access,price,JSON.stringify(selections)]
     );
-    res.json({ok:true,id:Number(r.rows[0].id)});
+    res.json({ok:true,id:Number(r.rows[0].id),auto_detection:selections.length?'selections_extracted':'manual_review_required',detected_selections:selections.length});
   } catch(error) {
     console.error('Publication combiné manuel:',error);
     res.status(500).json({error:'Impossible de publier le combiné.'});
@@ -3949,9 +4012,10 @@ app.put('/api/admin/manual-combinations/:id', admin, async (req,res) => {
     if(!Number.isSafeInteger(id)||id<=0||!content) return res.status(400).json({error:'Données du combiné invalides.'});
     if(!Number.isFinite(odds)||odds<1||odds>100000) return res.status(400).json({error:'Saisissez une cote totale valide.'});
     if(!['free','vip','paid'].includes(access)) return res.status(400).json({error:'Type d’accès invalide.'});
+    const selections = await extractManualCouponSelections(content);
     const r=await pool.query(
-      'UPDATE manual_combinations SET title=$1,content=$2,total_odds=$3,access_type=$4,price_credits=$5,updated_at=NOW() WHERE id=$6',
-      [title,content,odds,access,price,id]
+      `UPDATE manual_combinations SET title=$1,content=$2,total_odds=$3,access_type=$4,price_credits=$5,selections=$6::jsonb,updated_at=NOW() WHERE id=$7`,
+      [title,content,odds,access,price,JSON.stringify(selections),id]
     );
     if(!r.rowCount) return res.status(404).json({error:'Combiné introuvable.'});
     res.json({ok:true});
@@ -4053,8 +4117,8 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
   try {
     await initDatabase();
     // Règlement des tickets via les sources de résultats disponibles.
-    setTimeout(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 60000);
-    const settlementTimer = setInterval(() => settleAutomaticTickets().catch(err => console.error('Règlement automatique:', err)), 35 * 60 * 1000);
+    setTimeout(async () => { await settleAutomaticTickets().catch(err => console.error('Règlement tickets:', err)); await settleManualCombinations().catch(err => console.error('Règlement coupons manuels:', err)); }, 60000);
+    const settlementTimer = setInterval(async () => { await settleAutomaticTickets().catch(err => console.error('Règlement tickets:', err)); await settleManualCombinations().catch(err => console.error('Règlement coupons manuels:', err)); }, 35 * 60 * 1000);
     settlementTimer.unref?.();
     // Le moteur collecte les fournisseurs configurés en parallèle.
     if (process.env.AUTO_PUBLISH_ENABLED !== 'false') {
