@@ -6,6 +6,7 @@ const path = require('path');
 const { Pool } = require('pg');
 const PgSession = require('connect-pg-simple')(session);
 const multer = require('multer');
+const crypto = require('crypto');
 
 if (!process.env.DATABASE_URL) {
   console.error('ERREUR : la variable DATABASE_URL manque. Ajoutez la chaîne Prisma Postgres dans Render > Environment.');
@@ -87,7 +88,7 @@ let autoEngineState = { enabled: false, running: false, lastRun: null, lastError
 let autoEngineTimer = null;
 
 app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: '30kb' }));
+app.use(express.json({ limit: '30kb', verify: (req, res, buf) => { if (req.originalUrl.startsWith('/api/webhooks/notchpay')) req.rawBody = Buffer.from(buf); } }));
 app.use(express.urlencoded({ extended: false }));
 
 // Endpoint léger pour les contrôles de disponibilité (Render / UptimeRobot).
@@ -146,6 +147,10 @@ async function initDatabase() {
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider_reference TEXT;
+    ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider_status TEXT;
+    ALTER TABLE payments ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+    CREATE UNIQUE INDEX IF NOT EXISTS payments_provider_reference_unique ON payments(provider_reference) WHERE provider_reference IS NOT NULL;
     CREATE TABLE IF NOT EXISTS unlocks (
       user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       ticket_id BIGINT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -3846,15 +3851,140 @@ app.get('/api/tickets', async (req, res) => {
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les pronostics.' }); }
 });
 
-app.post('/api/payments', user, async (req, res) => {
+// Notch Pay : vérification serveur-à-serveur avant toute attribution d'accès.
+function notchPayConfigured() {
+  return Boolean(process.env.NOTCHPAY_PUBLIC_KEY && process.env.NOTCHPAY_PRIVATE_KEY && process.env.NOTCHPAY_HASH_KEY);
+}
+async function fetchNotchPayPayment(providerReference) {
+  const response = await fetch(`https://api.notchpay.co/payments/${encodeURIComponent(providerReference)}`, {
+    method: 'GET',
+    headers: { Authorization: process.env.NOTCHPAY_PUBLIC_KEY, Accept: 'application/json' },
+    signal: AbortSignal.timeout(20000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.message || data.error || `Notch Pay verification HTTP ${response.status}`);
+  return data.payment || data.transaction || data;
+}
+async function settleNotchPayPayment(providerReference, source = 'webhook') {
+  if (!providerReference) throw new Error('Référence Notch Pay absente.');
+  const providerPayment = await fetchNotchPayPayment(providerReference);
+  const providerStatus = String(providerPayment.status || providerPayment.payment_status || '').toLowerCase();
+  if (!['complete', 'completed', 'success', 'successful'].includes(providerStatus)) {
+    await pool.query('UPDATE payments SET provider_status=$1 WHERE provider_reference=$2 AND status=\'pending\'', [providerStatus || 'unknown', providerReference]);
+    return { settled: false, status: providerStatus || 'unknown' };
+  }
+  const amount = Number(providerPayment.amount_total ?? providerPayment.amount);
+  const currency = String(providerPayment.currency || '').toUpperCase();
+  if (!Number.isFinite(amount) || currency !== 'XAF') throw new Error('Montant ou devise Notch Pay invalide.');
+  const client = await pool.connect();
   try {
-    const { kind, quantity, method, reference } = req.body;
-    const q = Math.max(1, Math.min(100, Number(quantity) || 1));
+    await client.query('BEGIN');
+    const found = await client.query('SELECT * FROM payments WHERE provider_reference=$1 FOR UPDATE', [providerReference]);
+    if (!found.rowCount) { await client.query('ROLLBACK'); throw new Error('Paiement local introuvable pour cette référence.'); }
+    const payment = found.rows[0];
+    if (Number(payment.amount) !== amount) { await client.query('ROLLBACK'); throw new Error('Le montant payé ne correspond pas à la commande.'); }
+    if (payment.status === 'approved') { await client.query('COMMIT'); return { settled: true, alreadyProcessed: true }; }
+    if (payment.status !== 'pending') { await client.query('ROLLBACK'); return { settled: false, status: payment.status }; }
+    if (payment.kind === 'credits') {
+      await client.query('UPDATE users SET credits=credits+$1 WHERE id=$2', [payment.quantity, payment.user_id]);
+    } else if (payment.kind === 'subscription') {
+      await client.query("UPDATE users SET premium_until=GREATEST(COALESCE(premium_until,NOW()),NOW()) + INTERVAL '7 days' WHERE id=$1", [payment.user_id]);
+    } else {
+      await client.query('ROLLBACK'); throw new Error('Type de paiement inconnu.');
+    }
+    await client.query("UPDATE payments SET status='approved',provider_status=$1,paid_at=NOW() WHERE id=$2", [providerStatus, payment.id]);
+    await client.query('COMMIT');
+    console.log(`[Notch Pay] Paiement #${payment.id} confirmé et attribué (${source}).`);
+    return { settled: true, paymentId: Number(payment.id) };
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw error;
+  } finally { client.release(); }
+}
+
+app.post('/api/payments', user, async (req, res) => {
+  let paymentId = null;
+  try {
+    if (!notchPayConfigured()) return res.status(503).json({ error: 'Configuration Notch Pay incomplète sur Render.' });
+    const { kind, quantity, method } = req.body;
+    const q = Math.max(1, Math.min(100, Math.floor(Number(quantity) || 1)));
     if (!['credits', 'subscription'].includes(kind) || !['Orange Money', 'MTN Mobile Money'].includes(method)) return res.status(400).json({ error: 'Demande de paiement invalide.' });
     const amount = kind === 'credits' ? q * CREDIT_PRICE : 1000;
-    const result = await pool.query('INSERT INTO payments(user_id,kind,quantity,amount,method,reference) VALUES($1,$2,$3,$4,$5,$6) RETURNING id', [req.session.user.id, kind, q, amount, method, (reference || '').slice(0, 100)]);
-    res.json({ ok: true, paymentId: Number(result.rows[0].id), amount, whatsapp: WA, email: req.session.user.email, name: req.session.user.name });
-  } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible d’enregistrer la demande.' }); }
+    const localReference = `DP-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
+    const inserted = await pool.query(
+      "INSERT INTO payments(user_id,kind,quantity,amount,method,reference,status) VALUES($1,$2,$3,$4,$5,$6,'pending') RETURNING id",
+      [req.session.user.id, kind, q, amount, method, localReference]
+    );
+    paymentId = Number(inserted.rows[0].id);
+    const baseUrl = String(process.env.RENDER_EXTERNAL_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const channel = method === 'Orange Money' ? 'cm.orange' : 'cm.mtn';
+    const initResponse = await fetch('https://api.notchpay.co/payments', {
+      method: 'POST',
+      headers: { Authorization: process.env.NOTCHPAY_PUBLIC_KEY, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        amount, currency: 'XAF', reference: localReference,
+        description: kind === 'credits' ? `DICTATEUR PRONOS - ${q} crédit(s)` : 'DICTATEUR PRONOS - Abonnement Premium 7 jours',
+        customer: { email: req.session.user.email, name: req.session.user.name },
+        callback: `${baseUrl}/?payment_return=1&order_ref=${encodeURIComponent(localReference)}`, locked_currency: 'XAF', locked_country: 'CM', locked_channel: channel
+      }),
+      signal: AbortSignal.timeout(20000)
+    });
+    const initData = await initResponse.json().catch(() => ({}));
+    const transaction = initData.transaction || initData.payment || {};
+    const authorizationUrl = initData.authorization_url || initData.authorizationUrl || initData.checkout_url;
+    const providerReference = transaction.reference || initData.reference;
+    if (!initResponse.ok || !authorizationUrl || !providerReference) {
+      await pool.query("UPDATE payments SET status='failed',provider_status=$1 WHERE id=$2", [String(initData.message || initData.error || `HTTP ${initResponse.status}`).slice(0,250), paymentId]);
+      console.error('[Notch Pay] Initialisation refusée :', initData);
+      return res.status(502).json({ error: initData.message || initData.error || 'Notch Pay n’a pas pu créer le paiement. Réessayez.' });
+    }
+    await pool.query('UPDATE payments SET provider_reference=$1,provider_status=$2 WHERE id=$3', [providerReference, String(transaction.status || 'pending'), paymentId]);
+    res.json({ ok: true, paymentId, amount, checkoutUrl: authorizationUrl, reference: localReference });
+  } catch (error) {
+    console.error('[Notch Pay] Création paiement :', error.message);
+    if (paymentId) await pool.query("UPDATE payments SET status='failed',provider_status=$1 WHERE id=$2 AND status='pending'", [String(error.message).slice(0,250), paymentId]).catch(() => {});
+    res.status(502).json({ error: 'Impossible de démarrer le paiement Notch Pay. Réessayez dans un instant.' });
+  }
+});
+
+app.post('/api/webhooks/notchpay', async (req, res) => {
+  try {
+    if (!process.env.NOTCHPAY_HASH_KEY || !req.rawBody) return res.sendStatus(400);
+    const received = String(req.get('x-notch-signature') || '').trim();
+    const expected = crypto.createHmac('sha256', process.env.NOTCHPAY_HASH_KEY).update(req.rawBody).digest('hex');
+    const a = Buffer.from(received, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(403);
+    const event = req.body || {};
+    const eventName = String(event.event || '').toLowerCase();
+    const data = event.data || event.transaction || {};
+    const providerReference = data.reference || data.payment_reference || event.reference;
+    if (eventName === 'payment.complete' || eventName === 'payment.completed') {
+      await settleNotchPayPayment(providerReference, 'webhook');
+    } else if (providerReference && ['payment.failed','payment.canceled','payment.cancelled'].includes(eventName)) {
+      await pool.query("UPDATE payments SET status='failed',provider_status=$1 WHERE provider_reference=$2 AND status='pending'", [eventName, providerReference]);
+    }
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('[Notch Pay] Webhook :', error.message);
+    return res.sendStatus(500);
+  }
+});
+
+app.get('/api/payments/status/:reference', user, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT id,kind,quantity,amount,status,method,paid_at FROM payments WHERE reference=$1 AND user_id=$2', [String(req.params.reference).slice(0,100), req.session.user.id]);
+    if (!result.rowCount) return res.status(404).json({ error: 'Paiement introuvable.' });
+    const payment = result.rows[0];
+    if (payment.status === 'pending') {
+      const provider = await pool.query('SELECT provider_reference FROM payments WHERE id=$1', [payment.id]);
+      if (provider.rows[0]?.provider_reference) {
+        try { await settleNotchPayPayment(provider.rows[0].provider_reference, 'status-check'); } catch (e) { console.warn('[Notch Pay] Vérification retour :', e.message); }
+      }
+    }
+    const fresh = await pool.query('SELECT id,kind,quantity,amount,status,method,paid_at FROM payments WHERE id=$1', [payment.id]);
+    res.json({ payment: fresh.rows[0] });
+  } catch (error) { console.error('[Notch Pay] Statut paiement :', error.message); res.status(500).json({ error: 'Impossible de vérifier ce paiement.' }); }
 });
 
 app.post('/api/tickets/:id/unlock', user, async (req, res) => {
