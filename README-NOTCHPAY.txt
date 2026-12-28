@@ -1,13 +1,17 @@
-DICTATEUR PRONOS — intégration Notch Pay Sandbox
+DICTATEUR PRONOS — correctif ciblé Notch Pay
 
-Variables Render requises :
-- NOTCHPAY_PUBLIC_KEY
-- NOTCHPAY_PRIVATE_KEY
-- NOTCHPAY_HASH_KEY
+Fichiers inclus :
+- server.js
+- index.html
 
-Configurer dans Notch Pay > Développeurs > Webhooks cet endpoint :
-https://dictateur-pronos.onrender.com/api/webhooks/notchpay
+Correctif :
+- Suppression du paramètre locked_channel (cm.orange / cm.mtn) lors de la création du paiement.
+- Notch Pay peut ainsi proposer/détecter le canal mobile disponible sur sa page de paiement hébergée.
+- Conservation de locked_currency=XAF et locked_country=CM.
+- Journal d'erreur d'initialisation enrichi (code HTTP, message, code et détails), sans journaliser les clés API ni les données personnelles du client.
+- Le HTML est conservé sans modification fonctionnelle.
 
-Le webhook doit transmettre l'en-tête x-notch-signature. L'application vérifie la signature HMAC SHA-256 puis relit le statut de transaction depuis l'API Notch Pay avant d'attribuer les crédits ou les 7 jours Premium. Les doublons sont ignorés grâce au verrouillage transactionnel PostgreSQL.
+Déploiement : remplacer les deux fichiers correspondants dans le projet puis redéployer sur Render.
+Conserver les variables Render NOTCHPAY_PUBLIC_KEY, NOTCHPAY_PRIVATE_KEY et NOTCHPAY_HASH_KEY. Ne jamais les partager.
 
-Le site est configuré ici pour le mode Sandbox/test. Ne remplacez les clés de test par les clés Live qu'après validation du compte marchand et des tests.
+Important : ce correctif ne prouve pas que les canaux Orange Money et MTN sont activés sur le compte Notch Pay. Après déploiement, effectuer uniquement un test Sandbox avec les numéros de test fournis par Notch Pay. Ne pas effectuer de paiement réel tant que le test n'est pas concluant.
