@@ -2228,7 +2228,7 @@ async function recordLearningFromSettledTicket(ticket, market, homeGoals, awayGo
     const inserted = await client.query(
       `INSERT INTO learning_predictions(ticket_id,fixture_id,home,away,league,market,confidence,odds,outcome,home_goals,away_goals)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(ticket_id) DO NOTHING RETURNING id`,
-      [ticket.id, ticket.source_fixture_id, ticket.home, ticket.away, ticket.league, market.market,
+      [ticket.id, ticket.source_fixture_id || `${settlementTeamKey(ticket.home)}_${settlementTeamKey(ticket.away)}_${settlementLocalDate(ticket.kickoff)}`, ticket.home, ticket.away, ticket.league, market.market,
        Number.isFinite(confidence) ? confidence : null, Number.isFinite(odds) ? odds : null,
        won ? 'won' : 'lost', homeGoals, awayGoals]
     );
@@ -2300,7 +2300,8 @@ function applyLearningToMarkets(markets, learning) {
 }
 function settlementTeamKey(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/\b(fc|cf|sc|ac|as|afc|club|football|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
+    .replace(/\b(fc|cf|sc|ac|as|afc|club|football|the|city|united)\b/g, ' ')
+    .replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function settlementLocalDate(value) {
   const date = new Date(value);
@@ -2308,17 +2309,26 @@ function settlementLocalDate(value) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone:'Africa/Douala', year:'numeric', month:'2-digit', day:'2-digit' }).formatToParts(date);
   return `${parts.find(x=>x.type==='year').value}-${parts.find(x=>x.type==='month').value}-${parts.find(x=>x.type==='day').value}`;
 }
+function settlementNameScore(expected, actual) {
+  const a = settlementTeamKey(expected), b = settlementTeamKey(actual);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const at = new Set(a.split(' ').filter(x => x.length > 1));
+  const bt = new Set(b.split(' ').filter(x => x.length > 1));
+  if (!at.size || !bt.size) return 0;
+  const overlap = [...at].filter(x => bt.has(x)).length;
+  const containment = a.replace(/ /g, '').includes(b.replace(/ /g, '')) || b.replace(/ /g, '').includes(a.replace(/ /g, ''));
+  return containment ? 0.9 : overlap / Math.max(at.size, bt.size);
+}
 function settlementNamesMatch(ticket, home, away) {
-  const th=settlementTeamKey(ticket.home), ta=settlementTeamKey(ticket.away);
-  const sh=settlementTeamKey(home), sa=settlementTeamKey(away);
-  const close=(a,b)=>!!a&&!!b&&(a===b||(Math.min(a.length,b.length)>=5&&(a.includes(b)||b.includes(a))));
-  return close(th,sh)&&close(ta,sa);
+  return settlementNameScore(ticket.home, home) >= 0.8 && settlementNameScore(ticket.away, away) >= 0.8;
 }
 async function getFixtureResultByMatchDetails(ticket) {
   if (!ticket?.home || !ticket?.away || !ticket?.kickoff) return null;
   const wantedDate=settlementLocalDate(ticket.kickoff);
   if (!wantedDate) return null;
   const results=[];
+  const successfulSources = new Set();
   const add=(source,row)=>{
     if(!row || !['FT','AET','PEN'].includes(String(row.status||'').toUpperCase())) return;
     if(!settlementNamesMatch(ticket,row.homeName,row.awayName)) return;
@@ -2326,7 +2336,9 @@ async function getFixtureResultByMatchDetails(ticket) {
     const kickoffGap=Math.abs(new Date(row.date).getTime()-new Date(ticket.kickoff).getTime());
     if(!Number.isFinite(kickoffGap)||kickoffGap>8*60*60*1000) return;
     const home=Number(row.home),away=Number(row.away);
-    if(Number.isInteger(home)&&Number.isInteger(away)&&home>=0&&away>=0) results.push({source,home,away});
+    if(Number.isInteger(home)&&Number.isInteger(away)&&home>=0&&away>=0) {
+      results.push({source,home,away,exactNames:settlementNameScore(ticket.home,row.homeName)===1 && settlementNameScore(ticket.away,row.awayName)===1,kickoffGap});
+    }
   };
   const compactDate=wantedDate.replace(/-/g,'');
   const jobs=[];
@@ -2334,24 +2346,22 @@ async function getFixtureResultByMatchDetails(ticket) {
   jobs.push((async()=>{
     const response=await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${compactDate}`,{headers:{Accept:'application/json','User-Agent':'DICTATEUR-PRONOS/1.2'},signal:AbortSignal.timeout(12000)});
     if(!response.ok) throw new Error(`ESPN date scoreboard HTTP ${response.status}`);
-    const payload=await response.json();
+    const payload=await response.json(); successfulSources.add('ESPN');
     for(const event of payload.events||[]){
       const comp=event.competitions?.[0], teams=comp?.competitors||[];
       const h=teams.find(x=>x.homeAway==='home'),a=teams.find(x=>x.homeAway==='away');
       add('ESPN', {homeName:h?.team?.displayName||h?.team?.name,awayName:a?.team?.displayName||a?.team?.name,date:event.date||comp?.date,status:comp?.status?.type?.completed?'FT':'NS',home:h?.score,away:a?.score});
     }
   })());
-  // Football-Data.org : recherche par journée, et non par ID de fixture.
   if(footballDataToken()) jobs.push((async()=>{
-    const payload=await footballDataGet(`/matches?dateFrom=${wantedDate}&dateTo=${wantedDate}`,10*60*1000);
+    const payload=await footballDataGet(`/matches?dateFrom=${wantedDate}&dateTo=${wantedDate}`,10*60*1000); successfulSources.add('Football-Data.org');
     for(const match of payload?.matches||[]){
       const row=normalizeFootballDataMatch(match);
       if(row)add('Football-Data.org',{homeName:row.teams.home.name,awayName:row.teams.away.name,date:row.fixture.date,status:row.fixture.status.short,home:row.goals.home,away:row.goals.away});
     }
   })());
-  // TheSportsDB : calendrier journalier avec scores, si disponible.
   jobs.push((async()=>{
-    const payload=await theSportsDbJson(`eventsday.php?d=${wantedDate}&s=Soccer`,10*60*1000);
+    const payload=await theSportsDbJson(`eventsday.php?d=${wantedDate}&s=Soccer`,10*60*1000); successfulSources.add('TheSportsDB');
     const events=Array.isArray(payload?.events)?payload.events:[];
     for(const event of events){
       const row=normalizeTheSportsDbPastEvent(event);
@@ -2362,16 +2372,23 @@ async function getFixtureResultByMatchDetails(ticket) {
   settled.forEach((r,i)=>{if(r.status==='rejected')console.warn(`[Règlement sans ID] Source ${i+1} indisponible:`,r.reason?.message||r.reason);});
   if(!results.length)return null;
   const byScore=new Map();
-  for(const result of results){const key=`${result.home}-${result.away}`;byScore.set(key,(byScore.get(key)||[]).concat(result.source));}
-  const ranked=[...byScore.entries()].sort((a,b)=>b[1].length-a[1].length);
-  // En l'absence d'identifiant externe, exiger deux sources concordantes.
-  if(!ranked.length||ranked[0][1].length<2){
-    console.warn(`[Règlement sans ID] ${ticket.home} - ${ticket.away}: score non confirmé par deux sources indépendantes.`);
+  for(const result of results){const key=`${result.home}-${result.away}`;byScore.set(key,(byScore.get(key)||[]).concat(result));}
+  const ranked=[...byScore.entries()].sort((a,b)=>new Set(b[1].map(x=>x.source)).size-new Set(a[1].map(x=>x.source)).size);
+  const bestSources = ranked.length ? [...new Set(ranked[0][1].map(x=>x.source))] : [];
+  if(!ranked.length)return null;
+  // Deux sources distinctes concordantes restent la règle normale.
+  // Une seule source est admise uniquement si une seule source a répondu,
+  // avec noms strictement identiques, date locale identique et horaire proche.
+  const singleSourceSafe = successfulSources.size === 1 && bestSources.length === 1 &&
+    ranked[0][1].some(x => x.exactNames && x.kickoffGap <= 3*60*60*1000);
+  if(bestSources.length < 2 && !singleSourceSafe){
+    console.warn(`[Règlement sans ID] ${ticket.home} - ${ticket.away}: score non confirmé ; ${successfulSources.size} source(s) disponible(s), correspondance insuffisante.`);
     return null;
   }
-  if(ranked.length>1&&ranked[0][1].length===ranked[1][1].length)return null;
-  const [scoreKey,sources]=ranked[0];
-  console.info(`[Règlement sans ID] ${ticket.home} - ${ticket.away}: score ${scoreKey} confirmé par ${sources.join(', ')}.`);
+  if(ranked.length>1 && new Set(ranked[0][1].map(x=>x.source)).size===new Set(ranked[1][1].map(x=>x.source)).size)return null;
+  const [scoreKey,rows]=ranked[0];
+  const sources=[...new Set(rows.map(x=>x.source))];
+  console.info(`[Règlement sans ID] ${ticket.home} - ${ticket.away}: score ${scoreKey} confirmé par ${sources.join(', ')}${singleSourceSafe?' (source unique, correspondance exacte)':''}.`);
   const [home,away]=scoreKey.split('-').map(Number);
   return {home,away,sources,matchedBy:'teams_date'};
 }

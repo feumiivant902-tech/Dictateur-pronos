@@ -1,25 +1,22 @@
-DICTATEUR PRONOS — RÈGLEMENT AUTOMATIQUE SANS DÉPENDANCE OBLIGATOIRE AUX IDs
+DICTATEUR PRONOS — CORRECTIF CIBLÉ DU RÈGLEMENT SANS IDENTIFIANT
 
 Contenu :
-- server.js : ajout d'une recherche de résultats par noms des équipes + date/heure locale Africa/Douala.
-- index.html : conservé sans modification.
+- server.js : amélioration de la reconnaissance des équipes et de la confirmation des scores sans ID externe.
+- index.html : conservé strictement à l'identique.
 
-Fonctionnement ajouté :
-1. Le règlement continue d'utiliser l'identifiant fournisseur lorsqu'il existe.
-2. Si l'identifiant manque ou si la source associée ne répond pas / ne confirme pas un score final, le moteur recherche la rencontre par équipes et date auprès d'ESPN, Football-Data.org (si clé configurée) et TheSportsDB.
-3. Sans identifiant externe, le score doit être confirmé par au moins deux sources concordantes. En cas de désaccord ou de source unique, le ticket reste en attente : aucune validation hasardeuse.
-4. Le traitement automatique inclut désormais aussi les tickets sans source_fixture_id.
-5. Le règlement des combinés manuels peut aussi rechercher une rencontre par équipes/date lorsqu'aucun ticket correspondant n'existe.
+Modifications :
+1. Normalisation renforcée des noms d'équipes (accents, ponctuation, suffixes et comparaison par mots).
+2. Vérification de l'ordre domicile/extérieur, de la date locale Africa/Douala et de la proximité de l'heure du coup d'envoi.
+3. Deux sources indépendantes concordantes restent la règle normale.
+4. Si une seule source de données répond réellement, un score peut être accepté uniquement avec les deux noms exacts, la même date locale et un horaire à moins de trois heures. Une correspondance approximative ne suffit jamais.
+5. Les tickets sans source_fixture_id restent éligibles au règlement automatique; les tickets ambigus restent en attente.
+6. Pour l'apprentissage, un identifiant interne déterministe est utilisé lorsque l'ID fournisseur est absent.
 
-À savoir :
-- Football-Data.org utilise FOOTBALL_DATA_API_KEY ou FOOTBALL_DATA_API_TOKEN.
-- La disponibilité des calendriers et résultats dépend de la couverture et des limites des fournisseurs.
-- Le parsing d'un coupon manuel dépend toujours de l'extraction Gemini déjà présente : équipes, date et marché doivent être correctement extraits.
-- Les résultats ne sont pas garantis si aucune source ne fournit le score ou si les sources se contredisent.
+Installation :
+1. Sauvegarder le server.js actuellement déployé.
+2. Remplacer server.js par celui de cette archive. Ne pas remplacer index.html : il est fourni uniquement pour garder l'archive complète et est inchangé.
+3. Ne modifier aucune variable d'environnement et ne toucher ni à PostgreSQL ni aux données existantes.
+4. Déployer et surveiller les logs [Règlement sans ID].
 
-Déploiement : remplacer server.js et index.html par ceux du ZIP (index.html est inchangé), puis redéployer sur Render.
-
-Vérifications réalisées :
-- Syntaxe JavaScript contrôlée avec node --check.
-- Aucune migration SQL n'est requise pour cette modification.
-- Pas de test réel sur la base PostgreSQL ni de test de disponibilité des fournisseurs dans cet environnement.
+Vérifications effectuées : node --check server.js (succès).
+Limite : le comportement réel dépend des calendriers, scores et disponibilités des fournisseurs. Aucun score ne sera inventé; un ticket sans correspondance suffisamment fiable restera pending.
