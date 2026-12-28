@@ -1,22 +1,25 @@
-DICTATEUR PRONOS — règlement automatique des combinés collés
+DICTATEUR PRONOS — RÈGLEMENT AUTOMATIQUE SANS DÉPENDANCE OBLIGATOIRE AUX IDs
 
-Fichiers :
-- server.js : modifié
-- index.html : conservé sans modification (le formulaire de collage reste identique)
+Contenu :
+- server.js : ajout d'une recherche de résultats par noms des équipes + date/heure locale Africa/Douala.
+- index.html : conservé sans modification.
 
-Ce qui a été ajouté :
-1. Une colonne PostgreSQL selections (créée automatiquement par initDatabase).
-2. À la publication ou modification d'un combiné manuel, Gemini tente d'extraire les sélections depuis le texte collé.
-3. Toutes les 35 minutes, le serveur vérifie les sélections extraites.
-4. Le combiné passe à PERDU dès qu'une sélection identifiée est vérifiée perdante.
-5. Il passe à VALIDÉ seulement lorsque toutes les sélections sont identifiées et que leurs scores officiels sont disponibles et gagnants.
-6. Si une sélection n'est pas reconnue, si sa date manque, si le match n'existe pas dans les tickets disposant déjà d'un identifiant source, ou si le score n'est pas disponible, le combiné reste EN ATTENTE.
+Fonctionnement ajouté :
+1. Le règlement continue d'utiliser l'identifiant fournisseur lorsqu'il existe.
+2. Si l'identifiant manque ou si la source associée ne répond pas / ne confirme pas un score final, le moteur recherche la rencontre par équipes et date auprès d'ESPN, Football-Data.org (si clé configurée) et TheSportsDB.
+3. Sans identifiant externe, le score doit être confirmé par au moins deux sources concordantes. En cas de désaccord ou de source unique, le ticket reste en attente : aucune validation hasardeuse.
+4. Le traitement automatique inclut désormais aussi les tickets sans source_fixture_id.
+5. Le règlement des combinés manuels peut aussi rechercher une rencontre par équipes/date lorsqu'aucun ticket correspondant n'existe.
 
-Important :
-- L'administrateur continue simplement à coller le coupon comme avant.
-- GEMINI_API_KEY doit être configurée sur Render pour extraire les sélections.
-- Le règlement automatique des combinés manuels s'appuie actuellement sur les rencontres déjà connues dans la table tickets avec source_fixture_id. Il ne crée pas de nouvelle recherche indépendante de match dans tous les fournisseurs.
-- Les coupons qui ne sont pas correctement extraits restent en attente et peuvent toujours être réglés manuellement dans l'administration.
-- Le traitement périodique est de 35 minutes, comme le règlement automatique des tickets existants.
+À savoir :
+- Football-Data.org utilise FOOTBALL_DATA_API_KEY ou FOOTBALL_DATA_API_TOKEN.
+- La disponibilité des calendriers et résultats dépend de la couverture et des limites des fournisseurs.
+- Le parsing d'un coupon manuel dépend toujours de l'extraction Gemini déjà présente : équipes, date et marché doivent être correctement extraits.
+- Les résultats ne sont pas garantis si aucune source ne fournit le score ou si les sources se contredisent.
 
-Déploiement : remplacer les deux fichiers du projet par ceux du ZIP, puis redéployer sur Render.
+Déploiement : remplacer server.js et index.html par ceux du ZIP (index.html est inchangé), puis redéployer sur Render.
+
+Vérifications réalisées :
+- Syntaxe JavaScript contrôlée avec node --check.
+- Aucune migration SQL n'est requise pour cette modification.
+- Pas de test réel sur la base PostgreSQL ni de test de disponibilité des fournisseurs dans cet environnement.

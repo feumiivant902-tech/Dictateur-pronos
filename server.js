@@ -2298,10 +2298,88 @@ function applyLearningToMarkets(markets, learning) {
       learningAdjustment: Number(adjustment.toFixed(1)) };
   });
 }
+function settlementTeamKey(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/\b(fc|cf|sc|ac|as|afc|club|football|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
+}
+function settlementLocalDate(value) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone:'Africa/Douala', year:'numeric', month:'2-digit', day:'2-digit' }).formatToParts(date);
+  return `${parts.find(x=>x.type==='year').value}-${parts.find(x=>x.type==='month').value}-${parts.find(x=>x.type==='day').value}`;
+}
+function settlementNamesMatch(ticket, home, away) {
+  const th=settlementTeamKey(ticket.home), ta=settlementTeamKey(ticket.away);
+  const sh=settlementTeamKey(home), sa=settlementTeamKey(away);
+  const close=(a,b)=>!!a&&!!b&&(a===b||(Math.min(a.length,b.length)>=5&&(a.includes(b)||b.includes(a))));
+  return close(th,sh)&&close(ta,sa);
+}
+async function getFixtureResultByMatchDetails(ticket) {
+  if (!ticket?.home || !ticket?.away || !ticket?.kickoff) return null;
+  const wantedDate=settlementLocalDate(ticket.kickoff);
+  if (!wantedDate) return null;
+  const results=[];
+  const add=(source,row)=>{
+    if(!row || !['FT','AET','PEN'].includes(String(row.status||'').toUpperCase())) return;
+    if(!settlementNamesMatch(ticket,row.homeName,row.awayName)) return;
+    if(settlementLocalDate(row.date)!==wantedDate) return;
+    const kickoffGap=Math.abs(new Date(row.date).getTime()-new Date(ticket.kickoff).getTime());
+    if(!Number.isFinite(kickoffGap)||kickoffGap>8*60*60*1000) return;
+    const home=Number(row.home),away=Number(row.away);
+    if(Number.isInteger(home)&&Number.isInteger(away)&&home>=0&&away>=0) results.push({source,home,away});
+  };
+  const compactDate=wantedDate.replace(/-/g,'');
+  const jobs=[];
+  // ESPN : tableau des scores public, sans identifiant de match préalablement connu.
+  jobs.push((async()=>{
+    const response=await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${compactDate}`,{headers:{Accept:'application/json','User-Agent':'DICTATEUR-PRONOS/1.2'},signal:AbortSignal.timeout(12000)});
+    if(!response.ok) throw new Error(`ESPN date scoreboard HTTP ${response.status}`);
+    const payload=await response.json();
+    for(const event of payload.events||[]){
+      const comp=event.competitions?.[0], teams=comp?.competitors||[];
+      const h=teams.find(x=>x.homeAway==='home'),a=teams.find(x=>x.homeAway==='away');
+      add('ESPN', {homeName:h?.team?.displayName||h?.team?.name,awayName:a?.team?.displayName||a?.team?.name,date:event.date||comp?.date,status:comp?.status?.type?.completed?'FT':'NS',home:h?.score,away:a?.score});
+    }
+  })());
+  // Football-Data.org : recherche par journée, et non par ID de fixture.
+  if(footballDataToken()) jobs.push((async()=>{
+    const payload=await footballDataGet(`/matches?dateFrom=${wantedDate}&dateTo=${wantedDate}`,10*60*1000);
+    for(const match of payload?.matches||[]){
+      const row=normalizeFootballDataMatch(match);
+      if(row)add('Football-Data.org',{homeName:row.teams.home.name,awayName:row.teams.away.name,date:row.fixture.date,status:row.fixture.status.short,home:row.goals.home,away:row.goals.away});
+    }
+  })());
+  // TheSportsDB : calendrier journalier avec scores, si disponible.
+  jobs.push((async()=>{
+    const payload=await theSportsDbJson(`eventsday.php?d=${wantedDate}&s=Soccer`,10*60*1000);
+    const events=Array.isArray(payload?.events)?payload.events:[];
+    for(const event of events){
+      const row=normalizeTheSportsDbPastEvent(event);
+      if(row)add('TheSportsDB',{homeName:row.teams.home.name,awayName:row.teams.away.name,date:row.fixture.date,status:row.fixture.status.short,home:row.goals.home,away:row.goals.away});
+    }
+  })());
+  const settled=await Promise.allSettled(jobs);
+  settled.forEach((r,i)=>{if(r.status==='rejected')console.warn(`[Règlement sans ID] Source ${i+1} indisponible:`,r.reason?.message||r.reason);});
+  if(!results.length)return null;
+  const byScore=new Map();
+  for(const result of results){const key=`${result.home}-${result.away}`;byScore.set(key,(byScore.get(key)||[]).concat(result.source));}
+  const ranked=[...byScore.entries()].sort((a,b)=>b[1].length-a[1].length);
+  // En l'absence d'identifiant externe, exiger deux sources concordantes.
+  if(!ranked.length||ranked[0][1].length<2){
+    console.warn(`[Règlement sans ID] ${ticket.home} - ${ticket.away}: score non confirmé par deux sources indépendantes.`);
+    return null;
+  }
+  if(ranked.length>1&&ranked[0][1].length===ranked[1][1].length)return null;
+  const [scoreKey,sources]=ranked[0];
+  console.info(`[Règlement sans ID] ${ticket.home} - ${ticket.away}: score ${scoreKey} confirmé par ${sources.join(', ')}.`);
+  const [home,away]=scoreKey.split('-').map(Number);
+  return {home,away,sources,matchedBy:'teams_date'};
+}
+
 async function getFixtureResultFromSources(ticket) {
   const rawId = String(ticket.source_fixture_id || '');
   const split = rawId.indexOf(':');
-  if (split < 0) return null;
+  if (split < 0) return getFixtureResultByMatchDetails(ticket);
   const source = rawId.slice(0, split), id = rawId.slice(split + 1);
   try {
     if (source === 'sportmonks' && process.env.SPORTMONKS_API_TOKEN) {
@@ -2316,45 +2394,45 @@ async function getFixtureResultFromSources(ticket) {
       const current=scores.filter(x=>String(x.description||'').toUpperCase()==='CURRENT');
       const home=Number(current.find(x=>String(x.score?.participant||'').toLowerCase()==='home')?.score?.goals);
       const away=Number(current.find(x=>String(x.score?.participant||'').toLowerCase()==='away')?.score?.goals);
-      if (!['FT','AET','PEN'].includes(state) || !Number.isInteger(home) || !Number.isInteger(away)) return null;
+      if (!['FT','AET','PEN'].includes(state) || !Number.isInteger(home) || !Number.isInteger(away)) return getFixtureResultByMatchDetails(ticket);
       return {home,away};
     }
     if (source === 'football-data' && footballDataToken()) {
       const payload=await footballDataGet(`/matches/${encodeURIComponent(id)}`,30*60*1000);
       const row=normalizeFootballDataMatch(payload?.match || payload);
-      if (!row || row.fixture.status.short!=='FT') return null;
+      if (!row || row.fixture.status.short!=='FT') return getFixtureResultByMatchDetails(ticket);
       const home=Number(row.goals?.home),away=Number(row.goals?.away);
       return Number.isInteger(home)&&Number.isInteger(away)?{home,away}:null;
     }
     if (source === 'openligadb' && process.env.OPENLIGADB_ENABLED === 'true') {
       const payload=await openLigaGet(`/getmatchdata/${encodeURIComponent(id)}`,30*60*1000);
       const row=normalizeOpenLigaMatch(payload);
-      return row?.fixture.status.short==='FT' && Number.isInteger(row.goals.home) && Number.isInteger(row.goals.away) ? {home:row.goals.home,away:row.goals.away}:null;
+      return row?.fixture.status.short==='FT' && Number.isInteger(row.goals.home) && Number.isInteger(row.goals.away) ? {home:row.goals.home,away:row.goals.away}:getFixtureResultByMatchDetails(ticket);
     }
     if (source === 'thesportsdb') {
       const payload=await theSportsDbJson(`lookupevent.php?id=${encodeURIComponent(id)}`,30*60*1000);
       const event=Array.isArray(payload?.events)?payload.events[0]:null;
       const row=event?normalizeTheSportsDbPastEvent(event):null;
-      return row?{home:row.goals.home,away:row.goals.away}:null;
+      return row?{home:row.goals.home,away:row.goals.away}:getFixtureResultByMatchDetails(ticket);
     }
     if (source === 'espn') {
       const response=await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=${encodeURIComponent(id)}`,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(12000)});
-      if(!response.ok)return null;
+      if(!response.ok)return getFixtureResultByMatchDetails(ticket);
       const payload=await response.json(); const competition=payload?.header?.competitions?.[0];
-      if(!competition?.status?.type?.completed)return null;
+      if(!competition?.status?.type?.completed)return getFixtureResultByMatchDetails(ticket);
       const competitors=competition.competitors||[];
       const home=Number(competitors.find(x=>x.homeAway==='home')?.score),away=Number(competitors.find(x=>x.homeAway==='away')?.score);
       return Number.isInteger(home)&&Number.isInteger(away)?{home,away}:null;
     }
   } catch(error) { console.warn(`[Règlement] ${source} indisponible pour ${id}:`,error.message); }
-  return null;
+  return getFixtureResultByMatchDetails(ticket);
 }
 async function settleAutomaticTickets() {
   if (autoSettlementRunning) return { checked: 0, settled: 0 };
   autoSettlementRunning = true;
   let checked=0,settled=0;
   try {
-    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,prediction,markets FROM tickets WHERE result_status='pending' AND source_fixture_id IS NOT NULL AND kickoff <= NOW()-INTERVAL '150 minutes' ORDER BY kickoff ASC LIMIT 100`);
+    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE result_status='pending' AND kickoff IS NOT NULL AND kickoff <= NOW()-INTERVAL '150 minutes' ORDER BY kickoff ASC LIMIT 100`);
     for (const ticket of pending.rows) {
       checked++;
       const score=await getFixtureResultFromSources(ticket);
@@ -3893,13 +3971,20 @@ async function settleManualCombinations() {
     let allWon = true, anyLost = false, fullyResolved = legs.length > 0;
     for (const leg of legs) {
       if (!leg.home || !leg.away || !leg.date || !leg.market) { fullyResolved = false; break; }
-      const candidates = await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE source_fixture_id IS NOT NULL AND kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date ORDER BY id DESC LIMIT 300`, [leg.date]);
+      const candidates = await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date ORDER BY id DESC LIMIT 300`, [leg.date]);
       const homeKey = normalizeCouponTeam(leg.home), awayKey = normalizeCouponTeam(leg.away);
       const match = candidates.rows.find(t => {
         const h = normalizeCouponTeam(t.home), a = normalizeCouponTeam(t.away);
         return h && a && ((h === homeKey && a === awayKey) || (h.includes(homeKey) || homeKey.includes(h)) && (a.includes(awayKey) || awayKey.includes(a)));
       });
-      if (!match) { fullyResolved = false; break; }
+      if (!match) {
+        const direct = await getFixtureResultByMatchDetails({home:leg.home,away:leg.away,kickoff:`${leg.date}T12:00:00+01:00`});
+        if (!direct) { fullyResolved = false; break; }
+        const directWon = evaluateMarketResult(leg.market,direct.home,direct.away);
+        if (directWon === null) { fullyResolved = false; break; }
+        if (!directWon) { anyLost = true; allWon = false; break; }
+        continue;
+      }
       const score = await getFixtureResultFromSources(match);
       if (!score) { fullyResolved = false; break; }
       const won = evaluateMarketResult(leg.market, score.home, score.away);
