@@ -869,11 +869,8 @@ async function resolveSportmonksTeamId(teamName) {
   const exact = rows.filter(row => normalizeClubName(row?.name) === wanted && row?.id);
   let chosen = exact.length === 1 ? exact[0] : null;
   if (!chosen && exact.length === 0) {
-    const partial = rows.filter(row => {
-      const candidate = normalizeClubName(row?.name);
-      return row?.id && candidate && (candidate.includes(wanted) || wanted.includes(candidate));
-    });
-    if (partial.length === 1) chosen = partial[0];
+    const fuzzy = rows.filter(row => row?.id && clubNamesMatch(row?.name, teamName));
+    if (fuzzy.length === 1) chosen = fuzzy[0];
   }
   const id = chosen?.id ? String(chosen.id) : null;
   sportmonksTeamSearchCache.set(cacheKey, { id, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
@@ -996,8 +993,36 @@ for (const group of CLUB_ALIAS_GROUPS) {
   for (const alias of group) CLUB_ALIAS_LOOKUP.set(baseNormalizeClubName(alias), canonical);
 }
 function normalizeClubName(value) {
-  const base = baseNormalizeClubName(value);
+  const base = baseNormalizeClubName(value)
+    .replace(/\b(?:utd)\b/g, 'united')
+    .replace(/\b(?:ath)\b/g, 'athletic')
+    .replace(/\b(?:dep)\b/g, 'deportivo')
+    .replace(/\b(?:st)\b/g, 'saint')
+    .replace(/\s+/g, ' ').trim();
   return CLUB_ALIAS_LOOKUP.get(base) || base;
+}
+
+// Rapprochement prudent entre noms de clubs provenant de fournisseurs différents.
+// Les identifiants API ne sont jamais comparés entre fournisseurs : on utilise
+// les noms normalisés, les alias explicites et un score de tokens conservateur.
+function clubNamesMatch(left, right) {
+  const a = normalizeClubName(left);
+  const b = normalizeClubName(right);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ignored = new Set(['the','football','club','team','de','del','da','do','fc','cf','sc','afc','ac','as']);
+  const at = [...new Set(a.split(/\s+/).filter(x => x && !ignored.has(x)))];
+  const bt = [...new Set(b.split(/\s+/).filter(x => x && !ignored.has(x)))];
+  if (!at.length || !bt.length) return false;
+  const common = at.filter(token => bt.includes(token));
+  // Un seul token partagé ne suffit pas : cela confondrait des clubs d'une même ville.
+  if (common.length < 2) return false;
+  const similarity = common.length / Math.max(at.length, bt.length);
+  return similarity >= 0.8;
+}
+function uniqueClubNameMatch(candidates, requested, getName = value => value) {
+  const matches = (candidates || []).filter(item => clubNamesMatch(getName(item), requested));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 // Avis prédictifs de The Open Model (données CC BY 4.0). Source consultative :
@@ -1065,7 +1090,7 @@ function getExternalOpinionForFixture(rows, fixture) {
   const away = normalizeClubName(fixture.teams?.away?.name);
   const kickoff = new Date(fixture.fixture?.date).getTime();
   if (!home || !away || !Number.isFinite(kickoff)) return [];
-  return (rows || []).filter(row => normalizeClubName(row.home) === home && normalizeClubName(row.away) === away
+  return (rows || []).filter(row => clubNamesMatch(row.home, fixture.teams?.home?.name) && clubNamesMatch(row.away, fixture.teams?.away?.name)
     && Math.abs(new Date(row.kickoff).getTime() - kickoff) <= 6 * 60 * 60 * 1000);
 }
 
@@ -1079,7 +1104,7 @@ function resolveTeamIdForRows(rows, teamName) {
   if (!wanted) return null;
   for (const game of rows || []) {
     for (const side of [game.teams?.home, game.teams?.away]) {
-      if (side?.id !== undefined && side?.id !== null && normalizeClubName(side.name) === wanted) return side.id;
+      if (side?.id !== undefined && side?.id !== null && clubNamesMatch(side.name, teamName)) return side.id;
     }
   }
   return null;
@@ -1124,9 +1149,22 @@ async function getCollectiveTodayFixtures({ includeGoalApi = false } = {}) {
         teamSourceIndex.get(normalizedName)[source] = id;
       }
       if (!key) continue;
-      const existing = merged.get(key);
+      let existing = key ? merged.get(key) : null;
+      // Si les noms diffèrent légèrement entre fournisseurs, chercher un seul
+      // match candidat avec domicile/extérieur identiques et coup d'envoi proche.
       if (!existing) {
-        merged.set(key, { ...row, _sources: [source], _teamSourceIds: {
+        const kickoff = new Date(row.fixture?.date).getTime();
+        const fuzzyMatches = [...merged.values()].filter(candidate => {
+          const candidateKickoff = new Date(candidate.fixture?.date).getTime();
+          return Number.isFinite(kickoff) && Number.isFinite(candidateKickoff)
+            && Math.abs(candidateKickoff - kickoff) <= 6 * 60 * 60 * 1000
+            && clubNamesMatch(candidate.teams?.home?.name, row.teams?.home?.name)
+            && clubNamesMatch(candidate.teams?.away?.name, row.teams?.away?.name);
+        });
+        if (fuzzyMatches.length === 1) existing = fuzzyMatches[0];
+      }
+      if (!existing) {
+        merged.set(key || `${source}:${row.fixture?.id}`, { ...row, _sources: [source], _teamSourceIds: {
           home: homeId ? { [source]: homeId } : {}, away: awayId ? { [source]: awayId } : {}
         }});
       } else {
@@ -1144,10 +1182,16 @@ async function getCollectiveTodayFixtures({ includeGoalApi = false } = {}) {
   });
   const fixtures = [...merged.values()];
   for (const fixture of fixtures) {
-    const homeKey = normalizeClubName(fixture.teams?.home?.name || '');
-    const awayKey = normalizeClubName(fixture.teams?.away?.name || '');
-    if (homeKey && teamSourceIndex.has(homeKey)) Object.assign(fixture._teamSourceIds.home, teamSourceIndex.get(homeKey));
-    if (awayKey && teamSourceIndex.has(awayKey)) Object.assign(fixture._teamSourceIds.away, teamSourceIndex.get(awayKey));
+    for (const [side, name] of [['home', fixture.teams?.home?.name], ['away', fixture.teams?.away?.name]]) {
+      const exactKey = normalizeClubName(name || '');
+      let matchedIds = exactKey && teamSourceIndex.has(exactKey) ? teamSourceIndex.get(exactKey) : null;
+      if (!matchedIds) {
+        const candidates = [...teamSourceIndex.entries()].filter(([candidateName]) => clubNamesMatch(candidateName, name));
+        // Une variante de nom n'est utilisée que si elle désigne une seule entrée.
+        if (candidates.length === 1) matchedIds = candidates[0][1];
+      }
+      if (matchedIds) Object.assign(fixture._teamSourceIds[side], matchedIds);
+    }
   }
   fixtures.sort((a,b) => new Date(a.fixture.date)-new Date(b.fixture.date));
   console.info(`[Moteur] Consensus calendrier : ${fixtures.length} rencontre(s) uniques issues de ${providers.length} source(s) ; index d'identifiants d'équipes multi-sources constitué.`);
@@ -1168,7 +1212,7 @@ async function getFootyStatsTeamForm(teamName) {
   const rows = [];
   for (const row of result.rows) {
     const home = normalizeClubName(row.home_name), away = normalizeClubName(row.away_name);
-    if (home !== wanted && away !== wanted) continue;
+    if (!clubNamesMatch(row.home_name, teamName) && !clubNamesMatch(row.away_name, teamName)) continue;
     const raw = row.raw_data && typeof row.raw_data === 'object' ? row.raw_data : {};
     const rawHg = raw.homeGoalCount ?? raw.home_goals ?? raw.home_score ?? raw.homeScore ?? raw.home_team_score;
     const rawAg = raw.awayGoalCount ?? raw.away_goals ?? raw.away_score ?? raw.awayScore ?? raw.away_team_score;
@@ -1293,7 +1337,7 @@ async function getOpenFootballTeamForm(teamName) {
     WHERE ${searchClauses.join(' OR ')}
     ORDER BY match_date DESC LIMIT 500
   `,searchTerms);
-  const rows = result.rows.filter(row => normalizeClubName(row.home_name) === wanted || normalizeClubName(row.away_name) === wanted).map(row => ({
+  const rows = result.rows.filter(row => clubNamesMatch(row.home_name, teamName) || clubNamesMatch(row.away_name, teamName)).map(row => ({
     fixture:{id:`openfootball:${row.match_id}`,date:new Date(row.match_date).toISOString(),status:{short:'FT'}},
     teams:{home:{id:row.home_name,name:row.home_name},away:{id:row.away_name,name:row.away_name}},
     goals:{home:Number(row.home_goals),away:Number(row.away_goals)},
@@ -1362,8 +1406,8 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
       const homeName = game.teams?.home?.name;
       const awayName = game.teams?.away?.name;
       const homeNorm = normalizeTeam(homeName), awayNorm = normalizeTeam(awayName);
-      const homeIsTarget = homeNorm === wanted || knownTeamIds.has(String(game.teams?.home?.id));
-      const awayIsTarget = awayNorm === wanted || knownTeamIds.has(String(game.teams?.away?.id));
+      const homeIsTarget = clubNamesMatch(homeName, teamName) || knownTeamIds.has(String(game.teams?.home?.id));
+      const awayIsTarget = clubNamesMatch(awayName, teamName) || knownTeamIds.has(String(game.teams?.away?.id));
       if (!homeIsTarget && !awayIsTarget) continue;
       const date = new Date(game.fixture.date);
       if (!Number.isFinite(date.getTime())) continue;
@@ -1387,15 +1431,15 @@ async function getRecentTeamForm(teamId, teamName, sourceIds = {}) {
     const keyHome = normalizeTeam(game.teams.home.name), keyAway = normalizeTeam(game.teams.away.name);
     const time = new Date(game.fixture.date).getTime();
     const existing = merged.find(item => {
-      const sameOrder = normalizeTeam(item.teams.home.name) === keyHome && normalizeTeam(item.teams.away.name) === keyAway;
-      const reverseOrder = normalizeTeam(item.teams.home.name) === keyAway && normalizeTeam(item.teams.away.name) === keyHome;
+      const sameOrder = clubNamesMatch(item.teams.home.name, game.teams.home.name) && clubNamesMatch(item.teams.away.name, game.teams.away.name);
+      const reverseOrder = clubNamesMatch(item.teams.home.name, game.teams.away.name) && clubNamesMatch(item.teams.away.name, game.teams.home.name);
       return (sameOrder || reverseOrder) && Math.abs(new Date(item.fixture.date).getTime() - time) <= 6 * 60 * 60 * 1000;
     });
     if (!existing) {
       merged.push({ ...game, _observations: [{ provider: game._provider, home: Number(game.goals.home), away: Number(game.goals.away) }] });
       continue;
     }
-    const reversed = normalizeTeam(existing.teams.home.name) === keyAway && normalizeTeam(existing.teams.away.name) === keyHome;
+    const reversed = clubNamesMatch(existing.teams.home.name, game.teams.away.name) && clubNamesMatch(existing.teams.away.name, game.teams.home.name);
     existing._observations.push({
       provider: game._provider,
       home: Number(reversed ? game.goals.away : game.goals.home),
@@ -2665,7 +2709,12 @@ async function getFootballDataTeamIdByName(teamName) {
   if (!wanted || !footballDataToken()) return null;
   const payload = await footballDataGet('/teams?limit=500', 24 * 60 * 60 * 1000);
   const teams = Array.isArray(payload?.teams) ? payload.teams : [];
-  const match = teams.find(team => [team.name, team.shortName].some(name => name && normalizeClubName(name) === wanted));
+  const exactMatches = teams.filter(team => [team.name, team.shortName].some(name => name && normalizeClubName(name) === wanted));
+  let match = exactMatches.length === 1 ? exactMatches[0] : null;
+  if (!match && exactMatches.length === 0) {
+    const fuzzyMatches = teams.filter(team => [team.name, team.shortName].some(name => name && clubNamesMatch(name, teamName)));
+    if (fuzzyMatches.length === 1) match = fuzzyMatches[0];
+  }
   if (!match?.id) {
     console.info(`[Football-Data.org] Aucun identifiant trouvé dans le répertoire pour ${teamName}.`);
     return null;

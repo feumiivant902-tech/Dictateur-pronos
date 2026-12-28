@@ -1,22 +1,24 @@
-DICTATEUR PRONOS — CORRECTIF CIBLÉ DU RÈGLEMENT SANS IDENTIFIANT
+DICTATEUR PRONOS — CORRECTIF CIBLÉ : RECONNAISSANCE DES ÉQUIPES SANS ID
 
 Contenu :
-- server.js : amélioration de la reconnaissance des équipes et de la confirmation des scores sans ID externe.
+- server.js : amélioration du rapprochement des équipes entre fournisseurs, en complément du règlement automatique des scores sans identifiant externe.
 - index.html : conservé strictement à l'identique.
 
 Modifications :
-1. Normalisation renforcée des noms d'équipes (accents, ponctuation, suffixes et comparaison par mots).
-2. Vérification de l'ordre domicile/extérieur, de la date locale Africa/Douala et de la proximité de l'heure du coup d'envoi.
-3. Deux sources indépendantes concordantes restent la règle normale.
-4. Si une seule source de données répond réellement, un score peut être accepté uniquement avec les deux noms exacts, la même date locale et un horaire à moins de trois heures. Une correspondance approximative ne suffit jamais.
-5. Les tickets sans source_fixture_id restent éligibles au règlement automatique; les tickets ambigus restent en attente.
-6. Pour l'apprentissage, un identifiant interne déterministe est utilisé lorsque l'ID fournisseur est absent.
+1. Normalisation commune des noms : accents/ponctuation déjà traités par le moteur, suffixes de clubs, et abréviations fréquentes (ex. Utd/United, St/Saint).
+2. Comparaison prudente par mots lorsque les noms ne sont pas identiques. Un seul mot partagé ne suffit pas ; les correspondances approximatives doivent être suffisamment fortes.
+3. Les résolutions Sportmonks et Football-Data.org acceptent une variante de nom uniquement si elle conduit à un résultat unique.
+4. Les identifiants de plusieurs fournisseurs sont associés à une équipe à partir de son nom canonique ; les variantes ambiguës ne sont pas utilisées.
+5. Les calendriers et historiques peuvent être rapprochés malgré de petites différences de nom, en conservant l'ordre domicile/extérieur et une fenêtre de coup d'envoi de six heures pour fusionner les mêmes rencontres.
+6. Les historiques restent soumis à la vérification des scores et au contrôle des conflits entre sources. Ce correctif ne réduit pas le seuil de cinq matchs distincts vérifiables.
+7. Le correctif antérieur de règlement automatique des tickets sans ID externe est conservé.
 
 Installation :
 1. Sauvegarder le server.js actuellement déployé.
-2. Remplacer server.js par celui de cette archive. Ne pas remplacer index.html : il est fourni uniquement pour garder l'archive complète et est inchangé.
-3. Ne modifier aucune variable d'environnement et ne toucher ni à PostgreSQL ni aux données existantes.
-4. Déployer et surveiller les logs [Règlement sans ID].
+2. Remplacer uniquement server.js par celui de cette archive.
+3. Ne pas remplacer index.html : il est fourni pour garder l'archive complète et est inchangé.
+4. Ne modifier aucune variable d'environnement et ne toucher ni à PostgreSQL ni aux données existantes.
+5. Déployer puis surveiller les logs [Moteur], [Sportmonks], [Football-Data.org] et [Règlement sans ID].
 
-Vérifications effectuées : node --check server.js (succès).
-Limite : le comportement réel dépend des calendriers, scores et disponibilités des fournisseurs. Aucun score ne sera inventé; un ticket sans correspondance suffisamment fiable restera pending.
+Vérifications effectuées : node --check server.js (succès) ; archive ZIP testée.
+Limites : ce correctif améliore la reconnaissance des variantes de noms, mais ne peut pas inventer un identifiant ni garantir qu'une source possède l'équipe ou ses résultats. En cas d'ambiguïté, le rapprochement est refusé et l'historique reste insuffisant plutôt que d'associer de mauvaises statistiques.
