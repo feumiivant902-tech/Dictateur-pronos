@@ -342,6 +342,7 @@ function askConfirm(message,title='Confirmation'){return new Promise(resolve=>{m
 
 function payment(kind){
  if(!me){openAuth('login');showToast('Connectez-vous pour continuer votre demande.','error');return}
+ showMessage('Paiements temporairement suspendus','Les achats de crédits et les abonnements Premium sont temporairement suspendus. Vos crédits et abonnements existants restent disponibles. Nous réactiverons les paiements dès que les encaissements réels seront autorisés.','info',false);return;
  const quantity=kind==='credits'?Math.max(1,Number(document.getElementById('quantity').value)||1):1;
  pendingPurchase={kind,quantity};selectedPaymentMethod='';
  const amount=kind==='credits'?quantity*200:1000;

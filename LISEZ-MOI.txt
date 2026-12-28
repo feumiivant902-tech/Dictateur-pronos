@@ -1,15 +1,13 @@
-DICTATEUR PRONOS — correctif ciblé authentification Brevo
+DICTATEUR PRONOS — SUSPENSION TEMPORAIRE DES PAIEMENTS
+
+Ce correctif bloque les nouveaux paiements publics tant que Notch Pay n’a pas activé les paiements réels.
 
 Fichiers inclus :
-- server.js : ordre d'enregistrement de la vérification corrigé, renvoi sécurisé et journaux de diagnostic ciblés.
-- index.html : conservé sans modification.
+- server.js : blocage serveur de /api/payments et neutralisation de l’attribution automatique via les callbacks Notch Pay pendant la suspension.
+- index.html : message clair côté utilisateur au lieu d’ouvrir le formulaire de paiement.
 
-Déploiement : remplacez les deux fichiers correspondants dans le projet, puis redéployez sur Render.
-Variables Render requises : BREVO_API_KEY, BREVO_SENDER_EMAIL, SESSION_SECRET et DATABASE_URL.
+Les comptes, pronostics, crédits déjà acquis, abonnements existants, historique et outils administrateur sont conservés. L’attribution manuelle par l’administrateur reste inchangée. Aucun crédit existant n’est retiré.
 
-Après déploiement, lors d'une inscription, les logs Render doivent afficher une ligne commençant par :
-[INSCRIPTION][VERIFICATION] Requête HTTP reçue : POST /api/register
+DÉPLOIEMENT : remplacer uniquement server.js et index.html dans le projet, puis redéployer sur Render. Ne modifiez pas les variables d’environnement Notch Pay.
 
-Si cette ligne n'apparaît pas, la requête n'atteint pas cette instance Render. Si elle apparaît, les lignes suivantes permettent d'identifier l'étape qui échoue.
-
-Ce correctif n'a pas été testé en conditions réelles avec les identifiants Brevo et la base PostgreSQL de production.
+RÉACTIVATION : ne pas réactiver avant confirmation de l’accès Notch Pay Production et remplacement contrôlé des clés Sandbox par les clés Production. Ce correctif utilise un interrupteur serveur NOTCHPAY_PUBLIC_PAYMENTS_ENABLED = false dans server.js.

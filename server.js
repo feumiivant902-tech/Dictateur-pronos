@@ -3865,7 +3865,11 @@ async function fetchNotchPayPayment(providerReference) {
   if (!response.ok) throw new Error(data.message || data.error || `Notch Pay verification HTTP ${response.status}`);
   return data.payment || data.transaction || data;
 }
+// Suspension temporaire des paiements publics jusqu'à l'activation officielle de la production Notch Pay.
+const NOTCHPAY_PUBLIC_PAYMENTS_ENABLED = false;
+
 async function settleNotchPayPayment(providerReference, source = 'webhook') {
+  if (!NOTCHPAY_PUBLIC_PAYMENTS_ENABLED) return { settled: false, disabled: true };
   if (!providerReference) throw new Error('Référence Notch Pay absente.');
   const providerPayment = await fetchNotchPayPayment(providerReference);
   const providerStatus = String(providerPayment.status || providerPayment.payment_status || '').toLowerCase();
@@ -3903,6 +3907,7 @@ async function settleNotchPayPayment(providerReference, source = 'webhook') {
 }
 
 app.post('/api/payments', user, async (req, res) => {
+  if (!NOTCHPAY_PUBLIC_PAYMENTS_ENABLED) return res.status(503).json({ error: 'Les paiements sont temporairement suspendus. Ils seront réactivés dès que les paiements réels seront disponibles.' });
   let paymentId = null;
   try {
     if (!notchPayConfigured()) return res.status(503).json({ error: 'Configuration Notch Pay incomplète sur Render.' });
@@ -3917,6 +3922,7 @@ app.post('/api/payments', user, async (req, res) => {
     );
     paymentId = Number(inserted.rows[0].id);
     const baseUrl = String(process.env.RENDER_EXTERNAL_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const channel = method === 'Orange Money' ? 'cm.orange' : 'cm.mtn';
     const initResponse = await fetch('https://api.notchpay.co/payments', {
       method: 'POST',
       headers: { Authorization: process.env.NOTCHPAY_PUBLIC_KEY, 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -3924,7 +3930,7 @@ app.post('/api/payments', user, async (req, res) => {
         amount, currency: 'XAF', reference: localReference,
         description: kind === 'credits' ? `DICTATEUR PRONOS - ${q} crédit(s)` : 'DICTATEUR PRONOS - Abonnement Premium 7 jours',
         customer: { email: req.session.user.email, name: req.session.user.name },
-        callback: `${baseUrl}/?payment_return=1&order_ref=${encodeURIComponent(localReference)}`, locked_currency: 'XAF', locked_country: 'CM'
+        callback: `${baseUrl}/?payment_return=1&order_ref=${encodeURIComponent(localReference)}`, locked_currency: 'XAF', locked_country: 'CM', locked_channel: channel
       }),
       signal: AbortSignal.timeout(20000)
     });
@@ -3934,7 +3940,7 @@ app.post('/api/payments', user, async (req, res) => {
     const providerReference = transaction.reference || initData.reference;
     if (!initResponse.ok || !authorizationUrl || !providerReference) {
       await pool.query("UPDATE payments SET status='failed',provider_status=$1 WHERE id=$2", [String(initData.message || initData.error || `HTTP ${initResponse.status}`).slice(0,250), paymentId]);
-      console.error('[Notch Pay] Initialisation refusée :', JSON.stringify({ httpStatus: initResponse.status, message: initData.message || null, error: initData.error || null, code: initData.code || null, details: initData.errors || initData.details || null }));
+      console.error('[Notch Pay] Initialisation refusée :', initData);
       return res.status(502).json({ error: initData.message || initData.error || 'Notch Pay n’a pas pu créer le paiement. Réessayez.' });
     }
     await pool.query('UPDATE payments SET provider_reference=$1,provider_status=$2 WHERE id=$3', [providerReference, String(transaction.status || 'pending'), paymentId]);
