@@ -1,0 +1,35 @@
+DICTATEUR PRONOS — TENNIS ATP/WTA — AJOUT LIVE TENNIS API
+
+FICHIER À REMPLACER
+- server.js uniquement.
+- Conserver index.html et tous les autres fichiers actuels.
+
+VARIABLE RENDER
+Vérifier que la variable suivante existe dans Render > Environment :
+LIVE_TENNIS_API_KEY
+Ne jamais inscrire la clé directement dans server.js ou index.html.
+
+CE QUE FAIT CETTE MISE À JOUR
+1. ESPN reste la source de l'historique des résultats sur 120 jours.
+2. Live Tennis API complète le calendrier ATP/WTA en simple via /fixtures.
+3. Les fixtures sans heure de départ confirmée sont écartées des candidats : aucune heure fictive n'est créée.
+4. La surface des prochains matchs est reprise lorsqu'elle est fournie par la source.
+5. Jusqu'à 20 profils prioritaires (10 ATP + 10 WTA) sont vérifiés par nom auprès du répertoire Live Tennis API. Les vérifications sont conservées 30 jours pour limiter la consommation du quota gratuit.
+6. Un profil explicitement identifié par l'API comme appartenant à l'autre circuit est écarté de l'affichage et des candidats. Une absence de correspondance exacte n'est pas considérée comme une preuve.
+7. Si Live Tennis API est temporairement indisponible, ESPN reste le secours pour le calendrier.
+8. Les statistiques de surface inconnues restent inconnues. Les cotes, statistiques service/retour et blessures ne sont pas inventées.
+9. Aucune publication automatique n'est activée. Football, paiements et montante VIP ne sont pas modifiés.
+
+APRÈS DÉPLOIEMENT
+1. Déployer le server.js mis à jour sur Render.
+2. Ouvrir Administration > Moteur automatique & apprentissage.
+3. Lancer une seule analyse tennis.
+4. Consulter le JSON de l'API d'administration tennis déjà utilisé dans le panneau.
+5. Vérifier diagnostics.liveTennisApi, diagnostics.circuitVerification et les éventuelles erreurs de quota.
+
+LIMITES DU PLAN GRATUIT
+La clé gratuite est limitée à 100 requêtes/jour. Cette intégration utilise deux appels de fixtures par analyse et peut effectuer jusqu'à 20 recherches de joueurs lors du premier passage ou après expiration du cache de 30 jours. Elle ne télécharge pas l'historique complet de l'API : ESPN reste la source historique.
+
+CONTRÔLE LOCAL
+node --check server.js : réussi.
+Aucun test de connexion réel à Live Tennis API n'a été possible depuis le paquet local ; le test réel se fera après déploiement avec la clé Render.

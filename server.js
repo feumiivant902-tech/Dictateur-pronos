@@ -307,6 +307,14 @@ async function initDatabase() {
       PRIMARY KEY(tour,player_name)
     );
     CREATE INDEX IF NOT EXISTS tennis_player_profiles_updated_idx ON tennis_player_profiles(updated_at DESC);
+    CREATE TABLE IF NOT EXISTS tennis_external_player_checks (
+      player_name TEXT PRIMARY KEY,
+      verified_tour TEXT,
+      external_player_id BIGINT,
+      checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      response_status TEXT NOT NULL DEFAULT 'unknown'
+    );
+    CREATE INDEX IF NOT EXISTS tennis_external_player_checks_date_idx ON tennis_external_player_checks(checked_at DESC);
     CREATE TABLE IF NOT EXISTS tennis_engine_runs (
       id BIGSERIAL PRIMARY KEY,
       run_date DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -440,19 +448,10 @@ function tennisCompetitors(match) {
   return { rows: rows.slice(0,2), names };
 }
 function tennisEventSurface(event, match) {
-  const raw = [match?.venue?.surface, event?.venue?.surface, match?.surface, event?.surface,
-    match?.venue?.name, event?.venue?.name, event?.name, event?.shortName,
-    event?.league?.name, event?.season?.name,
-    ...(match?.notes||[]).map(x=>x?.headline), ...(event?.notes||[]).map(x=>x?.headline)]
-    .filter(Boolean).join(' ').toLowerCase();
-  // Priorité à une surface explicitement fournie par ESPN.
-  if (/\b(clay|terre battue)\b/.test(raw)) return 'clay';
-  if (/\b(grass|gazon)\b/.test(raw)) return 'grass';
-  if (/\b(hard|dur)\b/.test(raw)) return 'hard';
-  // Repli limité aux tournois dont la surface est historiquement connue.
-  if (/roland garros|french open|monte.?carlo|mutua madrid|internazionali.*italia|rome masters|barcelona open|hamburg open|bastad|bucharest|estoril|lyon open|geneva open/.test(raw)) return 'clay';
-  if (/wimbledon|queen.?s club|halle open|eastbourne|mallorca championships|bad homburg|stuttgart open/.test(raw)) return 'grass';
-  if (/australian open|us open|indian wells|miami open|canadian open|rogers cup|cincinnati|shanghai masters|paris masters|atp finals|wta finals|doha|dubai|beijing|tokyo|wuhan|hong kong open|brisbane|adelaide|rotterdam|marseille|acapulco|delray beach|washington open|montreal|toronto/.test(raw)) return 'hard';
+  const raw = [match?.venue?.surface, event?.venue?.surface, match?.surface, event?.surface, ...(match?.notes||[]).map(x=>x?.headline), ...(event?.notes||[]).map(x=>x?.headline)].filter(Boolean).join(' ').toLowerCase();
+  if (/clay|terre battue/.test(raw)) return 'clay';
+  if (/grass|gazon/.test(raw)) return 'grass';
+  if (/hard|dur/.test(raw)) return 'hard';
   return 'unknown';
 }
 function parseTennisEvents(payload, tour) {
@@ -499,6 +498,64 @@ function parseTennisEvents(payload, tour) {
     completedWithWinner:parsed.filter(m=>m.completed && !!m.winner).length,
     statusSamples:Object.entries(statusCounts).slice(0,12).map(([status,count])=>({status,count}))
   } };
+}
+const LIVE_TENNIS_API_BASE = 'https://api.livetennisapi.com/api/public/v1';
+function tennisNameKey(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+}
+async function fetchLiveTennisApi(path) {
+  const key = process.env.LIVE_TENNIS_API_KEY;
+  if (!key) throw new Error('LIVE_TENNIS_API_KEY non configurée');
+  const response = await fetch(`${LIVE_TENNIS_API_BASE}${path}`, {
+    headers:{Accept:'application/json','X-API-Key':key,'User-Agent':'DICTATEUR-PRONOS/1.0'},
+    signal:AbortSignal.timeout(18000)
+  });
+  const body = await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(`Live Tennis API HTTP ${response.status}: ${body.error || response.statusText}`);
+  return body;
+}
+async function fetchLiveTennisFixtures(tour) {
+  const body = await fetchLiveTennisApi(`/fixtures?tour=${tour.toLowerCase()}&draw=singles&limit=200`);
+  const rows = Array.isArray(body.data) ? body.data : [];
+  return rows.filter(x => x && String(x.tour||'').toLowerCase()===tour.toLowerCase() &&
+      String(x.status||'scheduled')==='scheduled' && x.player1_name && x.player2_name &&
+      x.start_time).map(x => ({
+        id:String(x.id), tour:tour.toUpperCase(), date:new Date(x.start_time).toISOString(),
+        playerA:x.player1_name, playerB:x.player2_name, surface:tennisEventSurface(x,{}),
+        league:x.tournament || `${tour.toUpperCase()} Tennis`, status:'scheduled', completed:false,
+        source:'Live Tennis API', externalId:x.id
+      })).filter(x=>Number.isFinite(new Date(x.date).getTime()));
+}
+async function verifyTennisPlayerCircuit(profileRows) {
+  if (!process.env.LIVE_TENNIS_API_KEY) return {checked:0,mismatches:[],status:'not_configured'};
+  const selected = [];
+  for (const tour of ['ATP','WTA']) {
+    selected.push(...profileRows.filter(x=>x.tour===tour).sort((a,b)=>b.elo-a.elo).slice(0,10));
+  }
+  let checked=0; const mismatches=[];
+  for (const profile of selected) {
+    const cached = await pool.query(`SELECT verified_tour,response_status FROM tennis_external_player_checks WHERE player_name=$1 AND checked_at>NOW()-INTERVAL '30 days'`,[profile.player_name]);
+    let verifiedTour = cached.rows[0]?.verified_tour || null;
+    let responseStatus = cached.rows[0]?.response_status || null;
+    if (!cached.rowCount) {
+      try {
+        const body = await fetchLiveTennisApi(`/players?search=${encodeURIComponent(profile.player_name)}&limit=10`);
+        const players = Array.isArray(body.data) ? body.data : [];
+        const target = tennisNameKey(profile.player_name);
+        const exact = players.find(x=>tennisNameKey(x.name)===target && ['atp','wta'].includes(String(x.tour||'').toLowerCase()));
+        verifiedTour = exact ? String(exact.tour).toUpperCase() : null;
+        responseStatus = exact ? 'verified' : 'not_exact_or_unclassified';
+        await pool.query(`INSERT INTO tennis_external_player_checks(player_name,verified_tour,external_player_id,checked_at,response_status)
+          VALUES($1,$2,$3,NOW(),$4) ON CONFLICT(player_name) DO UPDATE SET verified_tour=EXCLUDED.verified_tour,external_player_id=EXCLUDED.external_player_id,checked_at=NOW(),response_status=EXCLUDED.response_status`,
+          [profile.player_name,verifiedTour,exact?.id || null,responseStatus]);
+      } catch(e) {
+        responseStatus = `error:${String(e.message||e).slice(0,100)}`;
+      }
+    }
+    if (responseStatus==='verified') checked++;
+    if (verifiedTour && verifiedTour!==profile.tour) mismatches.push({player:profile.player_name,espnTour:profile.tour,verifiedTour});
+  }
+  return {checked,mismatches,status:'completed',sampleSize:selected.length};
 }
 async function fetchTennisScoreboard(tour, dateKey) {
   // Pour ESPN Tennis, une date YYYYMMDD ou un mois YYYYMM est plus fiable
@@ -549,36 +606,26 @@ async function runTennisIntelligenceAnalysis() {
     const todayEnd = new Date(todayStart.getTime()+24*60*60*1000-1);
     const todayKey = tennisCompactDate(todayStart);
     const upcomingSettled = await Promise.allSettled(['atp','wta'].map(t=>fetchTennisScoreboard(t,todayKey)));
-    const upcoming = upcomingSettled.flatMap(x=>x.status==='fulfilled'?x.value.matches:[])
+    const espnUpcoming = upcomingSettled.flatMap(x=>x.status==='fulfilled'?x.value.matches:[])
       .filter(x=>!x.completed && new Date(x.date)>now && doualaDateFor(x.date)===doualaDate());
+    let liveApiFixtures=[], liveApiFixtureErrors=[];
+    if (process.env.LIVE_TENNIS_API_KEY) {
+      const liveFixtureResults = await Promise.allSettled(['atp','wta'].map(t=>fetchLiveTennisFixtures(t)));
+      liveApiFixtures = liveFixtureResults.flatMap(x=>x.status==='fulfilled'?x.value:[]);
+      liveApiFixtureErrors = liveFixtureResults.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean);
+    }
+    // Live Tennis API is the authoritative upcoming singles slate when configured.
+    // ESPN remains the historical source and a fallback only if the external API is unavailable.
+    const chosenUpcoming = liveApiFixtures.length ? liveApiFixtures : espnUpcoming;
+    const upcoming = chosenUpcoming.filter(x=>!x.completed && new Date(x.date)>now && doualaDateFor(x.date)===doualaDate());
     const allHistory = await pool.query(`SELECT tour,match_date,player_a,player_b,winner,surface FROM tennis_match_history
       WHERE match_date >= NOW()-INTERVAL '120 days' ORDER BY match_date ASC`);
     const ratings = new Map(), surfaceRatings = new Map(), records = new Map(), headToHead = new Map();
     const keyOf=(tour,name)=>`${tour}:${String(name).trim().toLowerCase()}`;
-    const playerKey=name=>String(name||'').trim().toLowerCase();
     const ratingOf=(map,k)=>map.has(k)?map.get(k):1500;
     const surfaceKey=(tour,name,surface)=>`${keyOf(tour,name)}:${surface}`;
     const surfaceKnown=s=>['hard','clay','grass'].includes(String(s||'').toLowerCase());
-    // ESPN peut renvoyer des joueurs du circuit opposé dans certains flux.
-    // On détermine le circuit dominant par nombre d'apparitions et on écarte
-    // les joueurs à égalité ainsi que les matchs dont les deux joueurs ne
-    // sont pas confirmés dans le circuit du match.
-    const playerTourCounts=new Map();
-    for (const m of allHistory.rows) for (const name of [m.player_a,m.player_b]) {
-      const pk=playerKey(name), counts=playerTourCounts.get(pk)||{ATP:0,WTA:0};
-      if (m.tour==='ATP'||m.tour==='WTA') counts[m.tour]++;
-      playerTourCounts.set(pk,counts);
-    }
-    const canonicalTour=new Map(); let ambiguousPlayers=0;
-    for (const [name,counts] of playerTourCounts) {
-      if (counts.ATP===counts.WTA) { canonicalTour.set(name,null); ambiguousPlayers++; }
-      else canonicalTour.set(name,counts.ATP>counts.WTA?'ATP':'WTA');
-    }
-    let excludedCrossTourMatches=0;
     for (const m of allHistory.rows) {
-      if (canonicalTour.get(playerKey(m.player_a))!==m.tour || canonicalTour.get(playerKey(m.player_b))!==m.tour) {
-        excludedCrossTourMatches++; continue;
-      }
       const a=keyOf(m.tour,m.player_a), b=keyOf(m.tour,m.player_b), w=keyOf(m.tour,m.winner);
       const aWon=w===a, bWon=w===b;
       const ra=ratingOf(ratings,a), rb=ratingOf(ratings,b), expectedA=1/(1+Math.pow(10,(rb-ra)/400));
@@ -612,18 +659,19 @@ async function runTennisIntelligenceAnalysis() {
       const [tour]=k.split(':');
       const last10=rec.matches.slice(-10).map(x=>x.result);
       const surfaceElo={};
-      for (const surface of ['hard','clay','grass']) {
-        const stat=rec.surfaces[surface];
-        surfaceElo[surface]=stat?.played ? Math.round(ratingOf(surfaceRatings,surfaceKey(tour,rec.name,surface))) : null;
-      }
+      for (const surface of ['hard','clay','grass']) surfaceElo[surface]=Math.round(ratingOf(surfaceRatings,surfaceKey(tour,rec.name,surface)));
       profileRows.push({tour,player_name:rec.name,matches_120:rec.played,wins_120:rec.wins,losses_120:rec.losses,last10,surface_stats:rec.surfaces,elo:Number(ratingOf(ratings,k).toFixed(2)),surface_elo:surfaceElo,last_match:rec.lastMatch?.toISOString()||null,matches_last7:rec.matchesLast7});
     }
-    // Remplacement complet : aucun ancien profil erroné ne doit rester affiché.
-    await pool.query(`WITH cleared AS (DELETE FROM tennis_player_profiles RETURNING 1)
-      INSERT INTO tennis_player_profiles(tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7,updated_at)
-      SELECT x.tour,x.player_name,x.matches_120,x.wins_120,x.losses_120,x.last10,x.surface_stats,x.elo,x.surface_elo,x.last_match,x.matches_last7,NOW()
-      FROM jsonb_to_recordset($1::jsonb) AS x(tour text,player_name text,matches_120 int,wins_120 int,losses_120 int,last10 jsonb,surface_stats jsonb,elo numeric,surface_elo jsonb,last_match timestamptz,matches_last7 int)`,[JSON.stringify(profileRows)]);
-    const candidates = upcoming.map(m=>{
+    const circuitVerification = await verifyTennisPlayerCircuit(profileRows);
+    const mismatchedKeys = new Set(circuitVerification.mismatches.map(x=>`${x.espnTour}:${tennisNameKey(x.player)}`));
+    const verifiedProfileRows = profileRows.filter(x=>!mismatchedKeys.has(`${x.tour}:${tennisNameKey(x.player_name)}`));
+    if(verifiedProfileRows.length) {
+      await pool.query(`INSERT INTO tennis_player_profiles(tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7,updated_at)
+        SELECT x.tour,x.player_name,x.matches_120,x.wins_120,x.losses_120,x.last10,x.surface_stats,x.elo,x.surface_elo,x.last_match,x.matches_last7,NOW()
+        FROM jsonb_to_recordset($1::jsonb) AS x(tour text,player_name text,matches_120 int,wins_120 int,losses_120 int,last10 jsonb,surface_stats jsonb,elo numeric,surface_elo jsonb,last_match timestamptz,matches_last7 int)
+        ON CONFLICT(tour,player_name) DO UPDATE SET matches_120=EXCLUDED.matches_120,wins_120=EXCLUDED.wins_120,losses_120=EXCLUDED.losses_120,last10=EXCLUDED.last10,surface_stats=EXCLUDED.surface_stats,elo=EXCLUDED.elo,surface_elo=EXCLUDED.surface_elo,last_match=EXCLUDED.last_match,matches_last7=EXCLUDED.matches_last7,updated_at=NOW()`,[JSON.stringify(verifiedProfileRows)]);
+    }
+    const candidates = upcoming.filter(m=>!mismatchedKeys.has(`${m.tour}:${tennisNameKey(m.playerA)}`) && !mismatchedKeys.has(`${m.tour}:${tennisNameKey(m.playerB)}`)).map(m=>{
       const a=keyOf(m.tour,m.playerA), b=keyOf(m.tour,m.playerB), ra=ratingOf(ratings,a), rb=ratingOf(ratings,b);
       const recA=records.get(a)||{played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0}, recB=records.get(b)||{played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0};
       const raw=1/(1+Math.pow(10,(rb-ra)/400));
@@ -639,7 +687,7 @@ async function runTennisIntelligenceAnalysis() {
       const aIsFirst=pair.split('|')[0]===a;
       const daysSince=rec=>rec.lastMatch?Math.max(0,Math.floor((now.getTime()-rec.lastMatch.getTime())/86400000)):null;
       const form=rec=>rec.matches.slice(-5).map(x=>x.result).join('');
-      return { fixtureId:`espn-tennis:${m.tour}:${m.id}`,tour:m.tour,league:m.league,playerA:m.playerA,playerB:m.playerB,kickoff:m.date,surface:m.surface,
+      return { fixtureId:`${m.source==='Live Tennis API'?'live-tennis-api':'espn-tennis'}:${m.tour}:${m.id}`,tour:m.tour,league:m.league,playerA:m.playerA,playerB:m.playerB,kickoff:m.date,surface:m.surface,
         market:'Vainqueur du match',pick,modelProbability:Number(probability.toFixed(1)),playerAProbability:Number(probabilityA.toFixed(1)),
         eloA:Math.round(ra),eloB:Math.round(rb),historyA:recA.played,historyB:recB.played,
         formA:form(recA),formB:form(recB),winsA120:recA.wins,lossesA120:recA.losses,winsB120:recB.wins,lossesB120:recB.losses,
@@ -664,10 +712,10 @@ async function runTennisIntelligenceAnalysis() {
         aiReview={configured:true,status:'completed',reviewed:byId.size,note:'Gemini a contrôlé la cohérence sans modifier les probabilités.'};
       } catch(e) { aiReview={configured:true,status:'unavailable',note:`Contrôle Gemini non effectué : ${String(e.message||e).slice(0,180)}`}; }
     }
-    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,playerProfilesBuilt:profileRows.length,playerProfilesByTour:{ATP:profileRows.filter(x=>x.tour==='ATP').length,WTA:profileRows.filter(x=>x.tour==='WTA').length},playerTourDiagnostics:{ambiguousPlayers,excludedCrossTourMatches},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length,unknownMatches:allHistory.rows.filter(x=>!['hard','clay','grass'].includes(String(x.surface||'').toLowerCase())).length},historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
+    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,playerProfilesBuilt:verifiedProfileRows.length,playerProfilesBeforeCircuitCheck:profileRows.length,playerProfilesByTour:{ATP:verifiedProfileRows.filter(x=>x.tour==='ATP').length,WTA:verifiedProfileRows.filter(x=>x.tour==='WTA').length},circuitVerification,liveTennisApi:{configured:!!process.env.LIVE_TENNIS_API_KEY,fixtureCount:liveApiFixtures.length,fixtureErrors:liveApiFixtureErrors,usedAsUpcomingSource:liveApiFixtures.length>0?'Live Tennis API':'ESPN fallback'},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length},historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
       publicationPolicy:'Aucune publication automatique tant que les cotes tennis vérifiées et les statistiques de service/retour ne sont pas disponibles.'};
     await pool.query(`INSERT INTO tennis_engine_runs(source,history_imported,upcoming_count,candidates,diagnostics)
-      VALUES('ESPN', $1,$2,$3::jsonb,$4::jsonb)`,[imported,upcoming.length,JSON.stringify(candidates),JSON.stringify(diagnostics)]);
+      VALUES($5, $1,$2,$3::jsonb,$4::jsonb)`,[imported,upcoming.length,JSON.stringify(candidates),JSON.stringify(diagnostics),process.env.LIVE_TENNIS_API_KEY?'ESPN + Live Tennis API':'ESPN']);
     Object.assign(tennisEngineState,{lastRun:new Date().toISOString(),historyImported:imported,upcoming:upcoming.length,candidates:candidates.length});
     return {ok:true,historyImported:imported,historyAvailable:allHistory.rowCount,upcoming:upcoming.length,candidates,diagnostics};
   } catch(error) {
@@ -3491,9 +3539,9 @@ app.get('/api/admin/tennis-engine', admin, async (req,res) => {
     const [history,latest,profiles]=await Promise.all([
       pool.query(`SELECT tour,COUNT(*)::int AS matches,COUNT(DISTINCT player_a)+COUNT(DISTINCT player_b) AS player_entries,MAX(match_date) AS latest_match FROM tennis_match_history WHERE match_date>=NOW()-INTERVAL '120 days' GROUP BY tour ORDER BY tour`),
       pool.query(`SELECT id,run_date,history_imported,upcoming_count,candidates,diagnostics,created_at FROM tennis_engine_runs ORDER BY id DESC LIMIT 1`),
-      pool.query(`SELECT tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7 FROM (SELECT p.*,ROW_NUMBER() OVER(PARTITION BY tour ORDER BY elo DESC) AS rn FROM tennis_player_profiles p) ranked WHERE rn<=20 ORDER BY tour,elo DESC`)
+      pool.query(`SELECT tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7 FROM (SELECT p.*,ROW_NUMBER() OVER(PARTITION BY p.tour ORDER BY p.elo DESC) AS rn FROM tennis_player_profiles p WHERE NOT EXISTS (SELECT 1 FROM tennis_external_player_checks v WHERE LOWER(v.player_name)=LOWER(p.player_name) AND v.checked_at>NOW()-INTERVAL '30 days' AND v.response_status='verified' AND v.verified_tour IS NOT NULL AND v.verified_tour<>p.tour)) ranked WHERE rn<=20 ORDER BY tour,elo DESC`)
     ]);
-    res.json({state:tennisEngineState,history:history.rows,playerProfiles:profiles.rows,lastRun:latest.rows[0]||null,source:'ESPN public scoreboard',publicationEnabled:false});
+    res.json({state:tennisEngineState,history:history.rows,playerProfiles:profiles.rows,lastRun:latest.rows[0]||null,source:process.env.LIVE_TENNIS_API_KEY?'ESPN history + Live Tennis API fixtures/player verification':'ESPN public scoreboard',publicationEnabled:false});
   } catch(e) { console.error('[Tennis] Statut indisponible:',e.message); res.status(500).json({error:'Impossible de charger le statut du moteur tennis.'}); }
 });
 app.post('/api/admin/tennis-engine/analyze', admin, async (req,res) => {
