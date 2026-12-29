@@ -1,0 +1,43 @@
+DICTATEUR PRONOS — CORRECTIF TENNIS PHASE 2
+
+Ce correctif porte uniquement sur le moteur/profils tennis.
+Il ne modifie pas les fonctions football, paiements, administration générale,
+montantes VIP ni les règles de publication.
+
+FICHIERS À REMPLACER DANS LE PROJET
+1. server.js
+2. index.html
+
+AVANT DE COMMENCER
+- Fais une copie de sauvegarde des deux fichiers actuels.
+- Ne remplace aucun autre fichier.
+
+INSTALLATION
+1. Décompresse cette archive.
+2. Remplace server.js et index.html dans la racine du projet par ceux de l'archive.
+3. Enregistre/commit les changements et déploie sur Render.
+4. Attends que le déploiement soit terminé.
+5. Dans l'administration, ouvre « Moteur automatique & apprentissage ».
+6. Lance UNE seule analyse tennis et attends que l'état affiche « PRÊT ».
+7. Recharge les données du moteur tennis.
+
+CORRECTIONS INCLUSES
+- Filtrage des joueurs ATP/WTA selon leur circuit dominant observé dans l'historique.
+- Les joueurs dont le circuit reste ambigu sont écartés du calcul plutôt que classés arbitrairement.
+- Diagnostic ajouté : joueurs ambigus et matchs écartés pour incohérence de circuit.
+- Détection de surface à partir des champs explicites ESPN et, en repli, des noms de tournois dont la surface est connue.
+- Un Elo par surface sans échantillon est maintenant affiché « — » au lieu d'un faux 1500.
+- Les profils sont remplacés intégralement à chaque analyse pour éviter de conserver d'anciens profils erronés.
+- L'administration affiche les matchs et l'Elo disponibles pour chaque surface.
+
+CONTRÔLES APRÈS DÉPLOIEMENT
+- Le JSON /api/admin/tennis-engine doit contenir playerProfiles ATP et WTA.
+- Dans lastRun.diagnostics, vérifier playerTourDiagnostics et surfaceCoverage.
+- Vérifier qu'un joueur n'apparaît pas simultanément dans ATP et WTA.
+- Les surfaces restent « — » si ESPN ne fournit aucune donnée exploitable pour le tournoi concerné.
+
+IMPORTANT
+- Aucun match à venir n'est attendu pendant une période sans tournoi : upcoming=0 est normal.
+- La publication automatique reste désactivée. Ce correctif ne crée aucun pronostic
+  sans match, cotes vérifiées et données suffisantes.
+- Vérification locale effectuée : node --check server.js réussi.
