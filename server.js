@@ -315,6 +315,13 @@ async function initDatabase() {
       response_status TEXT NOT NULL DEFAULT 'unknown'
     );
     CREATE INDEX IF NOT EXISTS tennis_external_player_checks_date_idx ON tennis_external_player_checks(checked_at DESC);
+    CREATE TABLE IF NOT EXISTS tennis_external_player_check_failures (
+      id BIGSERIAL PRIMARY KEY,
+      player_name TEXT NOT NULL,
+      error_message TEXT NOT NULL DEFAULT 'Erreur inconnue',
+      attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS tennis_external_player_check_failures_date_idx ON tennis_external_player_check_failures(attempted_at DESC);
     CREATE TABLE IF NOT EXISTS tennis_engine_runs (
       id BIGSERIAL PRIMARY KEY,
       run_date DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -540,14 +547,27 @@ async function verifyTennisPlayerCircuit(profileRows) {
   // (les deux appels fixtures et les éventuels autres usages restent possibles).
   const cachedRows = await pool.query(`SELECT player_name,verified_tour,response_status FROM tennis_external_player_checks WHERE checked_at>NOW()-INTERVAL '30 days'`);
   const cache = new Map(cachedRows.rows.map(x=>[tennisNameKey(x.player_name),x]));
-  const dailyUsage = await pool.query(`SELECT COUNT(*)::int AS used FROM tennis_external_player_checks WHERE checked_at>=date_trunc('day',NOW())`);
+  const dailyUsage = await pool.query(`
+    SELECT
+      ((SELECT COUNT(*) FROM tennis_external_player_checks WHERE checked_at>=date_trunc('day',NOW())) +
+       (SELECT COUNT(*) FROM tennis_external_player_check_failures WHERE attempted_at>=date_trunc('day',NOW())))::int AS recorded_used,
+      COALESCE((SELECT (diagnostics->'circuitVerification'->>'dailyUsedBefore')::int +
+                       (diagnostics->'circuitVerification'->>'queried')::int
+                FROM tennis_engine_runs
+                WHERE created_at>=date_trunc('day',NOW())
+                  AND diagnostics->'circuitVerification' ? 'queried'
+                ORDER BY created_at DESC LIMIT 1),0)::int AS last_run_used`);
   const dailyLimit = 85;
-  const remaining = Math.max(0,dailyLimit-Number(dailyUsage.rows[0]?.used||0));
+  // Le dernier diagnostic permet aussi de compter les échecs des anciennes versions,
+  // qui n'étaient pas enregistrés en base et auraient sinon fait dépasser le quota.
+  const usedToday = Math.max(Number(dailyUsage.rows[0]?.recorded_used||0),Number(dailyUsage.rows[0]?.last_run_used||0));
+  const remaining = Math.max(0,dailyLimit-usedToday);
   const pendingCandidates = profileRows
     .filter(p=>!cache.has(tennisNameKey(p.player_name)))
     .sort((a,b)=>(b.matches_120-a.matches_120)||(b.elo-a.elo));
   const pending = pendingCandidates.slice(0,remaining);
   let cursor=0, errors=0;
+  const errorSamples=[];
   async function worker() {
     while (cursor < pending.length) {
       const profile = pending[cursor++];
@@ -563,7 +583,13 @@ async function verifyTennisPlayerCircuit(profileRows) {
         await pool.query(`INSERT INTO tennis_external_player_checks(player_name,verified_tour,external_player_id,checked_at,response_status)
           VALUES($1,$2,$3,NOW(),$4) ON CONFLICT(player_name) DO UPDATE SET verified_tour=EXCLUDED.verified_tour,external_player_id=EXCLUDED.external_player_id,checked_at=NOW(),response_status=EXCLUDED.response_status`,
           [profile.player_name,verifiedTour,exact?.id || null,responseStatus]);
-      } catch(e) { errors++; }
+      } catch(e) {
+        errors++;
+        const message=String(e?.message||e).slice(0,300);
+        errorSamples.push({player:profile.player_name,error:message});
+        await pool.query(`INSERT INTO tennis_external_player_check_failures(player_name,error_message,attempted_at) VALUES($1,$2,NOW())`,[profile.player_name,message]).catch(dbError=>console.error('[Tennis] Impossible d’enregistrer un échec de vérification:',dbError.message));
+        console.warn(`[Tennis] Vérification Live Tennis API échouée pour ${profile.player_name}: ${message}`);
+      }
     }
   }
   await Promise.all(Array.from({length:Math.min(4,pending.length)},()=>worker()));
@@ -576,7 +602,7 @@ async function verifyTennisPlayerCircuit(profileRows) {
       else mismatches.push({player:profile.player_name,espnTour:profile.tour,verifiedTour:row.verified_tour});
     }
   }
-  return {checked,mismatches,status:'completed',sampleSize:profileRows.length,queried:pending.length,deferred:Math.max(0,pendingCandidates.length-pending.length),errors,cacheDays:30,dailyLimit,dailyUsedBefore:Number(dailyUsage.rows[0]?.used||0),verifiedPlayerKeys};
+  return {checked,mismatches,status:'completed',sampleSize:profileRows.length,queried:pending.length,deferred:Math.max(0,pendingCandidates.length-pending.length),errors,errorSamples:errorSamples.slice(0,20),cacheDays:30,dailyLimit,dailyUsedBefore:usedToday,dailyUsedAfter:Math.min(dailyLimit,usedToday+pending.length),verifiedPlayerKeys};
 }
 async function fetchTennisScoreboard(tour, dateKey) {
   // Pour ESPN Tennis, une date YYYYMMDD ou un mois YYYYMM est plus fiable

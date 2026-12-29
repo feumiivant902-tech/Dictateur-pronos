@@ -1,0 +1,27 @@
+DICTATEUR PRONOS — CORRECTIF DIAGNOSTIC DES VÉRIFICATIONS ATP/WTA
+
+Archive : DICTATEUR_PRONOS_TENNIS_DIAGNOSTIC_QUOTA_FIX.zip
+
+CONTENU
+- server.js uniquement.
+
+CE QUE CE CORRECTIF CHANGE
+1. Enregistre dans PostgreSQL les échecs d'appels Live Tennis API avec le nom du joueur et le message d'erreur réel.
+2. Ajoute errorSamples dans diagnostics.circuitVerification (jusqu'à 20 exemples) et des logs Render explicites.
+3. Corrige le calcul du quota quotidien : les échecs d'appels comptent désormais aussi comme des requêtes consommées.
+4. Pour la journée du déploiement, récupère aussi le nombre d'appels du dernier diagnostic afin de compter les échecs effectués par l'ancienne version, qui n'étaient pas enregistrés.
+5. Ne supprime ni ne réécrit l'historique tennis existant.
+6. Ne change pas les règles de publication : aucune publication automatique n'est activée.
+
+IMPORTANT — CE QUE CE CORRECTIF NE FAIT PAS
+Les diagnostics précédents montrent des divergences ATP/WTA entre ESPN et Live Tennis API. Le code attribue actuellement le circuit d'un match à partir de la route ESPN interrogée. Sans les données brutes ESPN correspondantes, il serait imprudent de réattribuer automatiquement des matchs ou de recalculer les Elo : cela risquerait de contaminer davantage les profils. Ce correctif collecte les erreurs précises et protège le quota avant la correction de fond du classement des circuits.
+
+INSTALLATION
+1. Fais une copie de sauvegarde de ton server.js actuel.
+2. Dans le projet Render, remplace uniquement server.js par celui de cette archive.
+3. Ne remplace aucun autre fichier.
+4. Redéploie.
+5. Ne lance pas plusieurs analyses à la suite. Une seule analyse suffit.
+6. Quand state.running=false, récupère le JSON de diagnostic tennis. Envoie surtout diagnostics.circuitVerification (avec errorSamples) et les logs Render commençant par [Tennis].
+
+Le quota gratuit est limité : le correctif plafonne les nouvelles vérifications à 85 appels comptabilisés par jour. Si le quota est déjà atteint, queried peut être égal à 0 ; c'est volontaire.
