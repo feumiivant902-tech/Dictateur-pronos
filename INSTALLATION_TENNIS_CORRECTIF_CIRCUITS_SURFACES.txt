@@ -1,0 +1,20 @@
+DICTATEUR PRONOS — CORRECTIF TENNIS CIRCUITS & SURFACES
+
+Fichier à remplacer dans le projet : server.js uniquement.
+Ne remplace pas index.html et ne modifie aucun fichier du moteur football, des paiements, de l'administration générale ou de la montante.
+
+Améliorations :
+- Vérification Live Tennis API élargie aux 20 meilleurs profils ATP et 20 meilleurs profils WTA.
+- Vérifications exécutées avec concurrence limitée à 4 requêtes pour éviter une longue série strictement séquentielle.
+- Cache de 30 jours conservé pour limiter la consommation du quota API.
+- Profils dont le circuit opposé est confirmé par l'API exclus des profils du circuit erroné.
+- Détection de surface historique élargie aux champs de surface/court/venue et aux libellés de surface courants.
+- Diagnostics indiquent le nombre de lignes historiques sans surface connue. Aucune surface n'est inventée : si ESPN ne fournit pas cette donnée, elle reste unknown et surface_stats peut rester vide.
+
+Après remplacement et déploiement :
+1. Attendre la fin du déploiement Render.
+2. Dans l'administration, lancer UNE seule analyse tennis.
+3. Attendre state.running=false.
+4. Vérifier lastRun.diagnostics.circuitVerification et surfaceCoverage.
+
+Important : cette version ne crée pas de faux matchs et ne réactive pas la publication automatique. Les cotes vérifiées et les statistiques service/retour restent obligatoires avant toute publication.
