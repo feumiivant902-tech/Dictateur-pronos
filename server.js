@@ -465,7 +465,15 @@ function parseTennisEvents(payload, tour) {
       });
     }
   }
-  return { matches: parsed, stats: { tournaments:events.length, groupings:groupingCount, competitions:competitionCount, parsed:parsed.length } };
+  const statusCounts = {};
+  for (const m of parsed) statusCounts[m.status || 'unknown'] = (statusCounts[m.status || 'unknown'] || 0) + 1;
+  return { matches: parsed, stats: {
+    tournaments:events.length, groupings:groupingCount, competitions:competitionCount, parsed:parsed.length,
+    completed:parsed.filter(m=>m.completed).length,
+    winnerIdentified:parsed.filter(m=>!!m.winner).length,
+    completedWithWinner:parsed.filter(m=>m.completed && !!m.winner).length,
+    statusSamples:Object.entries(statusCounts).slice(0,12).map(([status,count])=>({status,count}))
+  } };
 }
 async function fetchTennisScoreboard(tour, dateKey) {
   // Pour ESPN Tennis, une date YYYYMMDD ou un mois YYYYMM est plus fiable
@@ -491,7 +499,18 @@ async function runTennisIntelligenceAnalysis() {
     }
     const historyRequests = await Promise.allSettled(['atp','wta'].flatMap(t=>monthKeys.map(month=>fetchTennisScoreboard(t,month))));
     const historyResults = historyRequests.flatMap(x=>x.status==='fulfilled'?[x.value]:[]);
-    const historyEvents = historyResults.flatMap(x=>x.matches).filter(x=>x.completed && x.winner && x.playerA && x.playerB && x.winner!==x.playerA && x.winner!==x.playerB && new Date(x.date)>=from && new Date(x.date)<=now);
+    const parsedHistoryMatches = historyResults.flatMap(x=>x.matches);
+    const completedWithWinnerBeforeWindow = parsedHistoryMatches.filter(x=>x.completed && x.winner && x.playerA && x.playerB && x.winner!==x.playerA && x.winner!==x.playerB);
+    const historyEvents = completedWithWinnerBeforeWindow.filter(x=>new Date(x.date)>=from && new Date(x.date)<=now);
+    const historyFilterDiagnostics = {
+      parsedMatches:parsedHistoryMatches.length,
+      completedMatches:parsedHistoryMatches.filter(x=>x.completed).length,
+      identifiedWinners:parsedHistoryMatches.filter(x=>!!x.winner).length,
+      completedWithWinner:completedWithWinnerBeforeWindow.length,
+      inside120Days:historyEvents.length,
+      oldestParsedDate:parsedHistoryMatches.length ? parsedHistoryMatches.map(x=>x.date).sort()[0] : null,
+      newestParsedDate:parsedHistoryMatches.length ? parsedHistoryMatches.map(x=>x.date).sort().slice(-1)[0] : null
+    };
     const failedTours = historyRequests.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][Math.floor(i/monthKeys.length)]} ${monthKeys[i%monthKeys.length]}: ${x.reason.message}`:null).filter(Boolean);
     let imported = 0;
     for (const m of historyEvents) {
@@ -551,7 +570,7 @@ async function runTennisIntelligenceAnalysis() {
         aiReview={configured:true,status:'completed',reviewed:byId.size,note:'Gemini a contrôlé la cohérence sans modifier les probabilités.'};
       } catch(e) { aiReview={configured:true,status:'unavailable',note:`Contrôle Gemini non effectué : ${String(e.message||e).slice(0,180)}`}; }
     }
-    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
+    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
       publicationPolicy:'Aucune publication automatique tant que les cotes tennis vérifiées et les statistiques de service/retour ne sont pas disponibles.'};
     await pool.query(`INSERT INTO tennis_engine_runs(source,history_imported,upcoming_count,candidates,diagnostics)
       VALUES('ESPN', $1,$2,$3::jsonb,$4::jsonb)`,[imported,upcoming.length,JSON.stringify(candidates),JSON.stringify(diagnostics)]);
