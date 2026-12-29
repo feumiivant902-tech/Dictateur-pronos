@@ -3402,11 +3402,12 @@ app.get('/api/admin/tennis-engine', admin, async (req,res) => {
   } catch(e) { console.error('[Tennis] Statut indisponible:',e.message); res.status(500).json({error:'Impossible de charger le statut du moteur tennis.'}); }
 });
 app.post('/api/admin/tennis-engine/analyze', admin, async (req,res) => {
-  if(tennisEngineState.running) return res.status(409).json({error:'Une analyse tennis est déjà en cours.'});
-  try {
-    const result=await runTennisIntelligenceAnalysis();
-    res.json(result);
-  } catch(e) { console.error('[Tennis] Analyse impossible:',e.message); res.status(502).json({error:`Analyse tennis impossible : ${String(e.message||e).slice(0,220)}`}); }
+  if(tennisEngineState.running) return res.status(202).json({ok:true,started:false,running:true,message:'Une analyse tennis est déjà en cours.'});
+  // L'analyse récupère plusieurs mois de données ESPN et peut dépasser le délai HTTP
+  // de Render. On la lance en arrière-plan et on répond immédiatement au navigateur.
+  const job = runTennisIntelligenceAnalysis();
+  job.catch(e => console.error('[Tennis] Analyse en arrière-plan impossible:', String(e.message||e)));
+  return res.status(202).json({ok:true,started:true,running:true,message:'Analyse tennis lancée en arrière-plan.'});
 });
 
 app.get('/api/admin/auto-engine', admin, async (req,res) => {
