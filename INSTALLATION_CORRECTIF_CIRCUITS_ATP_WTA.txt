@@ -1,0 +1,23 @@
+DICTATEUR PRONOS — CORRECTIF CIBLÉ DE NORMALISATION ATP/WTA
+
+Contenu:
+- server.js uniquement (modification ciblée du moteur tennis).
+- Aucune suppression, migration destructive ou remise à zéro PostgreSQL.
+- Aucun nouvel appel API n'est déclenché pour normaliser les circuits: le correctif réutilise le cache des joueurs vérifiés.
+- Les matchs avec deux joueurs vérifiés appartenant à des circuits différents sont exclus des calculs de profils/Elo.
+- Lorsqu'au moins un joueur est vérifié, le circuit de ce joueur sert d'ancrage au match.
+- Les matchs sans joueur vérifié conservent leur circuit ESPN d'origine et sont comptabilisés séparément dans les diagnostics.
+- Les profils publiés en base restent limités aux joueurs dont le circuit correspond à une vérification Live Tennis valide.
+- Les surfaces inconnues restent inconnues; aucune surface n'est inventée.
+- La publication reste soumise aux conditions existantes (cotes vérifiées + statistiques service/retour).
+
+Installation:
+1. Télécharger et extraire le ZIP.
+2. Remplacer uniquement server.js dans le projet par celui du ZIP.
+3. Ne modifier aucune variable d'environnement.
+4. Déployer sur Render.
+5. Laisser une seule analyse se terminer, puis récupérer le JSON complet.
+6. Vérifier diagnostics.circuitNormalization et circuitVerification.mismatches.
+
+Important:
+Ce correctif ne peut pas garantir que toutes les lignes historiques seront reclassées: les matchs sans identité vérifiée restent sur le circuit ESPN d'origine. Il ne supprime ni ne modifie les lignes historiques en PostgreSQL; il corrige leur utilisation dans les calculs en mémoire.
