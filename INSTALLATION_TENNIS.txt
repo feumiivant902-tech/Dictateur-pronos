@@ -1,0 +1,29 @@
+DICTATEUR PRONOS — AJOUT TENNIS ATP/WTA (PHASE 1)
+
+Fichiers à remplacer dans le projet Render :
+- server.js
+- index.html
+
+Ce correctif conserve le moteur football et les fonctions existantes. Il ajoute :
+- tables PostgreSQL tennis_match_history et tennis_engine_runs ;
+- collecte des résultats ATP/WTA via le scoreboard public ESPN ;
+- classement Elo interne construit uniquement à partir des scores reçus ;
+- estimation du vainqueur uniquement si chaque joueur possède au moins 8 résultats historiques ;
+- contrôle de cohérence Gemini lorsque GEMINI_API_KEY est configurée ;
+- panneau d'analyse tennis dans Administration > Moteur automatique & apprentissage.
+
+IMPORTANT :
+- Le moteur tennis reste en mode analyse interne.
+- Aucun pronostic tennis n'est publié automatiquement à ce stade.
+- Les cotes tennis vérifiées et les statistiques service/retour ne sont pas encore connectées ; sans elles, le système ne peut pas contrôler correctement la valeur du marché.
+- Aucun nouvel abonnement API ni coût supplémentaire n'est ajouté.
+- Les paiements Notch Pay restent suspendus comme dans la version de référence.
+
+Après remplacement des deux fichiers et redéploiement, ouvrir l'administration, puis « Moteur automatique & apprentissage », et cliquer sur « Analyser les matchs ATP / WTA ».
+
+Tests effectués avant livraison :
+- node --check server.js : OK
+- syntaxe JavaScript inline de index.html : OK
+- archive ZIP vérifiée.
+
+La disponibilité réelle d'ESPN doit être confirmée lors du premier lancement sur Render ; l'environnement de préparation n'avait pas d'accès DNS externe pour tester le fournisseur en direct.
