@@ -500,7 +500,7 @@ async function runTennisIntelligenceAnalysis() {
     const historyRequests = await Promise.allSettled(['atp','wta'].flatMap(t=>monthKeys.map(month=>fetchTennisScoreboard(t,month))));
     const historyResults = historyRequests.flatMap(x=>x.status==='fulfilled'?[x.value]:[]);
     const parsedHistoryMatches = historyResults.flatMap(x=>x.matches);
-    const completedWithWinnerBeforeWindow = parsedHistoryMatches.filter(x=>x.completed && x.winner && x.playerA && x.playerB && x.winner!==x.playerA && x.winner!==x.playerB);
+    const completedWithWinnerBeforeWindow = parsedHistoryMatches.filter(x=>x.completed && x.winner && x.playerA && x.playerB && (x.winner===x.playerA || x.winner===x.playerB));
     const historyEvents = completedWithWinnerBeforeWindow.filter(x=>new Date(x.date)>=from && new Date(x.date)<=now);
     const historyFilterDiagnostics = {
       parsedMatches:parsedHistoryMatches.length,
