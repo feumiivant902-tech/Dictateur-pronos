@@ -1,0 +1,19 @@
+DICTATEUR PRONOS — CORRECTIF D'AFFICHAGE DU MODULE TENNIS
+
+Ce correctif reprend les fichiers de la version TENNIS ENGINE PHASE 1 et isole le panneau tennis dans une rubrique d'administration dédiée.
+
+Modification :
+- Ajout d'une entrée distincte « Moteur Tennis ATP / WTA » dans le menu administrateur.
+- Déplacement du panneau tennis hors du bloc du moteur football.
+- Chargement de l'état tennis à l'ouverture de cette rubrique.
+- Aucun changement des calculs football, paiements, crédits, comptes ou tables PostgreSQL.
+- Aucune publication automatique tennis n'est activée.
+
+Installation prudente :
+1. Sauvegarder les fichiers actuellement déployés.
+2. Remplacer uniquement index.html par celui de cette archive.
+3. Ne pas remplacer server.js : la route tennis répond déjà sur Render.
+4. Déployer et attendre le statut Live.
+5. Vider le cache du navigateur, ouvrir Administration puis choisir « Moteur Tennis ATP / WTA ».
+
+Le serveur n'est pas modifié par ce correctif.
