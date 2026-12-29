@@ -1,0 +1,26 @@
+CORRECTIF TENNIS PHASE 2 — PROFILS ATP / WTA
+
+Ce correctif remplace uniquement :
+- server.js
+- index.html
+
+Installation Render :
+1. Fais une copie de sauvegarde des deux fichiers actuels.
+2. Remplace server.js et index.html par ceux de cette archive.
+3. Ne remplace aucun autre fichier du projet.
+4. Déploie sur Render et attends le statut Live.
+5. Ouvre Administration > Moteur automatique & apprentissage > Tennis Intelligence.
+6. Clique une fois sur « Analyser les matchs ATP / WTA ».
+7. Attends la fin de l'analyse puis clique sur « Actualiser ».
+
+Correction apportée :
+- Recalcul autonome des profils depuis tennis_match_history, sans dépendre des matchs à venir.
+- Recalcul immédiat après import de l'historique.
+- Réparation automatique à la lecture de l'API si la table des profils est vide alors que l'historique existe.
+- Journal Render explicite : [Tennis][Profils] avec nombre d'historiques, profils ATP/WTA et lignes ignorées.
+- Diagnostics de l'analyse enrichis avec storedProfileBuild.
+
+Le calcul utilise uniquement les résultats enregistrés sur 120 jours. Il ne fabrique ni matchs à venir, ni cotes, ni statistiques de service/retour. La publication tennis reste désactivée.
+Aucun changement intentionnel au moteur football, aux paiements, à l'administration générale ou aux montantes VIP.
+
+Vérifications locales : node --check server.js et vérification syntaxique des scripts JavaScript intégrés à index.html.
