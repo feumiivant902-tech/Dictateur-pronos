@@ -1,0 +1,32 @@
+DICTATEUR PRONOS — MOTEUR TENNIS ATP/WTA — PHASE 2
+
+Cette mise à jour s'appuie sur le ZIP TENNIS_ASYNC_ANALYSIS_FIX déjà déployé.
+Remplacer uniquement :
+- server.js
+- index.html
+
+Ce que la phase 2 ajoute, sans nouvel abonnement API :
+- profils de joueurs calculés à partir des résultats ESPN importés sur 120 jours ;
+- forme récente (5 et 10 derniers résultats) ;
+- bilan victoires/défaites ;
+- Elo général et Elo séparé par surface (dur, terre battue, gazon), uniquement si la surface est connue ;
+- confrontations directes entre les joueurs sur la fenêtre historique disponible ;
+- charge récente (matchs sur 7 jours) et jours depuis le dernier match ;
+- stockage PostgreSQL des profils dans tennis_player_profiles ;
+- affichage des 20 profils Elo les plus élevés par circuit ATP et WTA dans le panneau administrateur ;
+- enrichissement des dossiers des prochains matchs avec ces informations.
+
+LIMITES IMPORTANTES :
+- La fenêtre statistique est de 120 jours ; elle ne constitue pas un historique complet de carrière.
+- ESPN ne fournit pas de manière fiable dans ce flux les classements officiels ATP/WTA, les statistiques détaillées service/retour, les blessures ni les cotes vérifiées. Ces champs ne sont pas inventés et sont explicitement signalés comme indisponibles.
+- Les estimations restent internes. Aucune publication automatique n'est activée.
+- En période sans matchs à venir, les profils historiques restent visibles ; aucun candidat ne sera artificiellement créé.
+- Aucun changement n'est apporté au moteur football, aux paiements, à la montante ou aux règles de publication.
+
+Après remplacement et déploiement :
+1. Ouvrir Administration > Moteur automatique & apprentissage.
+2. Cliquer une seule fois sur « Analyser les matchs ATP / WTA ».
+3. Attendre que l'état passe à PRÊT.
+4. Vérifier les profils ATP/WTA et les compteurs de profils dans le JSON de /api/admin/tennis-engine.
+
+Contrôles locaux effectués : node --check server.js et vérification syntaxique des scripts JavaScript de index.html.

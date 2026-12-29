@@ -291,6 +291,22 @@ async function initDatabase() {
       imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS tennis_history_date_idx ON tennis_match_history(tour,match_date DESC);
+    CREATE TABLE IF NOT EXISTS tennis_player_profiles (
+      tour TEXT NOT NULL CHECK (tour IN ('ATP','WTA')),
+      player_name TEXT NOT NULL,
+      matches_120 INTEGER NOT NULL DEFAULT 0,
+      wins_120 INTEGER NOT NULL DEFAULT 0,
+      losses_120 INTEGER NOT NULL DEFAULT 0,
+      last10 JSONB NOT NULL DEFAULT '[]'::jsonb,
+      surface_stats JSONB NOT NULL DEFAULT '{}'::jsonb,
+      elo NUMERIC(8,2) NOT NULL DEFAULT 1500,
+      surface_elo JSONB NOT NULL DEFAULT '{}'::jsonb,
+      last_match TIMESTAMPTZ,
+      matches_last7 INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(tour,player_name)
+    );
+    CREATE INDEX IF NOT EXISTS tennis_player_profiles_updated_idx ON tennis_player_profiles(updated_at DESC);
     CREATE TABLE IF NOT EXISTS tennis_engine_runs (
       id BIGSERIAL PRIMARY KEY,
       run_date DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -528,34 +544,81 @@ async function runTennisIntelligenceAnalysis() {
       .filter(x=>!x.completed && new Date(x.date)>now && doualaDateFor(x.date)===doualaDate());
     const allHistory = await pool.query(`SELECT tour,match_date,player_a,player_b,winner,surface FROM tennis_match_history
       WHERE match_date >= NOW()-INTERVAL '120 days' ORDER BY match_date ASC`);
-    const ratings = new Map(), records = new Map();
+    const ratings = new Map(), surfaceRatings = new Map(), records = new Map(), headToHead = new Map();
     const keyOf=(tour,name)=>`${tour}:${String(name).trim().toLowerCase()}`;
-    const ratingOf=k=>ratings.has(k)?ratings.get(k):1500;
+    const ratingOf=(map,k)=>map.has(k)?map.get(k):1500;
+    const surfaceKey=(tour,name,surface)=>`${keyOf(tour,name)}:${surface}`;
+    const surfaceKnown=s=>['hard','clay','grass'].includes(String(s||'').toLowerCase());
     for (const m of allHistory.rows) {
       const a=keyOf(m.tour,m.player_a), b=keyOf(m.tour,m.player_b), w=keyOf(m.tour,m.winner);
-      const ra=ratingOf(a), rb=ratingOf(b), expectedA=1/(1+Math.pow(10,(rb-ra)/400));
-      const scoreA=w===a?1:0, delta=32*(scoreA-expectedA);
+      const aWon=w===a, bWon=w===b;
+      const ra=ratingOf(ratings,a), rb=ratingOf(ratings,b), expectedA=1/(1+Math.pow(10,(rb-ra)/400));
+      const scoreA=aWon?1:0, delta=32*(scoreA-expectedA);
       ratings.set(a,ra+delta); ratings.set(b,rb-delta);
-      for (const [k,opponent] of [[a,b],[b,a]]) {
-        const rec=records.get(k)||{played:0,wins:0,lastMatch:null};
-        rec.played++; if(k===w) rec.wins++; rec.lastMatch=m.match_date; records.set(k,rec);
+      const surface=String(m.surface||'unknown').toLowerCase();
+      if (surfaceKnown(surface)) {
+        const sa=surfaceKey(m.tour,m.player_a,surface), sb=surfaceKey(m.tour,m.player_b,surface);
+        const sra=ratingOf(surfaceRatings,sa), srb=ratingOf(surfaceRatings,sb);
+        const sexpectedA=1/(1+Math.pow(10,(srb-sra)/400));
+        const sdelta=24*((aWon?1:0)-sexpectedA);
+        surfaceRatings.set(sa,sra+sdelta); surfaceRatings.set(sb,srb-sdelta);
       }
+      const date=new Date(m.match_date);
+      for (const [k,opponent,won,displayName] of [[a,m.player_b,aWon,m.player_a],[b,m.player_a,bWon,m.player_b]]) {
+        const rec=records.get(k)||{tour:m.tour,name:displayName,played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0};
+        rec.played++; if(won) rec.wins++; else rec.losses++;
+        rec.lastMatch=date;
+        rec.matches.push({date:date.toISOString(),result:won?'W':'L',opponent,surface});
+        if(surfaceKnown(surface)) { const st=rec.surfaces[surface]||{played:0,wins:0,losses:0}; st.played++; if(won)st.wins++;else st.losses++; rec.surfaces[surface]=st; }
+        if (date.getTime()>=now.getTime()-7*24*60*60*1000) rec.matchesLast7++;
+        records.set(k,rec);
+      }
+      const pair=[a,b].sort().join('|');
+      const h2h=headToHead.get(pair)||{matches:0,aWins:0,bWins:0};
+      h2h.matches++; const firstIsA=pair.split('|')[0]===a; if(aWon) { if(firstIsA)h2h.aWins++;else h2h.bWins++; } else if(bWon) { if(firstIsA)h2h.bWins++;else h2h.aWins++; }
+      headToHead.set(pair,h2h);
+    }
+    const profileRows=[];
+    for (const [k,rec] of records) {
+      const [tour]=k.split(':');
+      const last10=rec.matches.slice(-10).map(x=>x.result);
+      const surfaceElo={};
+      for (const surface of ['hard','clay','grass']) surfaceElo[surface]=Math.round(ratingOf(surfaceRatings,surfaceKey(tour,rec.name,surface)));
+      profileRows.push({tour,player_name:rec.name,matches_120:rec.played,wins_120:rec.wins,losses_120:rec.losses,last10,surface_stats:rec.surfaces,elo:Number(ratingOf(ratings,k).toFixed(2)),surface_elo:surfaceElo,last_match:rec.lastMatch?.toISOString()||null,matches_last7:rec.matchesLast7});
+    }
+    if(profileRows.length) {
+      await pool.query(`INSERT INTO tennis_player_profiles(tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7,updated_at)
+        SELECT x.tour,x.player_name,x.matches_120,x.wins_120,x.losses_120,x.last10,x.surface_stats,x.elo,x.surface_elo,x.last_match,x.matches_last7,NOW()
+        FROM jsonb_to_recordset($1::jsonb) AS x(tour text,player_name text,matches_120 int,wins_120 int,losses_120 int,last10 jsonb,surface_stats jsonb,elo numeric,surface_elo jsonb,last_match timestamptz,matches_last7 int)
+        ON CONFLICT(tour,player_name) DO UPDATE SET matches_120=EXCLUDED.matches_120,wins_120=EXCLUDED.wins_120,losses_120=EXCLUDED.losses_120,last10=EXCLUDED.last10,surface_stats=EXCLUDED.surface_stats,elo=EXCLUDED.elo,surface_elo=EXCLUDED.surface_elo,last_match=EXCLUDED.last_match,matches_last7=EXCLUDED.matches_last7,updated_at=NOW()`,[JSON.stringify(profileRows)]);
     }
     const candidates = upcoming.map(m=>{
-      const a=keyOf(m.tour,m.playerA), b=keyOf(m.tour,m.playerB), ra=ratingOf(a), rb=ratingOf(b);
-      const recA=records.get(a)||{played:0,wins:0,lastMatch:null}, recB=records.get(b)||{played:0,wins:0,lastMatch:null};
+      const a=keyOf(m.tour,m.playerA), b=keyOf(m.tour,m.playerB), ra=ratingOf(ratings,a), rb=ratingOf(ratings,b);
+      const recA=records.get(a)||{played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0}, recB=records.get(b)||{played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0};
       const raw=1/(1+Math.pow(10,(rb-ra)/400));
       const reliability=Math.min(1,Math.min(recA.played,recB.played)/12);
       const probabilityA=50+(raw*100-50)*reliability;
       const enough=recA.played>=8 && recB.played>=8;
       const probability=Math.max(50,Math.min(90,Math.max(probabilityA,100-probabilityA)));
       const pick=probabilityA>=50?m.playerA:m.playerB;
+      const surface=String(m.surface||'unknown').toLowerCase();
+      const surfaceA=surfaceKnown(surface)?ratingOf(surfaceRatings,surfaceKey(m.tour,m.playerA,surface)):null;
+      const surfaceB=surfaceKnown(surface)?ratingOf(surfaceRatings,surfaceKey(m.tour,m.playerB,surface)):null;
+      const pair=[a,b].sort().join('|'), h2h=headToHead.get(pair)||{matches:0,aWins:0,bWins:0};
+      const aIsFirst=pair.split('|')[0]===a;
+      const daysSince=rec=>rec.lastMatch?Math.max(0,Math.floor((now.getTime()-rec.lastMatch.getTime())/86400000)):null;
+      const form=rec=>rec.matches.slice(-5).map(x=>x.result).join('');
       return { fixtureId:`espn-tennis:${m.tour}:${m.id}`,tour:m.tour,league:m.league,playerA:m.playerA,playerB:m.playerB,kickoff:m.date,surface:m.surface,
         market:'Vainqueur du match',pick,modelProbability:Number(probability.toFixed(1)),playerAProbability:Number(probabilityA.toFixed(1)),
         eloA:Math.round(ra),eloB:Math.round(rb),historyA:recA.played,historyB:recB.played,
+        formA:form(recA),formB:form(recB),winsA120:recA.wins,lossesA120:recA.losses,winsB120:recB.wins,lossesB120:recB.losses,
+        surfaceEloA:surfaceA===null?null:Math.round(surfaceA),surfaceEloB:surfaceB===null?null:Math.round(surfaceB),surfaceMatchesA:surfaceKnown(surface)?(recA.surfaces[surface]?.played||0):0,surfaceMatchesB:surfaceKnown(surface)?(recB.surfaces[surface]?.played||0):0,
+        h2h120:{matches:h2h.matches,playerAWins:aIsFirst?h2h.aWins:h2h.bWins,playerBWins:aIsFirst?h2h.bWins:h2h.aWins},
+        matchesLast7A:recA.matchesLast7,matchesLast7B:recB.matchesLast7,restDaysA:daysSince(recA),restDaysB:daysSince(recB),
+        rankingStatus:'non disponible via le flux ESPN utilisé',serveReturnStatus:'non disponible via le flux ESPN utilisé',
         dataQuality:enough?'minimum historique atteint':'historique insuffisant (8 matchs/joueur requis)',
         status:enough?'analysis_only':'insufficient_data',publicationEligible:false,
-        reason: enough ? 'Cotes tennis vérifiées non connectées : analyse conservée en interne, aucune publication automatique.' : 'Échantillon historique insuffisant pour une estimation exploitable.' };
+        reason: enough ? 'Analyse interne basée sur Elo, forme récente et surface lorsque disponible. Cotes et statistiques service/retour non connectées : aucune publication automatique.' : 'Échantillon historique insuffisant pour une estimation exploitable.' };
     });
     let aiReview = { configured:!!process.env.GEMINI_API_KEY, status:'not_run', note:'Gemini sera appelé au stade de validation après connexion d’une source de cotes tennis vérifiée.' };
     // Gemini vérifie seulement la cohérence des dossiers documentés ; il ne modifie aucun chiffre.
@@ -570,7 +633,7 @@ async function runTennisIntelligenceAnalysis() {
         aiReview={configured:true,status:'completed',reviewed:byId.size,note:'Gemini a contrôlé la cohérence sans modifier les probabilités.'};
       } catch(e) { aiReview={configured:true,status:'unavailable',note:`Contrôle Gemini non effectué : ${String(e.message||e).slice(0,180)}`}; }
     }
-    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
+    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,playerProfilesBuilt:profileRows.length,playerProfilesByTour:{ATP:profileRows.filter(x=>x.tour==='ATP').length,WTA:profileRows.filter(x=>x.tour==='WTA').length},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length},historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
       publicationPolicy:'Aucune publication automatique tant que les cotes tennis vérifiées et les statistiques de service/retour ne sont pas disponibles.'};
     await pool.query(`INSERT INTO tennis_engine_runs(source,history_imported,upcoming_count,candidates,diagnostics)
       VALUES('ESPN', $1,$2,$3::jsonb,$4::jsonb)`,[imported,upcoming.length,JSON.stringify(candidates),JSON.stringify(diagnostics)]);
@@ -3394,11 +3457,12 @@ app.post('/api/admin/openfootball/sync', admin, async (req,res) => {
 
 app.get('/api/admin/tennis-engine', admin, async (req,res) => {
   try {
-    const [history,latest]=await Promise.all([
+    const [history,latest,profiles]=await Promise.all([
       pool.query(`SELECT tour,COUNT(*)::int AS matches,COUNT(DISTINCT player_a)+COUNT(DISTINCT player_b) AS player_entries,MAX(match_date) AS latest_match FROM tennis_match_history WHERE match_date>=NOW()-INTERVAL '120 days' GROUP BY tour ORDER BY tour`),
-      pool.query(`SELECT id,run_date,history_imported,upcoming_count,candidates,diagnostics,created_at FROM tennis_engine_runs ORDER BY id DESC LIMIT 1`)
+      pool.query(`SELECT id,run_date,history_imported,upcoming_count,candidates,diagnostics,created_at FROM tennis_engine_runs ORDER BY id DESC LIMIT 1`),
+      pool.query(`SELECT tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7 FROM (SELECT p.*,ROW_NUMBER() OVER(PARTITION BY tour ORDER BY elo DESC) AS rn FROM tennis_player_profiles p) ranked WHERE rn<=20 ORDER BY tour,elo DESC`)
     ]);
-    res.json({state:tennisEngineState,history:history.rows,lastRun:latest.rows[0]||null,source:'ESPN public scoreboard',publicationEnabled:false});
+    res.json({state:tennisEngineState,history:history.rows,playerProfiles:profiles.rows,lastRun:latest.rows[0]||null,source:'ESPN public scoreboard',publicationEnabled:false});
   } catch(e) { console.error('[Tennis] Statut indisponible:',e.message); res.status(500).json({error:'Impossible de charger le statut du moteur tennis.'}); }
 });
 app.post('/api/admin/tennis-engine/analyze', admin, async (req,res) => {
