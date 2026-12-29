@@ -1,0 +1,32 @@
+DICTATEUR PRONOS — VÉRIFICATION ATP/WTA PROGRESSIVE
+
+Fichier à remplacer dans le projet : server.js uniquement.
+Ne remplace pas index.html et ne modifie aucun fichier du moteur football, des paiements, de l'administration générale ou de la montante VIP.
+
+Ce correctif :
+- vérifie progressivement tous les joueurs présents dans les profils, au lieu de limiter le contrôle aux 20 premiers de chaque circuit ;
+- limite les vérifications à 85 appels Live Tennis API par jour, avec 4 requêtes simultanées maximum, pour préserver le quota gratuit ;
+- conserve le cache de vérification pendant 30 jours ;
+- n'affiche un profil que si Live Tennis API confirme exactement son nom et son circuit ATP/WTA ;
+- empêche la création d'un candidat tennis si les deux joueurs n'ont pas chacun un circuit vérifié ;
+- conserve l'historique brut déjà importé dans PostgreSQL ;
+- expose dans les diagnostics le nombre de profils vérifiés, les erreurs, les profils en attente et les joueurs dont le circuit contredit ESPN.
+
+Important : les profils non encore vérifiés seront temporairement masqués, puis apparaîtront progressivement au fil des analyses et des quotas journaliers. Les anciennes lignes de profils non vérifiés restent en base mais ne sont plus affichées. L'historique brut n'est pas supprimé.
+
+Installation :
+1. Télécharger l'archive.
+2. Remplacer uniquement server.js dans le projet.
+3. Redéployer sur Render.
+4. Après le déploiement, lancer une seule analyse tennis depuis l'administration.
+5. Attendre state.running=false puis consulter lastRun.diagnostics.circuitVerification.
+
+Lire notamment :
+- sampleSize : nombre de profils à vérifier ;
+- checked : profils dont le circuit a été confirmé ;
+- queried : appels effectués pendant cette analyse ;
+- deferred : profils encore en attente ;
+- mismatches : joueurs dont le circuit ESPN ne correspond pas à Live Tennis API ;
+- errors : vérifications qui ont échoué.
+
+Les surfaces restent séparées : aucune surface n'est inventée. Elles nécessitent une source historique qui fournisse explicitement cette information. La publication automatique reste désactivée tant que les cotes vérifiées et les statistiques nécessaires ne sont pas disponibles.
