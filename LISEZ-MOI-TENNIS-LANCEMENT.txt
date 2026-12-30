@@ -1,0 +1,21 @@
+DICTATEUR PRONOS - LANCEMENT DE LA RUBRIQUE TENNIS
+
+Contenu :
+- index.html : ajout de l'entrée Tennis ATP/WTA et de la rubrique publique.
+- server.js : ajout de GET /api/tennis, endpoint public en lecture seule.
+
+Sécurité et limites :
+- Aucune donnée de pronostic interne, probabilité ou sélection n'est exposée publiquement.
+- Les rencontres ne sont affichées que si elles figurent dans les candidats du dernier run et que leur date est future.
+- La publication automatique Tennis reste désactivée. Le moteur actuel n'a pas encore les cotes vérifiées et les statistiques individuelles nécessaires.
+- Aucune modification du moteur football, des paiements, des comptes, de l'administration générale ou du schéma PostgreSQL.
+- Les tables et historiques PostgreSQL existants sont conservés.
+
+Déploiement :
+1. Faire une sauvegarde de la version actuellement en production.
+2. Remplacer index.html et server.js par ceux de cette archive.
+3. Ne supprimer aucune variable d'environnement existante.
+4. Déployer sur Render.
+5. Vérifier GET /api/tennis puis ouvrir la rubrique « Tennis ATP / WTA ».
+
+Contrôles locaux effectués : node --check server.js et vérification syntaxique du JavaScript intégré à index.html.

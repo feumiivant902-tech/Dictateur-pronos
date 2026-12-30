@@ -3692,6 +3692,21 @@ app.post('/api/admin/openfootball/sync', admin, async (req,res) => {
   }
 });
 
+app.get('/api/tennis', async (req,res) => {
+  try {
+    const latest = await pool.query(`SELECT candidates,created_at FROM tennis_engine_runs ORDER BY id DESC LIMIT 1`);
+    const counts = await pool.query(`SELECT COUNT(*)::int AS total FROM tennis_match_history`);
+    const row = latest.rows[0] || {};
+    const raw = Array.isArray(row.candidates) ? row.candidates : [];
+    // Endpoint public strictement informatif : aucune probabilité, sélection ou donnée interne n'est exposée.
+    const matches = raw.filter(x => x && x.kickoff && new Date(x.kickoff).getTime() > Date.now())
+      .map(x => ({tour: x.tour === 'WTA' ? 'WTA' : 'ATP', league: String(x.league || '').slice(0,100), playerA: String(x.playerA || '').slice(0,100), playerB: String(x.playerB || '').slice(0,100), kickoff: x.kickoff, surface: ['hard','clay','grass'].includes(String(x.surface||'').toLowerCase()) ? String(x.surface).toLowerCase() : 'non confirmée'}))
+      .filter(x => x.playerA && x.playerB).slice(0,30);
+    res.set('Cache-Control','public, max-age=60');
+    res.json({ok:true,state:{running:tennisEngineState.running,lastRun:row.created_at || tennisEngineState.lastRun},historyRows:Number(counts.rows[0]?.total||0),byTour:{ATP:matches.filter(x=>x.tour==='ATP').length,WTA:matches.filter(x=>x.tour==='WTA').length},matches,publicationEnabled:false,message:'Rubrique Tennis ouverte ; publication automatique protégée en attente de données vérifiées.'});
+  } catch(e) { console.error('[Tennis] Endpoint public indisponible:',e.message); res.status(500).json({error:'Rubrique Tennis temporairement indisponible.'}); }
+});
+
 app.get('/api/admin/tennis-engine', admin, async (req,res) => {
   try {
     const [history,latest,profiles]=await Promise.all([
