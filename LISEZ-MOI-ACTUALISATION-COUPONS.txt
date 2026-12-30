@@ -1,0 +1,26 @@
+DICTATEUR PRONOS — COUPONS ET SCORES FOOTBALL EN DIRECT
+
+Fichiers inclus :
+- server.js
+- index.html
+
+Règlement automatique (tous les coupons concernés) :
+1. Vérification automatique toutes les 5 minutes.
+2. Tickets de pronostics automatiques et coupons combinés manuels.
+3. Un ticket ne passe VALIDÉ/PERDU qu'après réception d'un score final exploitable et évaluation du marché.
+4. Pour un combiné, une sélection perdante suffit à le déclarer PERDU ; VALIDÉ exige que toutes les sélections soient confirmées gagnantes.
+5. Bouton d'actualisation immédiate dans l'administration (déjà présent dans cette version).
+
+Scores football du jour :
+1. Ajout de /api/live-football-scores, basé sur le tableau de scores ESPN du jour (date locale Africa/Douala).
+2. L'API renvoie les scores, le statut (à venir/en direct/terminé), l'horloge et l'heure d'actualisation lorsqu'ils sont disponibles.
+3. Les tickets publiés du jour affichent le score correspondant lorsque la correspondance domicile/extérieur/date est unique et suffisamment fiable.
+4. Les cartes de pronostics se rafraîchissent automatiquement toutes les 60 secondes lorsque la page est visible.
+5. Les scores en direct sont informatifs ; ils ne déclenchent jamais le règlement. Seul le score final vérifié par les sources de règlement peut valider ou faire perdre un ticket.
+
+Précautions :
+- Si le score est introuvable ou la correspondance des équipes est ambiguë, aucun score n'est affiché.
+- Un score live ou un match non terminé ne fait pas passer le ticket en VALIDÉ/PERDU.
+- Aucune modification des paiements, crédits, utilisateurs, historique PostgreSQL ou moteur tennis.
+- Source de scores live utilisée ici : ESPN. Si ESPN ne fournit pas le match, la carte reste sans score live ; aucun score n'est inventé.
+- Déploiement non effectué : remplacer server.js et index.html puis déployer sur Render.

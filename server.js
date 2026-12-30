@@ -3004,7 +3004,7 @@ async function settleAutomaticTickets() {
   autoSettlementRunning = true;
   let checked=0,settled=0;
   try {
-    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE result_status='pending' AND kickoff IS NOT NULL AND kickoff <= NOW()-INTERVAL '150 minutes' ORDER BY kickoff ASC LIMIT 100`);
+    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE result_status='pending' AND kickoff IS NOT NULL AND kickoff <= NOW()-INTERVAL '90 minutes' ORDER BY kickoff ASC LIMIT 150`);
     for (const ticket of pending.rows) {
       checked++;
       const score=await getFixtureResultFromSources(ticket);
@@ -4360,6 +4360,65 @@ app.get('/api/admin/diagnostics/publications', admin, async (req,res) => {
   }
 });
 
+// Scores football du jour (heure de Douala), actualisés indépendamment du règlement.
+// Les scores en cours sont informatifs : seul un score final vérifié peut régler un coupon.
+let liveFootballScoresCache = { expires: 0, date: '', matches: [] };
+async function getLiveFootballScoresToday() {
+  const today = doualaDate();
+  if (liveFootballScoresCache.date === today && liveFootballScoresCache.expires > Date.now()) return liveFootballScoresCache.matches;
+  const compactDate = today.replace(/-/g, '');
+  const response = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=${compactDate}`, {
+    headers: { Accept: 'application/json', 'User-Agent': 'DICTATEUR-PRONOS/1.2' },
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error(`ESPN live football HTTP ${response.status}`);
+  const payload = await response.json();
+  const matches = (payload.events || []).map(event => {
+    const comp = event.competitions?.[0];
+    const teams = comp?.competitors || [];
+    const home = teams.find(x => x.homeAway === 'home') || teams[0];
+    const away = teams.find(x => x.homeAway === 'away') || teams[1];
+    if (!home?.team || !away?.team || !event.date) return null;
+    const localDate = settlementLocalDate(event.date);
+    if (localDate !== today) return null;
+    const statusType = comp?.status?.type || event.status?.type || {};
+    const state = String(statusType.state || '').toLowerCase();
+    const completed = !!statusType.completed || state === 'post';
+    const live = state === 'in' || state === 'live' || state === 'halftime' || state === 'postponed';
+    return {
+      id: String(event.id || ''), home: home.team.displayName || home.team.name,
+      away: away.team.displayName || away.team.name,
+      kickoff: event.date, league: event.league?.name || payload.leagues?.[0]?.name || 'Football',
+      homeScore: home.score == null || home.score === '' ? null : Number(home.score),
+      awayScore: away.score == null || away.score === '' ? null : Number(away.score),
+      state: completed ? 'finished' : live ? 'live' : 'scheduled',
+      status: statusType.shortDetail || statusType.detail || statusType.name || 'À venir',
+      clock: comp?.status?.displayClock || null,
+      period: comp?.status?.period || null
+    };
+  }).filter(Boolean);
+  liveFootballScoresCache = { date: today, expires: Date.now() + 60 * 1000, matches };
+  return matches;
+}
+function findLiveScoreForTicket(ticket, matches) {
+  if (!ticket?.home || !ticket?.away || !ticket?.kickoff) return null;
+  const date = settlementLocalDate(ticket.kickoff);
+  const candidates = matches.filter(m => settlementLocalDate(m.kickoff) === date &&
+    settlementNameScore(ticket.home, m.home) >= 0.8 && settlementNameScore(ticket.away, m.away) >= 0.8);
+  if (candidates.length !== 1) return null;
+  const m = candidates[0];
+  return { homeScore:m.homeScore, awayScore:m.awayScore, state:m.state, status:m.status, clock:m.clock, period:m.period, updatedAt:new Date().toISOString() };
+}
+app.get('/api/live-football-scores', async (req, res) => {
+  try {
+    const matches = await getLiveFootballScoresToday();
+    res.json({ date:doualaDate(), matches, updatedAt:new Date().toISOString(), refreshAfterSeconds:60, source:'ESPN' });
+  } catch (error) {
+    console.error('[Scores football live]', error.message);
+    res.status(502).json({ error:'Scores en direct momentanément indisponibles.', matches:[], source:'ESPN' });
+  }
+});
+
 app.get('/api/tickets', async (req, res) => {
   try {
     const u = req.session.user;
@@ -4391,7 +4450,9 @@ app.get('/api/tickets', async (req, res) => {
         )
         AND (NOT t.is_montante OR $1::boolean OR EXISTS(SELECT 1 FROM users mu WHERE mu.id=$2 AND mu.premium_until>NOW()))
       ORDER BY t.id DESC`, [isAdmin, uid, today]);
-    res.json({ tickets: result.rows.map(t => ({ ...t, id: Number(t.id), prediction: t.unlocked ? t.prediction : null, analysis: t.unlocked ? t.analysis : null })) });
+    let liveScores = [];
+    try { liveScores = await getLiveFootballScoresToday(); } catch (scoreError) { console.warn('[Scores coupons] Source live indisponible :', scoreError.message); }
+    res.json({ tickets: result.rows.map(t => ({ ...t, id: Number(t.id), prediction: t.unlocked ? t.prediction : null, analysis: t.unlocked ? t.analysis : null, liveScore: findLiveScoreForTicket(t, liveScores) })) });
   } catch (error) { console.error(error); res.status(500).json({ error: 'Impossible de charger les pronostics.' }); }
 });
 
@@ -4669,6 +4730,24 @@ app.post('/api/manual-combinations/:id/unlock', user, async (req, res) => {
   } finally { client.release(); }
 });
 
+app.post('/api/admin/settlement/refresh', admin, async (req,res) => {
+  try {
+    const [tickets, combinations] = await Promise.all([
+      settleAutomaticTickets(),
+      settleManualCombinations()
+    ]);
+    res.json({
+      ok:true,
+      tickets:{checked:tickets.checked,settled:tickets.settled},
+      combinations:{checked:combinations.checked,settled:combinations.settled},
+      checkedAt:new Date().toISOString()
+    });
+  } catch(error) {
+    console.error('Actualisation manuelle des règlements:', error);
+    res.status(500).json({error:'Impossible d’actualiser les résultats pour le moment.'});
+  }
+});
+
 app.get('/api/admin/manual-combinations', admin, async (req,res) => {
   try {
     const r = await pool.query('SELECT * FROM manual_combinations ORDER BY id DESC LIMIT 300');
@@ -4818,7 +4897,7 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
     await initDatabase();
     // Règlement des tickets via les sources de résultats disponibles.
     setTimeout(async () => { await settleAutomaticTickets().catch(err => console.error('Règlement tickets:', err)); await settleManualCombinations().catch(err => console.error('Règlement coupons manuels:', err)); }, 60000);
-    const settlementTimer = setInterval(async () => { await settleAutomaticTickets().catch(err => console.error('Règlement tickets:', err)); await settleManualCombinations().catch(err => console.error('Règlement coupons manuels:', err)); }, 35 * 60 * 1000);
+    const settlementTimer = setInterval(async () => { await settleAutomaticTickets().catch(err => console.error('Règlement tickets:', err)); await settleManualCombinations().catch(err => console.error('Règlement coupons manuels:', err)); }, 5 * 60 * 1000);
     settlementTimer.unref?.();
     // Le moteur collecte les fournisseurs configurés en parallèle.
     if (process.env.AUTO_PUBLISH_ENABLED !== 'false') {
