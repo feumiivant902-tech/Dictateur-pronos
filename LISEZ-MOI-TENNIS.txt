@@ -1,0 +1,14 @@
+DICTATEUR PRONOS — correctif ciblé moteur tennis ATP/WTA
+
+Contenu : server.js uniquement.
+
+Modifications :
+1. Vérification des joueurs Live Tennis API limitée à 20 requêtes maximum par analyse et exécutée avec un seul worker pour éviter les rafales.
+2. En cas de HTTP 429 / rate limit, arrêt immédiat des vérifications restantes.
+3. Les joueurs dont la vérification a échoué dans les dernières 24 heures sont temporairement ignorés afin d'éviter de répéter les mêmes appels.
+4. Diagnostic des fixtures enrichi : nombre reçu, statuts, nombre de fixtures programmées, première/dernière date, rencontres du jour et prochaine fixture.
+5. Aucune suppression de données PostgreSQL et aucune modification du moteur football, des paiements ou de l'administration générale.
+
+Installation : remplacer le server.js du projet par celui du ZIP, puis redéployer sur Render.
+
+Important : la publication tennis reste désactivée. Le correctif ne fabrique aucune surface, cote ou statistique.
