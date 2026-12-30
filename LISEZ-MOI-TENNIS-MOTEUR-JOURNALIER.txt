@@ -1,0 +1,23 @@
+DICTATEUR PRONOS — MOTEUR TENNIS ATP/WTA — RENCONTRES DU JOUR
+
+Objectif
+- Le moteur récupère et analyse uniquement les rencontres ATP/WTA programmées pour la date locale du Cameroun (Africa/Douala).
+- Les matchs de demain et des jours suivants sont exclus.
+- Les matchs déjà commencés ou terminés sont exclus de la liste des rencontres à analyser.
+- L’endpoint public /api/tennis applique lui aussi le filtre du jour afin de ne pas afficher d’anciennes rencontres.
+
+Démarrage après déploiement
+1. Sauvegarder la version actuellement en production.
+2. Remplacer server.js et index.html par ceux de cette archive.
+3. Ne supprimer ni modifier aucune variable d’environnement Render.
+4. Déployer.
+5. Ouvrir l’administration DICTATEUR PRONOS, rubrique Tennis, puis cliquer sur « Lancer l’analyse » / « Analyser le Tennis » si le bouton est présent.
+6. Vérifier /api/admin/tennis-engine et /api/tennis.
+
+Important
+- Ce correctif limite le calendrier au jour courant ; il ne démarre pas une tâche sur Render avant déploiement et déclenchement depuis l’administration.
+- La publication automatique reste désactivée tant que les données individuelles vérifiées, les cotes et les critères de sécurité ne sont pas réunis.
+- Une journée sans rencontre confirmée peut légitimement afficher zéro match.
+- L’historique PostgreSQL existant est conservé. Aucun changement n’est apporté au football, aux paiements ou aux comptes.
+
+Contrôles syntaxiques locaux : node --check server.js et vérification des scripts intégrés à index.html.
