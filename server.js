@@ -2765,11 +2765,20 @@ function evaluateMarketResult(market, homeGoals, awayGoals) {
 function findTicketMarket(ticket) {
   const markets = Array.isArray(ticket.markets) ? ticket.markets : [];
   const prediction = String(ticket.prediction || '').trim().toLocaleLowerCase('fr');
-  if (!prediction) return null;
-  return markets.find(m => {
-    const label = String(m.label || '').trim().toLocaleLowerCase('fr');
-    return label && (prediction === label || prediction.startsWith(label + ' ') || label.startsWith(prediction));
-  }) || null;
+  if (!markets.length || !prediction) return null;
+  // Un ticket à marché unique peut être réglé sans dépendre du libellé affiché,
+  // qui varie parfois entre les versions du moteur. Plusieurs marchés restent
+  // volontairement ambigus si aucun choix exact n'est identifiable.
+  if (markets.length === 1) return markets[0];
+  const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('fr').replace(/[^a-z0-9]+/g, ' ').trim();
+  const p = normalize(prediction);
+  const matches = markets.filter(m => {
+    const label = normalize(m.label);
+    const code = normalize(m.market);
+    return (label && (p === label || p.startsWith(label + ' ') || label.startsWith(p))) ||
+      (code && (p === code || p.includes(' ' + code + ' ') || p.startsWith(code + ' ')));
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 function learningTeamKey(name) {
   return normalizeOddsText(name).replace(/\b(fc|cf|afc|sc|club|football club)\b/g, ' ').replace(/\s+/g, ' ').trim();
@@ -4384,14 +4393,15 @@ async function getLiveFootballScoresToday() {
     const statusType = comp?.status?.type || event.status?.type || {};
     const state = String(statusType.state || '').toLowerCase();
     const completed = !!statusType.completed || state === 'post';
-    const live = state === 'in' || state === 'live' || state === 'halftime' || state === 'postponed';
+    const live = state === 'in' || state === 'live' || state === 'halftime';
+    const postponed = state === 'postponed' || String(statusType.name || '').toLowerCase() === 'postponed';
     return {
       id: String(event.id || ''), home: home.team.displayName || home.team.name,
       away: away.team.displayName || away.team.name,
       kickoff: event.date, league: event.league?.name || payload.leagues?.[0]?.name || 'Football',
       homeScore: home.score == null || home.score === '' ? null : Number(home.score),
       awayScore: away.score == null || away.score === '' ? null : Number(away.score),
-      state: completed ? 'finished' : live ? 'live' : 'scheduled',
+      state: completed ? 'finished' : live ? 'live' : postponed ? 'postponed' : 'scheduled',
       status: statusType.shortDetail || statusType.detail || statusType.name || 'À venir',
       clock: comp?.status?.displayClock || null,
       period: comp?.status?.period || null
@@ -4639,7 +4649,11 @@ function normalizeCouponTeam(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
     .replace(/\b(fc|cf|sc|ac|as|afc|club|football|the)\b/g, ' ').replace(/[^a-z0-9]/g, '');
 }
+let manualSettlementRunning = false;
 async function settleManualCombinations() {
+  if (manualSettlementRunning) return { checked:0, settled:0, skipped:true };
+  manualSettlementRunning = true;
+  try {
   const pending = await pool.query(`SELECT id,selections FROM manual_combinations WHERE result_status='pending' AND jsonb_typeof(selections)='array' AND jsonb_array_length(selections)>0 ORDER BY id ASC LIMIT 50`);
   let settled = 0;
   for (const combo of pending.rows) {
@@ -4649,10 +4663,12 @@ async function settleManualCombinations() {
       if (!leg.home || !leg.away || !leg.date || !leg.market) { fullyResolved = false; break; }
       const candidates = await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE kickoff IS NOT NULL AND (kickoff AT TIME ZONE 'Africa/Douala')::date=$1::date ORDER BY id DESC LIMIT 300`, [leg.date]);
       const homeKey = normalizeCouponTeam(leg.home), awayKey = normalizeCouponTeam(leg.away);
-      const match = candidates.rows.find(t => {
+      const match = homeKey && awayKey ? candidates.rows.find(t => {
         const h = normalizeCouponTeam(t.home), a = normalizeCouponTeam(t.away);
-        return h && a && ((h === homeKey && a === awayKey) || (h.includes(homeKey) || homeKey.includes(h)) && (a.includes(awayKey) || awayKey.includes(a)));
-      });
+        const homeMatch = h === homeKey || (h.length >= 5 && homeKey.length >= 5 && (h.includes(homeKey) || homeKey.includes(h)));
+        const awayMatch = a === awayKey || (a.length >= 5 && awayKey.length >= 5 && (a.includes(awayKey) || awayKey.includes(a)));
+        return !!h && !!a && homeMatch && awayMatch;
+      }) : null;
       if (!match) {
         const direct = await getFixtureResultByMatchDetails({home:leg.home,away:leg.away,kickoff:`${leg.date}T12:00:00+01:00`});
         if (!direct) { fullyResolved = false; break; }
@@ -4676,6 +4692,7 @@ async function settleManualCombinations() {
   }
   if (settled) console.log(`[Règlement coupons manuels] ${settled} combiné(s) réglé(s).`);
   return { checked: pending.rowCount, settled };
+  } finally { manualSettlementRunning = false; }
 }
 
 // Combinés manuels : publication, accès et achats individuels.

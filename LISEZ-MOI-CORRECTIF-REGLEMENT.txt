@@ -1,0 +1,24 @@
+DICTATEUR PRONOS — CORRECTIF CIBLÉ DU RÈGLEMENT DES COUPONS
+Date : 30 décembre 2026
+
+Fichiers inclus : server.js et index.html (interface inchangée).
+
+Correctifs dans server.js :
+1. Un ticket automatique avec un seul marché exploitable peut maintenant être réglé même si le libellé de prediction diffère du label du marché.
+2. Pour les tickets comportant plusieurs marchés, le règlement exige toujours une correspondance unique et non ambiguë. Aucun marché n'est choisi au hasard.
+3. La détection du score live ne classe plus une rencontre reportée comme étant « en direct ».
+4. Le rapprochement des équipes des combinés manuels refuse les correspondances basées sur des chaînes normalisées trop courtes, afin d'éviter les faux matchs.
+5. Un verrou empêche deux exécutions simultanées du règlement des combinés manuels.
+
+Protections conservées :
+- Les tickets ne sont réglés que sur un score final vérifié.
+- Un score live ou un résultat introuvable ne fait jamais perdre un coupon.
+- Les combinés ne sont validés que si toutes les sélections sont vérifiées gagnantes ; une sélection vérifiée perdante suffit à les faire perdre.
+- PostgreSQL, les comptes, paiements, historiques, moteurs de pronostics et paramètres Render ne sont pas modifiés.
+- La vérification automatique reste planifiée toutes les 5 minutes ; le score live reste actualisé côté serveur toutes les 60 secondes.
+
+Déploiement : remplacer server.js et index.html par les fichiers du ZIP, puis déployer sur Render.
+Aucune variable d'environnement à ajouter.
+
+Vérifications locales : node --check server.js et vérification syntaxique des scripts JavaScript intégrés à index.html.
+Ce ZIP n'a pas été déployé sur Render et n'a pas été testé contre la base PostgreSQL de production.
