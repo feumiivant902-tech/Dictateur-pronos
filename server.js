@@ -627,6 +627,62 @@ async function verifyTennisPlayerCircuit(profileRows) {
   }
   return {checked,mismatches,status:rateLimited?'rate_limited':'completed',sampleSize:profileRows.length,queried:cursor,deferred:Math.max(0,pendingCandidates.length-cursor),skippedRecentFailures:failedRecently.size,errors,errorSamples:errorSamples.slice(0,20),cacheDays:30,dailyLimit,safeDailyBatch,dailyUsedBefore:usedToday,dailyUsedAfter:Math.min(dailyLimit,usedToday+cursor),verifiedPlayerKeys,verifiedTours};
 }
+// Données agrégées ouvertes sous CC BY 4.0 : références globales, jamais des stats individuelles.
+let openTennisStudiesCache = { data:null, expiresAt:0, error:null };
+async function fetchOpenTennisStudies() {
+  if (openTennisStudiesCache.data && openTennisStudiesCache.expiresAt > Date.now()) {
+    return { data:openTennisStudiesCache.data, status:'cached', error:null };
+  }
+  try {
+    const response = await fetch('https://blog.livetennisapi.com/studies.json', {
+      headers:{Accept:'application/json','User-Agent':'DICTATEUR-PRONOS/1.0'},
+      signal:AbortSignal.timeout(12000)
+    });
+    if (!response.ok) throw new Error(`Open Tennis Data HTTP ${response.status}`);
+    const data = await response.json();
+    if (!String(data?.licence||'').startsWith('CC BY 4.0') || !String(data?.attribution||'').includes('Live Tennis API') || !Array.isArray(data?.studies)) {
+      throw new Error('Format ou licence Open Tennis Data non reconnu');
+    }
+    const hold = data.studies.find(x=>x.id==='hold-rate');
+    const comeback = data.studies.find(x=>x.id==='first-set-comeback');
+    const tiebreaks = data.studies.find(x=>x.id==='tiebreaks');
+    if (!hold || !Array.isArray(hold.by_surface) || !Array.isArray(hold.by_tour)) {
+      throw new Error('Statistiques de service absentes du jeu de données');
+    }
+    const clean = {
+      asOf:String(data.as_of||''), attribution:'Live Tennis API', licence:'CC BY 4.0',
+      methodNote:String(data.method_note||''),
+      holdRate:{bySurface:hold.by_surface,byTour:hold.by_tour,serviceGames:Number(hold.service_games)||0},
+      comeback:comeback?{overallPct:Number(comeback.overall_comeback_pct),bySurface:comeback.by_surface||[],byTour:comeback.by_tour||[]}:null,
+      tiebreaks:tiebreaks?{bySurface:tiebreaks.by_surface||[]}:null
+    };
+    openTennisStudiesCache={data:clean,expiresAt:Date.now()+12*60*60*1000,error:null};
+    return {data:clean,status:'loaded',error:null};
+  } catch (error) {
+    openTennisStudiesCache.error=String(error?.message||error).slice(0,200);
+    return {data:openTennisStudiesCache.data,status:openTennisStudiesCache.data?'stale_cache':'unavailable',error:openTennisStudiesCache.error};
+  }
+}
+function getOpenTennisBenchmark(studies,tour,surface) {
+  if (!studies) return null;
+  const normalizedTour=String(tour||'').toUpperCase();
+  const normalizedSurface=String(surface||'').toLowerCase();
+  const tourLabel=normalizedTour==='ATP'?'ATP':normalizedTour==='WTA'?'WTA':null;
+  const surfaceHold=studies.holdRate?.bySurface?.find(x=>String(x.surface).toLowerCase()===normalizedSurface);
+  const tourHold=studies.holdRate?.byTour?.find(x=>String(x.tour).toUpperCase()===tourLabel);
+  const surfaceTie=studies.tiebreaks?.bySurface?.find(x=>String(x.surface).toLowerCase()===normalizedSurface);
+  const surfaceComeback=studies.comeback?.bySurface?.find(x=>String(x.surface).toLowerCase()===normalizedSurface);
+  const tourComeback=studies.comeback?.byTour?.find(x=>String(x.tour).toUpperCase()===tourLabel);
+  return {
+    source:'Live Tennis API — Open Tennis Data',asOf:studies.asOf,licence:studies.licence,
+    scope:'Références agrégées du circuit, pas des statistiques individuelles des joueurs.',
+    serviceHoldSurfacePct:surfaceHold?Number(surfaceHold.hold_pct):null,
+    serviceHoldTourPct:tourHold?Number(tourHold.hold_pct):null,
+    tiebreakSetPct:surfaceTie?Number(surfaceTie.sets_to_tiebreak_pct):null,
+    comebackSurfacePct:surfaceComeback?Number(surfaceComeback.comeback_pct):null,
+    comebackTourPct:tourComeback?Number(tourComeback.comeback_pct):null
+  };
+}
 async function fetchTennisScoreboard(tour, dateKey) {
   // Pour ESPN Tennis, une date YYYYMMDD ou un mois YYYYMM est plus fiable
   // qu'une plage de dates, qui peut omettre les tournois chevauchant la plage.
@@ -642,6 +698,8 @@ async function runTennisIntelligenceAnalysis() {
   tennisEngineState.running = true; tennisEngineState.lastError = null;
   try {
     const now = new Date();
+    const openTennisStudiesResult = await fetchOpenTennisStudies();
+    const openTennisStudies = openTennisStudiesResult.data;
     const from = new Date(now.getTime() - 120*24*60*60*1000);
     const monthKeys = [];
     const monthCursor = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1));
@@ -793,10 +851,11 @@ async function runTennisIntelligenceAnalysis() {
         surfaceEloA:surfaceA===null?null:Math.round(surfaceA),surfaceEloB:surfaceB===null?null:Math.round(surfaceB),surfaceMatchesA:surfaceKnown(surface)?(recA.surfaces[surface]?.played||0):0,surfaceMatchesB:surfaceKnown(surface)?(recB.surfaces[surface]?.played||0):0,
         h2h120:{matches:h2h.matches,playerAWins:aIsFirst?h2h.aWins:h2h.bWins,playerBWins:aIsFirst?h2h.bWins:h2h.aWins},
         matchesLast7A:recA.matchesLast7,matchesLast7B:recB.matchesLast7,restDaysA:daysSince(recA),restDaysB:daysSince(recB),
+        benchmarkContext:getOpenTennisBenchmark(openTennisStudies,m.tour,m.surface),
         rankingStatus:'non disponible via le flux ESPN utilisé',serveReturnStatus:'non disponible via le flux ESPN utilisé',
         dataQuality:enough?'minimum historique atteint':'historique insuffisant (8 matchs/joueur requis)',
         status:enough?'analysis_only':'insufficient_data',publicationEligible:false,
-        reason: enough ? 'Analyse interne basée sur Elo, forme récente et surface lorsque disponible. Cotes et statistiques service/retour non connectées : aucune publication automatique.' : 'Échantillon historique insuffisant pour une estimation exploitable.' };
+        reason: enough ? 'Analyse interne basée sur Elo, forme récente et surface lorsque disponible. Les repères Open Tennis Data sont agrégés et ne remplacent pas les statistiques individuelles ni les cotes vérifiées : aucune publication automatique.' : 'Échantillon historique insuffisant pour une estimation exploitable.' };
     });
     let aiReview = { configured:!!process.env.GEMINI_API_KEY, status:'not_run', note:'Gemini sera appelé au stade de validation après connexion d’une source de cotes tennis vérifiée.' };
     // Gemini vérifie seulement la cohérence des dossiers documentés ; il ne modifie aucun chiffre.
@@ -811,8 +870,8 @@ async function runTennisIntelligenceAnalysis() {
         aiReview={configured:true,status:'completed',reviewed:byId.size,note:'Gemini a contrôlé la cohérence sans modifier les probabilités.'};
       } catch(e) { aiReview={configured:true,status:'unavailable',note:`Contrôle Gemini non effectué : ${String(e.message||e).slice(0,180)}`}; }
     }
-    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,circuitNormalization:{anchoredRows:circuitAnchoredRows,conflictRowsExcluded:circuitConflictRowsExcluded,unverifiedRowsKeptOnOriginalTour:circuitUnverifiedRows,rowsUsedForProfiles:allHistoryRowsForEngine.length},playerProfilesBuilt:verifiedProfileRows.length,playerProfilesBeforeCircuitCheck:profileRows.length,playerProfilesByTour:{ATP:verifiedProfileRows.filter(x=>x.tour==='ATP').length,WTA:verifiedProfileRows.filter(x=>x.tour==='WTA').length},circuitVerification:circuitVerificationDiagnostics,liveTennisApi:{configured:!!process.env.LIVE_TENNIS_API_KEY,fixtureCount:liveApiFixtures.length,fixtureErrors:liveApiFixtureErrors,fixtureDiagnostics:typeof liveFixtureDiagnostics==='undefined'?[]:liveFixtureDiagnostics,fixturesToday:liveApiFixtures.filter(x=>doualaDateFor(x.date)===doualaDate()).length,nextFixture:liveApiFixtures.filter(x=>new Date(x.date)>now).sort((a,b)=>new Date(a.date)-new Date(b.date))[0]||null,usedAsUpcomingSource:liveApiFixtures.length>0?'Live Tennis API':'ESPN fallback'},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length,unknownHistoryRows:allHistory.rows.filter(x=>!['hard','clay','grass'].includes(String(x.surface||'').toLowerCase())).length,note:'Aucune surface n’est inventée : les lignes sans surface fournie par ESPN restent unknown.'},historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
-      publicationPolicy:'Aucune publication automatique tant que les cotes tennis vérifiées et les statistiques de service/retour ne sont pas disponibles.'};
+    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,circuitNormalization:{anchoredRows:circuitAnchoredRows,conflictRowsExcluded:circuitConflictRowsExcluded,unverifiedRowsKeptOnOriginalTour:circuitUnverifiedRows,rowsUsedForProfiles:allHistoryRowsForEngine.length},playerProfilesBuilt:verifiedProfileRows.length,playerProfilesBeforeCircuitCheck:profileRows.length,playerProfilesByTour:{ATP:verifiedProfileRows.filter(x=>x.tour==='ATP').length,WTA:verifiedProfileRows.filter(x=>x.tour==='WTA').length},circuitVerification:circuitVerificationDiagnostics,openTennisData:{status:openTennisStudiesResult.status,error:openTennisStudiesResult.error,asOf:openTennisStudies?.asOf||null,licence:openTennisStudies?.licence||null,attribution:openTennisStudies?.attribution||null,serviceGames:openTennisStudies?.holdRate?.serviceGames||0,scope:'Statistiques agrégées globales par surface et circuit uniquement ; aucune statistique individuelle service/retour n’est déduite.',usedToAdjustProbabilities:false},liveTennisApi:{configured:!!process.env.LIVE_TENNIS_API_KEY,fixtureCount:liveApiFixtures.length,fixtureErrors:liveApiFixtureErrors,fixtureDiagnostics:typeof liveFixtureDiagnostics==='undefined'?[]:liveFixtureDiagnostics,fixturesToday:liveApiFixtures.filter(x=>doualaDateFor(x.date)===doualaDate()).length,nextFixture:liveApiFixtures.filter(x=>new Date(x.date)>now).sort((a,b)=>new Date(a.date)-new Date(b.date))[0]||null,usedAsUpcomingSource:liveApiFixtures.length>0?'Live Tennis API':'ESPN fallback'},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length,unknownHistoryRows:allHistory.rows.filter(x=>!['hard','clay','grass'].includes(String(x.surface||'').toLowerCase())).length,note:'Aucune surface n’est inventée : les lignes sans surface fournie par ESPN restent unknown.'},historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
+      publicationPolicy:'Aucune publication automatique tant que les cotes tennis vérifiées et les statistiques individuelles de service/retour ne sont pas disponibles. Les références agrégées Open Tennis Data ne remplacent pas ces données individuelles.'};
     await pool.query(`INSERT INTO tennis_engine_runs(source,history_imported,upcoming_count,candidates,diagnostics)
       VALUES($5, $1,$2,$3::jsonb,$4::jsonb)`,[imported,upcoming.length,JSON.stringify(candidates),JSON.stringify(diagnostics),process.env.LIVE_TENNIS_API_KEY?'ESPN + Live Tennis API':'ESPN']);
     Object.assign(tennisEngineState,{lastRun:new Date().toISOString(),historyImported:imported,upcoming:upcoming.length,candidates:candidates.length});

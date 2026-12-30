@@ -1,0 +1,24 @@
+DICTATEUR PRONOS — Correctif tennis : références statistiques ouvertes
+
+Installation
+1. Téléchargez et décompressez cette archive.
+2. Remplacez uniquement le fichier server.js de votre projet par celui fourni.
+3. Ne modifiez aucune variable d'environnement pour ce correctif.
+4. Déployez sur Render.
+5. Lancez une analyse tennis et envoyez le nouveau JSON de diagnostic.
+
+Ce que fait ce correctif
+- Conserve le correctif anti-429 déjà présent dans le ZIP précédent.
+- Récupère les études publiques Open Tennis Data (studies.json), sous licence CC BY 4.0, sans clé API.
+- Met en cache les données pendant 12 heures.
+- Ajoute des références agrégées de taux de conservation du service par surface et par circuit, ainsi que des repères de tie-break et de retour après perte du premier set.
+- Ajoute ces repères au contexte des candidats et au diagnostic openTennisData.
+- Ne transforme jamais ces moyennes globales en statistiques individuelles des joueurs.
+- Ne modifie aucune probabilité et ne déclenche aucune publication.
+- Si la source est temporairement indisponible, l'analyse continue sans ces repères.
+
+Important
+La source fournit des statistiques agrégées (116 382 matchs et 2 239 440 jeux de service), pas les statistiques individuelles service/retour de chaque joueur. Le moteur continue donc de bloquer la publication automatique tant que les données individuelles et les cotes vérifiées ne sont pas disponibles.
+
+Attribution à conserver : Live Tennis API (2026), Tennis Match Outcome Studies, CC BY 4.0.
+Source : https://blog.livetennisapi.com/studies.json
