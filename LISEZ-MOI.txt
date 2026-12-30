@@ -1,13 +1,8 @@
-DICTATEUR PRONOS — SUSPENSION TEMPORAIRE DES PAIEMENTS
+DICTATEUR PRONOS — restauration du paiement WhatsApp manuel
 
-Ce correctif bloque les nouveaux paiements publics tant que Notch Pay n’a pas activé les paiements réels.
+Contenu : server.js et index.html.
+Le paiement Notch Pay a été retiré du parcours public. Les demandes sont enregistrées dans PostgreSQL puis le client est dirigé vers WhatsApp. L’administrateur vérifie le transfert Orange Money ou MTN Mobile Money et attribue ensuite manuellement les crédits ou les jours Premium depuis l’administration.
 
-Fichiers inclus :
-- server.js : blocage serveur de /api/payments et neutralisation de l’attribution automatique via les callbacks Notch Pay pendant la suspension.
-- index.html : message clair côté utilisateur au lieu d’ouvrir le formulaire de paiement.
+Variable Render facultative : WHATSAPP_NUMBER (indicatif pays + numéro, chiffres uniquement). Si absente, le numéro historique configuré dans le code est utilisé.
 
-Les comptes, pronostics, crédits déjà acquis, abonnements existants, historique et outils administrateur sont conservés. L’attribution manuelle par l’administrateur reste inchangée. Aucun crédit existant n’est retiré.
-
-DÉPLOIEMENT : remplacer uniquement server.js et index.html dans le projet, puis redéployer sur Render. Ne modifiez pas les variables d’environnement Notch Pay.
-
-RÉACTIVATION : ne pas réactiver avant confirmation de l’accès Notch Pay Production et remplacement contrôlé des clés Sandbox par les clés Production. Ce correctif utilise un interrupteur serveur NOTCHPAY_PUBLIC_PAYMENTS_ENABLED = false dans server.js.
+Cette mise à jour conserve le reste du code récent du site ; elle ne remplace pas le moteur de pronostics.
