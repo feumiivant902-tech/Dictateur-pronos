@@ -3622,7 +3622,21 @@ app.get('/api/admin/tennis-engine', admin, async (req,res) => {
       pool.query(`SELECT id,run_date,history_imported,upcoming_count,candidates,diagnostics,created_at FROM tennis_engine_runs ORDER BY id DESC LIMIT 1`),
       pool.query(`SELECT tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7 FROM (SELECT p.*,ROW_NUMBER() OVER(PARTITION BY p.tour ORDER BY p.elo DESC) AS rn FROM tennis_player_profiles p WHERE EXISTS (SELECT 1 FROM tennis_external_player_checks v WHERE LOWER(v.player_name)=LOWER(p.player_name) AND v.checked_at>NOW()-INTERVAL '30 days' AND v.response_status='verified' AND v.verified_tour=p.tour)) ranked WHERE rn<=20 ORDER BY tour,elo DESC`)
     ]);
-    res.json({state:tennisEngineState,history:history.rows,playerProfiles:profiles.rows,lastRun:latest.rows[0]||null,source:process.env.LIVE_TENNIS_API_KEY?'ESPN history + Live Tennis API fixtures/player verification':'ESPN public scoreboard',publicationEnabled:false});
+    // Render peut redémarrer le processus : l'état en mémoire repart alors à zéro.
+    // Réhydrater les compteurs depuis PostgreSQL pour ne pas afficher lastRun:null
+    // alors qu'une analyse existe déjà dans tennis_engine_runs.
+    const savedRun = latest.rows[0] || null;
+    const savedCandidates = Array.isArray(savedRun?.candidates) ? savedRun.candidates : [];
+    const state = {
+      ...tennisEngineState,
+      lastRun: tennisEngineState.lastRun || (savedRun?.created_at ? new Date(savedRun.created_at).toISOString() : null),
+      historyImported: tennisEngineState.lastRun ? tennisEngineState.historyImported : Number(savedRun?.history_imported || 0),
+      upcoming: tennisEngineState.lastRun ? tennisEngineState.upcoming : Number(savedRun?.upcoming_count || 0),
+      candidates: tennisEngineState.lastRun ? tennisEngineState.candidates : savedCandidates.length,
+      lastError: tennisEngineState.lastError || null,
+      publicationEnabled: false
+    };
+    res.json({state,history:history.rows,playerProfiles:profiles.rows,lastRun:savedRun,source:process.env.LIVE_TENNIS_API_KEY?'ESPN history + Live Tennis API fixtures/player verification':'ESPN public scoreboard',publicationEnabled:false});
   } catch(e) { console.error('[Tennis] Statut indisponible:',e.message); res.status(500).json({error:'Impossible de charger le statut du moteur tennis.'}); }
 });
 app.post('/api/admin/tennis-engine/analyze', admin, async (req,res) => {
