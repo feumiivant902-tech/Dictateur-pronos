@@ -147,10 +147,6 @@ async function initDatabase() {
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider_reference TEXT;
-    ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider_status TEXT;
-    ALTER TABLE payments ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
-    CREATE UNIQUE INDEX IF NOT EXISTS payments_provider_reference_unique ON payments(provider_reference) WHERE provider_reference IS NOT NULL;
     CREATE TABLE IF NOT EXISTS unlocks (
       user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       ticket_id BIGINT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,

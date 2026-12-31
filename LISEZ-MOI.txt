@@ -1,8 +1,16 @@
-DICTATEUR PRONOS — restauration du paiement WhatsApp manuel
+DICTATEUR PRONOS — RESTAURATION DU PAIEMENT WHATSAPP
 
-Contenu : server.js et index.html.
-Le paiement Notch Pay a été retiré du parcours public. Les demandes sont enregistrées dans PostgreSQL puis le client est dirigé vers WhatsApp. L’administrateur vérifie le transfert Orange Money ou MTN Mobile Money et attribue ensuite manuellement les crédits ou les jours Premium depuis l’administration.
+Cette version repart du dernier projet corrigé pour les coupons et scores football live.
+Parcours restauré :
+1. Le membre choisit Orange Money ou MTN Mobile Money.
+2. Sa demande est enregistrée dans PostgreSQL.
+3. WhatsApp s'ouvre avec les informations de la demande.
+4. L'administrateur vérifie le transfert reçu.
+5. L'administrateur attribue manuellement les crédits ou les jours Premium depuis le tableau de bord, par e-mail.
 
-Variable Render facultative : WHATSAPP_NUMBER (indicatif pays + numéro, chiffres uniquement). Si absente, le numéro historique configuré dans le code est utilisé.
+Tarifs conservés : 200 FCFA par crédit ; 1 000 FCFA pour 7 jours Premium.
+Numéro WhatsApp : variable WHATSAPP_NUMBER, valeur par défaut déjà présente dans le projet.
 
-Cette mise à jour conserve le reste du code récent du site ; elle ne remplace pas le moteur de pronostics.
+Déploiement : remplacer server.js et index.html par ceux de cette archive, puis déployer sur Render.
+Ne pas modifier les variables PostgreSQL ni les autres variables du moteur.
+Aucune table ni aucun enregistrement PostgreSQL n'est supprimé.
