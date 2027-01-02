@@ -434,10 +434,11 @@ function parseEspnEvents(json, fallbackLeague = 'Football') {
 // TENNIS INTELLIGENCE ENGINE — première version prudente, sans frais d'API.
 // ESPN fournit les calendriers et scores. Le modèle Elo est calculé uniquement
 // à partir des résultats effectivement reçus ; aucune statistique n'est inventée.
-// En l'absence d'une source de cotes tennis vérifiée, les sorties restent des
-// analyses internes et ne sont PAS publiées automatiquement.
+// Publication protégée : seuils statistiques, cotes The Odds API et contrôle Gemini obligatoires.
 // -----------------------------------------------------------------------------
 const tennisEngineState = { running: false, lastRun: null, lastError: null, historyImported: 0, upcoming: 0, candidates: 0, publicationEnabled: false };
+let tennisHistoryFetchCache = { expiresAt: 0, events: [], diagnostics: null, failedTours: [], requests: [] };
+function tennisAutoPublishReady() { return process.env.AUTO_PUBLISH_ENABLED !== 'false' && !!(process.env.LIVE_TENNIS_API_KEY && process.env.THE_ODDS_API_KEY && process.env.GEMINI_API_KEY); }
 function tennisCompactDate(value) {
   const d = value instanceof Date ? value : new Date(value);
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone:'Africa/Douala', year:'numeric', month:'2-digit', day:'2-digit' }).formatToParts(d);
@@ -689,6 +690,100 @@ async function fetchTennisScoreboard(tour, dateKey) {
   const result = parseTennisEvents(payload, tour.toUpperCase());
   return { ...result, tour:tour.toUpperCase(), dateKey, httpStatus:response.status };
 }
+
+const tennisOddsCache = new Map();
+async function getTennisOddsForUpcoming(fixtures) {
+  const output = new Map();
+  const diagnostics = { configured:!!process.env.THE_ODDS_API_KEY, sportsMatched:0, requests:0, events:0, matchedFixtures:0, errors:[] };
+  if (!process.env.THE_ODDS_API_KEY || !fixtures.length) return { odds:output, diagnostics };
+  let sports;
+  try { sports = await getOddsApiSports(); }
+  catch (e) { diagnostics.errors.push(`Catalogue The Odds API: ${String(e.message||e).slice(0,160)}`); return { odds:output, diagnostics }; }
+  const tennisSports = (sports||[]).filter(x=>x && x.active && String(x.key||'').startsWith('tennis_'));
+  const assigned = new Map();
+  for (const fixture of fixtures) {
+    const league = tennisNameKey(fixture.league);
+    if (!league) continue;
+    // Correspondance stricte avec le nom du tournoi du catalogue officiel.
+    const sport = tennisSports.find(x => {
+      const title = tennisNameKey(x.title || x.details || '');
+      return title && (title === league || league.includes(title) || title.includes(league));
+    });
+    if (sport) assigned.set(sport.key, sport);
+  }
+  diagnostics.sportsMatched = assigned.size;
+  for (const [sportKey] of [...assigned.entries()].slice(0,2)) {
+    let cached = tennisOddsCache.get(sportKey);
+    if (!cached || cached.expiresAt <= Date.now()) {
+      try {
+        const qs = new URLSearchParams({ regions:THE_ODDS_API_REGION, markets:'h2h', oddsFormat:'decimal', dateFormat:'iso' });
+        const data = await oddsApiRequest(`/sports/${encodeURIComponent(sportKey)}/odds?${qs}`, { reserveCredits:1 });
+        cached = { data:Array.isArray(data)?data:[], expiresAt:Date.now()+6*60*60*1000 };
+        tennisOddsCache.set(sportKey,cached);
+        diagnostics.requests++;
+      } catch (e) {
+        diagnostics.errors.push(`${sportKey}: ${String(e.message||e).slice(0,160)}`);
+        continue;
+      }
+    }
+    diagnostics.events += cached.data.length;
+    const group = fixtures.filter(f => {
+      const league = tennisNameKey(f.league);
+      const sport = tennisSports.find(x=>x.key===sportKey);
+      const title = tennisNameKey(sport?.title || sport?.details || '');
+      return title && (title===league || league.includes(title) || title.includes(league));
+    });
+    for (const fixture of group) {
+      const a = tennisNameKey(fixture.playerA), b = tennisNameKey(fixture.playerB);
+      const kickoff = new Date(fixture.date).getTime();
+      const event = cached.data.find(e => {
+        const h = tennisNameKey(e.home_team), aw = tennisNameKey(e.away_team);
+        return ((h===a && aw===b)||(h===b && aw===a)) &&
+          Math.abs(new Date(e.commence_time).getTime()-kickoff) <= 6*60*60*1000;
+      });
+      if (!event || !Array.isArray(event.bookmakers)) continue;
+      const bookProbabilities = [];
+      const selectedOdds = [];
+      for (const book of event.bookmakers) {
+        const market = (book.markets||[]).find(x=>x.key==='h2h');
+        if (!market) continue;
+        const marketUpdated=Date.parse(market.last_update||book.last_update||'');
+        if (!Number.isFinite(marketUpdated) || Date.now()-marketUpdated>6*60*60*1000 || marketUpdated>Date.now()+5*60*1000) continue;
+        const oa = (market.outcomes||[]).find(x=>tennisNameKey(x.name)===a);
+        const ob = (market.outcomes||[]).find(x=>tennisNameKey(x.name)===b);
+        const pa = 1/Number(oa?.price), pb = 1/Number(ob?.price);
+        if (!oa || !ob || !Number.isFinite(pa) || !Number.isFinite(pb) || pa<=0 || pb<=0) continue;
+        const fairA = pa/(pa+pb);
+        bookProbabilities.push({ fairA, bookmaker:book.title||book.key||'Bookmaker' });
+        selectedOdds.push({ a:Number(oa.price), b:Number(ob.price), bookmaker:book.title||book.key||'Bookmaker' });
+      }
+      if (bookProbabilities.length < 2) continue;
+      const meanA = bookProbabilities.reduce((n,x)=>n+x.fairA,0)/bookProbabilities.length;
+      const meanB = 1-meanA;
+      output.set(`${fixture.tour}:${fixture.id}`, {
+        playerAProbability:Number((meanA*100).toFixed(2)),
+        playerBProbability:Number((meanB*100).toFixed(2)),
+        bookmakers:bookProbabilities.length,
+        bestOddsA:Number(Math.max(...selectedOdds.map(x=>x.a)).toFixed(2)),
+        bestOddsB:Number(Math.max(...selectedOdds.map(x=>x.b)).toFixed(2)),
+        bestBookmakerA:selectedOdds.reduce((best,x)=>x.a>best.a?x:best,selectedOdds[0]).bookmaker,
+        bestBookmakerB:selectedOdds.reduce((best,x)=>x.b>best.b?x:best,selectedOdds[0]).bookmaker,
+        source:'The Odds API', eventId:String(event.id||'')
+      });
+      diagnostics.matchedFixtures++;
+    }
+  }
+  return { odds:output, diagnostics };
+}
+async function getTennisDailyUsage(db=pool) {
+  const today=doualaDate();
+  const r=await db.query(`SELECT COUNT(*)::int AS used FROM tickets
+    WHERE sport='tennis' AND source_fixture_id IS NOT NULL
+    AND (created_at AT TIME ZONE 'Africa/Douala')::date=$1::date`,[today]);
+  const used=Number(r.rows[0]?.used||0);
+  return {used,remaining:Math.max(0,5-used)};
+}
+
 async function runTennisIntelligenceAnalysis() {
   if (tennisEngineState.running) return { ok:false, message:'Une analyse tennis est déjà en cours.' };
   tennisEngineState.running = true; tennisEngineState.lastError = null;
@@ -703,23 +798,34 @@ async function runTennisIntelligenceAnalysis() {
       monthKeys.push(`${monthCursor.getUTCFullYear()}${String(monthCursor.getUTCMonth()+1).padStart(2,'0')}`);
       monthCursor.setUTCMonth(monthCursor.getUTCMonth()+1);
     }
-    const historyRequests = await Promise.allSettled(['atp','wta'].flatMap(t=>monthKeys.map(month=>fetchTennisScoreboard(t,month))));
-    const historyResults = historyRequests.flatMap(x=>x.status==='fulfilled'?[x.value]:[]);
-    const parsedHistoryMatches = historyResults.flatMap(x=>x.matches);
-    const completedWithWinnerBeforeWindow = parsedHistoryMatches.filter(x=>x.completed && x.winner && x.playerA && x.playerB && (x.winner===x.playerA || x.winner===x.playerB));
-    const historyEvents = completedWithWinnerBeforeWindow.filter(x=>new Date(x.date)>=from && new Date(x.date)<=now);
-    const historyFilterDiagnostics = {
-      parsedMatches:parsedHistoryMatches.length,
-      completedMatches:parsedHistoryMatches.filter(x=>x.completed).length,
-      identifiedWinners:parsedHistoryMatches.filter(x=>!!x.winner).length,
-      completedWithWinner:completedWithWinnerBeforeWindow.length,
-      inside120Days:historyEvents.length,
-      oldestParsedDate:parsedHistoryMatches.length ? parsedHistoryMatches.map(x=>x.date).sort()[0] : null,
-      newestParsedDate:parsedHistoryMatches.length ? parsedHistoryMatches.map(x=>x.date).sort().slice(-1)[0] : null
-    };
-    const failedTours = historyRequests.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][Math.floor(i/monthKeys.length)]} ${monthKeys[i%monthKeys.length]}: ${x.reason.message}`:null).filter(Boolean);
+    let historyEvents, historyFilterDiagnostics, failedTours, historyRequestDiagnostics, historyCacheRefreshed=false;
+    if (tennisHistoryFetchCache.expiresAt > Date.now()) {
+      historyEvents=tennisHistoryFetchCache.events;
+      historyFilterDiagnostics=tennisHistoryFetchCache.diagnostics;
+      failedTours=tennisHistoryFetchCache.failedTours;
+      historyRequestDiagnostics=tennisHistoryFetchCache.requests;
+    } else {
+      historyCacheRefreshed=true;
+      const historyRequests = await Promise.allSettled(['atp','wta'].flatMap(t=>monthKeys.map(month=>fetchTennisScoreboard(t,month))));
+      const historyResults = historyRequests.flatMap(x=>x.status==='fulfilled'?[x.value]:[]);
+      const parsedHistoryMatches = historyResults.flatMap(x=>x.matches);
+      const completedWithWinnerBeforeWindow = parsedHistoryMatches.filter(x=>x.completed && x.winner && x.playerA && x.playerB && (x.winner===x.playerA || x.winner===x.playerB));
+      historyEvents = completedWithWinnerBeforeWindow.filter(x=>new Date(x.date)>=from && new Date(x.date)<=now);
+      historyFilterDiagnostics = {
+        parsedMatches:parsedHistoryMatches.length,
+        completedMatches:parsedHistoryMatches.filter(x=>x.completed).length,
+        identifiedWinners:parsedHistoryMatches.filter(x=>!!x.winner).length,
+        completedWithWinner:completedWithWinnerBeforeWindow.length,
+        inside120Days:historyEvents.length,
+        oldestParsedDate:parsedHistoryMatches.length ? parsedHistoryMatches.map(x=>x.date).sort()[0] : null,
+        newestParsedDate:parsedHistoryMatches.length ? parsedHistoryMatches.map(x=>x.date).sort().slice(-1)[0] : null
+      };
+      failedTours = historyRequests.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][Math.floor(i/monthKeys.length)]} ${monthKeys[i%monthKeys.length]}: ${x.reason.message}`:null).filter(Boolean);
+      historyRequestDiagnostics=historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats}));
+      tennisHistoryFetchCache={expiresAt:Date.now()+6*60*60*1000,events:historyEvents,diagnostics:historyFilterDiagnostics,failedTours,requests:historyRequestDiagnostics};
+    }
     let imported = 0;
-    for (const m of historyEvents) {
+    if (historyCacheRefreshed) for (const m of historyEvents) {
       const result = await pool.query(`INSERT INTO tennis_match_history(event_id,tour,match_date,player_a,player_b,winner,score,surface,raw_data)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
         ON CONFLICT(event_id) DO UPDATE SET match_date=EXCLUDED.match_date,player_a=EXCLUDED.player_a,player_b=EXCLUDED.player_b,winner=EXCLUDED.winner,score=EXCLUDED.score,surface=EXCLUDED.surface,raw_data=EXCLUDED.raw_data`,
@@ -732,18 +838,13 @@ async function runTennisIntelligenceAnalysis() {
     const upcomingSettled = await Promise.allSettled(['atp','wta'].map(t=>fetchTennisScoreboard(t,todayKey)));
     const espnUpcoming = upcomingSettled.flatMap(x=>x.status==='fulfilled'?x.value.matches:[])
       .filter(x=>!x.completed && new Date(x.date)>now && doualaDateFor(x.date)===doualaDate());
-    let liveApiFixtures=[], liveApiFixtureErrors=[];
-    if (process.env.LIVE_TENNIS_API_KEY) {
-      const liveFixtureResults = await Promise.allSettled(['atp','wta'].map(t=>fetchLiveTennisFixtures(t)));
-      liveApiFixtures = liveFixtureResults.flatMap(x=>x.status==='fulfilled'?x.value.matches:[]);
-      liveApiFixtureErrors = liveFixtureResults.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean);
-      var liveFixtureDiagnostics = liveFixtureResults.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],...x.value.diagnostics}):({tour:['ATP','WTA'][i],error:x.reason.message}));
-    }
-    // Live Tennis API is the authoritative singles slate when configured.
-    // ESPN remains the fallback if the external fixtures API is unavailable.
-    // STRICT RULE: the Tennis engine only analyses matches scheduled for today's
-    // Africa/Douala calendar date. Future dates and already-started matches are excluded.
-    const chosenUpcoming = liveApiFixtures.length ? liveApiFixtures : espnUpcoming;
+    const liveApiFixtures=[];
+    const liveApiFixtureErrors=[];
+    const liveFixtureDiagnostics=[];
+    // ESPN fournit le calendrier du jour ; Live Tennis API sert à vérifier les identités
+    // ATP/WTA. Cela préserve le quota quotidien de vérification des joueurs.
+    // STRICT RULE: seuls les matchs du jour Africa/Douala et pas encore commencés sont admis.
+    const chosenUpcoming = espnUpcoming;
     const todayDouala = doualaDate();
     const upcoming = chosenUpcoming
       .filter(x=>!x.completed && Number.isFinite(new Date(x.date).getTime()) && new Date(x.date)>now && doualaDateFor(x.date)===todayDouala)
@@ -829,15 +930,29 @@ async function runTennisIntelligenceAnalysis() {
         FROM jsonb_to_recordset($1::jsonb) AS x(tour text,player_name text,matches_120 int,wins_120 int,losses_120 int,last10 jsonb,surface_stats jsonb,elo numeric,surface_elo jsonb,last_match timestamptz,matches_last7 int)
         ON CONFLICT(tour,player_name) DO UPDATE SET matches_120=EXCLUDED.matches_120,wins_120=EXCLUDED.wins_120,losses_120=EXCLUDED.losses_120,last10=EXCLUDED.last10,surface_stats=EXCLUDED.surface_stats,elo=EXCLUDED.elo,surface_elo=EXCLUDED.surface_elo,last_match=EXCLUDED.last_match,matches_last7=EXCLUDED.matches_last7,updated_at=NOW()`,[JSON.stringify(verifiedProfileRows)]);
     }
+    const oddsResult=await getTennisOddsForUpcoming(upcoming);
     const candidates = upcoming.filter(m=>verifiedPlayerKeys.has(`${m.tour}:${tennisNameKey(m.playerA)}`) && verifiedPlayerKeys.has(`${m.tour}:${tennisNameKey(m.playerB)}`)).map(m=>{
       const a=keyOf(m.tour,m.playerA), b=keyOf(m.tour,m.playerB), ra=ratingOf(ratings,a), rb=ratingOf(ratings,b);
       const recA=records.get(a)||{played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0}, recB=records.get(b)||{played:0,wins:0,losses:0,lastMatch:null,matches:[],surfaces:{},matchesLast7:0};
-      const raw=1/(1+Math.pow(10,(rb-ra)/400));
+      const modelSurface=String(m.surface||'unknown').toLowerCase();
+      const useSurface=surfaceKnown(modelSurface) && (recA.surfaces[modelSurface]?.played||0)>=3 && (recB.surfaces[modelSurface]?.played||0)>=3;
+      const adjustedSurfaceA=useSurface?ratingOf(surfaceRatings,surfaceKey(m.tour,m.playerA,modelSurface)):null;
+      const adjustedSurfaceB=useSurface?ratingOf(surfaceRatings,surfaceKey(m.tour,m.playerB,modelSurface)):null;
+      const effectiveRa=useSurface?(0.75*ra+0.25*adjustedSurfaceA):ra;
+      const effectiveRb=useSurface?(0.75*rb+0.25*adjustedSurfaceB):rb;
+      const raw=1/(1+Math.pow(10,(effectiveRb-effectiveRa)/400));
       const reliability=Math.min(1,Math.min(recA.played,recB.played)/12);
       const probabilityA=50+(raw*100-50)*reliability;
       const enough=recA.played>=8 && recB.played>=8;
-      const probability=Math.max(50,Math.min(90,Math.max(probabilityA,100-probabilityA)));
       const pick=probabilityA>=50?m.playerA:m.playerB;
+      const modelProbability=Math.max(50,Math.min(90,pick===m.playerA?probabilityA:100-probabilityA));
+      const odds=oddsResult.odds.get(`${m.tour}:${m.id}`)||null;
+      const marketProbability=odds?(pick===m.playerA?odds.playerAProbability:odds.playerBProbability):null;
+      const probability=odds?Number((0.80*modelProbability+0.20*marketProbability).toFixed(1)):null;
+      const selectedOdds=odds?(pick===m.playerA?odds.bestOddsA:odds.bestOddsB):null;
+      const selectedBookmaker=odds?(pick===m.playerA?odds.bestBookmakerA:odds.bestBookmakerB):null;
+      const edge=odds?Number((probability-marketProbability).toFixed(2)):null;
+      const expectedValue=odds?Number(((probability/100)*selectedOdds-1).toFixed(4)):null;
       const surface=String(m.surface||'unknown').toLowerCase();
       const surfaceA=surfaceKnown(surface)?ratingOf(surfaceRatings,surfaceKey(m.tour,m.playerA,surface)):null;
       const surfaceB=surfaceKnown(surface)?ratingOf(surfaceRatings,surfaceKey(m.tour,m.playerB,surface)):null;
@@ -846,7 +961,8 @@ async function runTennisIntelligenceAnalysis() {
       const daysSince=rec=>rec.lastMatch?Math.max(0,Math.floor((now.getTime()-rec.lastMatch.getTime())/86400000)):null;
       const form=rec=>rec.matches.slice(-5).map(x=>x.result).join('');
       return { fixtureId:`${m.source==='Live Tennis API'?'live-tennis-api':'espn-tennis'}:${m.tour}:${m.id}`,tour:m.tour,league:m.league,playerA:m.playerA,playerB:m.playerB,kickoff:m.date,surface:m.surface,
-        market:'Vainqueur du match',pick,modelProbability:Number(probability.toFixed(1)),playerAProbability:Number(probabilityA.toFixed(1)),
+        market:'Vainqueur du match',pick,modelProbability:Number(modelProbability.toFixed(1)),playerAProbability:Number(probabilityA.toFixed(1)),
+        marketProbability,probability,odds:selectedOdds,bookmakers:odds?.bookmakers||0,oddsSource:odds?.source||null,bookmaker:selectedBookmaker,edge,expectedValue,
         eloA:Math.round(ra),eloB:Math.round(rb),historyA:recA.played,historyB:recB.played,
         formA:form(recA),formB:form(recB),winsA120:recA.wins,lossesA120:recA.losses,winsB120:recB.wins,lossesB120:recB.losses,
         surfaceEloA:surfaceA===null?null:Math.round(surfaceA),surfaceEloB:surfaceB===null?null:Math.round(surfaceB),surfaceMatchesA:surfaceKnown(surface)?(recA.surfaces[surface]?.played||0):0,surfaceMatchesB:surfaceKnown(surface)?(recB.surfaces[surface]?.played||0):0,
@@ -855,28 +971,60 @@ async function runTennisIntelligenceAnalysis() {
         benchmarkContext:getOpenTennisBenchmark(openTennisStudies,m.tour,m.surface),
         rankingStatus:'non disponible via le flux ESPN utilisé',serveReturnStatus:'non disponible via le flux ESPN utilisé',
         dataQuality:enough?'minimum historique atteint':'historique insuffisant (8 matchs/joueur requis)',
-        status:enough?'analysis_only':'insufficient_data',publicationEligible:false,
-        reason: enough ? 'Analyse interne basée sur Elo, forme récente et surface lorsque disponible. Les repères Open Tennis Data sont agrégés et ne remplacent pas les statistiques individuelles ni les cotes vérifiées : aucune publication automatique.' : 'Échantillon historique insuffisant pour une estimation exploitable.' };
+        status:enough && odds && odds.bookmakers>=2 && probability>=65 && modelProbability>=65 && edge>=1.5 && expectedValue>0?'review_required':'analysis_only',
+        publicationEligible:false,
+        reason:!enough?'Échantillon historique insuffisant (8 matchs minimum par joueur).':
+          !odds?'Cotes tennis vérifiées indisponibles ou événement non rapproché exactement.':
+          odds.bookmakers<2?'Moins de deux bookmakers exploitables.':
+          modelProbability<65?'Probabilité du modèle inférieure à 65 %.':
+          probability<65?'Probabilité finale pondérée inférieure à 65 %.':
+          edge<1.5?'Avantage statistique inférieur à 1,5 point.':
+          expectedValue<=0?'Espérance mathématique non positive.':'Dossier transmis au contrôle Gemini.' };
     });
-    let aiReview = { configured:!!process.env.GEMINI_API_KEY, status:'not_run', note:'Gemini sera appelé au stade de validation après connexion d’une source de cotes tennis vérifiée.' };
-    // Gemini vérifie seulement la cohérence des dossiers documentés ; il ne modifie aucun chiffre.
-    const reviewable = candidates.filter(x=>x.status==='analysis_only').slice(0,5);
+    let aiReview = { configured:!!process.env.GEMINI_API_KEY, status:'not_run', note:'Gemini est obligatoire avant toute publication automatique.' };
+    const reviewable = candidates.filter(x=>x.status==='review_required').slice(0,10);
     if (reviewable.length && process.env.GEMINI_API_KEY) {
       try {
-        const prompt = `Tu es le contrôleur qualité tennis de DICTATEUR PRONOS. Examine uniquement la cohérence et les limites des dossiers ci-dessous. N'invente aucune statistique, blessure, surface ou information. Ne modifie aucune probabilité et ne recommande pas de pari garanti. Réponds en JSON strict: {"reviews":[{"fixtureId":"...","coherent":true,"risk":"faible|modere|eleve|indetermine","reason":"..."}]}. Si les données sont insuffisantes, coherent=false. Dossiers: ${JSON.stringify(reviewable)}`;
-        const raw=await generateGemini([{role:'user',parts:[{text:prompt}]}],{responseMimeType:'application/json',maxOutputTokens:1000},30000);
+        const prompt = `Tu es le contrôleur qualité tennis de DICTATEUR PRONOS. Examine uniquement la cohérence des données et les risques évidents. N'invente aucune statistique, blessure, surface ou information. Ne modifie jamais les probabilités ni les cotes. Réponds en JSON strict: {"reviews":[{"fixtureId":"...","coherent":true,"risk":"faible|modere|eleve|indetermine","reason":"..."}]}. coherent=false si une donnée est douteuse, insuffisante ou incohérente. Dossiers: ${JSON.stringify(reviewable)}`;
+        const raw=await generateGemini([{role:'user',parts:[{text:prompt}]}],{responseMimeType:'application/json',maxOutputTokens:1400},30000);
         const parsed=JSON.parse(raw.replace(/^```json\s*/i,'').replace(/```$/,'').trim());
         const byId=new Map((parsed.reviews||[]).map(x=>[String(x.fixtureId),x]));
         for (const c of candidates) if(byId.has(c.fixtureId)) c.gemini={...byId.get(c.fixtureId),probabilityUnchanged:true};
-        aiReview={configured:true,status:'completed',reviewed:byId.size,note:'Gemini a contrôlé la cohérence sans modifier les probabilités.'};
+        aiReview={configured:true,status:'completed',reviewed:byId.size,note:'Gemini a contrôlé la cohérence ; il ne modifie ni les cotes ni les probabilités.'};
       } catch(e) { aiReview={configured:true,status:'unavailable',note:`Contrôle Gemini non effectué : ${String(e.message||e).slice(0,180)}`}; }
     }
-    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,upcomingFixtures:upcoming.slice(0,100).map(x=>({id:String(x.id),tour:x.tour,date:x.date,playerA:x.playerA,playerB:x.playerB,surface:x.surface||null,league:x.league||null,source:x.source||null,status:'scheduled'})),circuitNormalization:{anchoredRows:circuitAnchoredRows,conflictRowsExcluded:circuitConflictRowsExcluded,unverifiedRowsKeptOnOriginalTour:circuitUnverifiedRows,rowsUsedForProfiles:allHistoryRowsForEngine.length},playerProfilesBuilt:verifiedProfileRows.length,playerProfilesBeforeCircuitCheck:profileRows.length,playerProfilesByTour:{ATP:verifiedProfileRows.filter(x=>x.tour==='ATP').length,WTA:verifiedProfileRows.filter(x=>x.tour==='WTA').length},circuitVerification:circuitVerificationDiagnostics,openTennisData:{status:openTennisStudiesResult.status,error:openTennisStudiesResult.error,asOf:openTennisStudies?.asOf||null,licence:openTennisStudies?.licence||null,attribution:openTennisStudies?.attribution||null,serviceGames:openTennisStudies?.holdRate?.serviceGames||0,scope:'Statistiques agrégées globales par surface et circuit uniquement ; aucune statistique individuelle service/retour n’est déduite.',usedToAdjustProbabilities:false},liveTennisApi:{configured:!!process.env.LIVE_TENNIS_API_KEY,fixtureCount:liveApiFixtures.length,fixtureErrors:liveApiFixtureErrors,fixtureDiagnostics:typeof liveFixtureDiagnostics==='undefined'?[]:liveFixtureDiagnostics,fixturesToday:liveApiFixtures.filter(x=>doualaDateFor(x.date)===doualaDate()).length,nextFixture:liveApiFixtures.filter(x=>new Date(x.date)>now).sort((a,b)=>new Date(a.date)-new Date(b.date))[0]||null,usedAsUpcomingSource:liveApiFixtures.length>0?'Live Tennis API':'ESPN fallback'},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length,unknownHistoryRows:allHistory.rows.filter(x=>!['hard','clay','grass'].includes(String(x.surface||'').toLowerCase())).length,note:'Aucune surface n’est inventée : les lignes sans surface fournie par ESPN restent unknown.'},historyFilterDiagnostics,historyRequests:historyResults.map(x=>({tour:x.tour,dateKey:x.dateKey,...x.stats})),failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
-      publicationPolicy:'Aucune publication automatique tant que les cotes tennis vérifiées et les statistiques individuelles de service/retour ne sont pas disponibles. Les références agrégées Open Tennis Data ne remplacent pas ces données individuelles.'};
+    let tennisPublished=0;
+    if (tennisAutoPublishReady() && aiReview.status==='completed') {
+      const eligible=candidates.filter(c=>c.status==='review_required' && c.gemini?.coherent===true &&
+        !['eleve','indetermine'].includes(String(c.gemini?.risk||'').toLowerCase()));
+      for (const c of eligible) {
+        const client=await pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query('SELECT pg_advisory_xact_lock(58492024)');
+          const usage=await getTennisDailyUsage(client);
+          if (!usage.remaining || !isValidTodayFixture(c.kickoff)) { await client.query('ROLLBACK'); continue; }
+          const inserted=await client.query(`INSERT INTO tickets
+            (home,away,league,kickoff,prediction,analysis,is_premium,is_montante,status,result_status,sport,source_fixture_id,confidence,markets)
+            VALUES($1,$2,$3,$4,$5,$6,$7,FALSE,'published','pending','tennis',$8,$9,$10::jsonb)
+            ON CONFLICT DO NOTHING RETURNING id`,
+            [c.playerA,c.playerB,`${c.tour} — ${c.league||'Tennis'}`,c.kickoff,
+             `${c.pick} vainqueur (${c.probability.toFixed(1)} %)`,
+             `Pronostic tennis automatique. Modèle Elo${c.surfaceEloA!==null&&c.surfaceEloB!==null?' ajusté surface':''}: ${c.modelProbability.toFixed(1)} %. Consensus bookmakers sans marge: ${c.marketProbability.toFixed(1)} % (${c.bookmakers} bookmakers). Meilleure cote relevée: ${c.odds.toFixed(2)} chez ${c.bookmaker}. Probabilité finale: 80 % modèle + 20 % marché. Contrôle Gemini réussi. Risque: ${c.gemini.risk}.`,
+             c.probability>=70,`tennis:${c.tour}:${c.fixtureId}`,
+             c.probability,JSON.stringify([{market:'tennis_winner',label:`${c.pick} vainqueur`,pick:c.pick,probability:c.probability,odds:c.odds,bookmakers:c.bookmakers}])]);
+          if(inserted.rowCount) tennisPublished++;
+          await client.query('COMMIT');
+        } catch(e) { await client.query('ROLLBACK').catch(()=>{}); throw e; }
+        finally { client.release(); }
+      }
+    }
+    const diagnostics={historyRows:allHistory.rowCount,historyFetched:historyEvents.length,upcomingFixtures:upcoming.slice(0,100).map(x=>({id:String(x.id),tour:x.tour,date:x.date,playerA:x.playerA,playerB:x.playerB,surface:x.surface||null,league:x.league||null,source:x.source||null,status:'scheduled'})),circuitNormalization:{anchoredRows:circuitAnchoredRows,conflictRowsExcluded:circuitConflictRowsExcluded,unverifiedRowsKeptOnOriginalTour:circuitUnverifiedRows,rowsUsedForProfiles:allHistoryRowsForEngine.length},playerProfilesBuilt:verifiedProfileRows.length,playerProfilesBeforeCircuitCheck:profileRows.length,playerProfilesByTour:{ATP:verifiedProfileRows.filter(x=>x.tour==='ATP').length,WTA:verifiedProfileRows.filter(x=>x.tour==='WTA').length},circuitVerification:circuitVerificationDiagnostics,openTennisData:{status:openTennisStudiesResult.status,error:openTennisStudiesResult.error,asOf:openTennisStudies?.asOf||null,licence:openTennisStudies?.licence||null,attribution:openTennisStudies?.attribution||null,serviceGames:openTennisStudies?.holdRate?.serviceGames||0,scope:'Statistiques agrégées globales par surface et circuit uniquement ; aucune statistique individuelle service/retour n’est déduite.',usedToAdjustProbabilities:false},liveTennisApi:{configured:!!process.env.LIVE_TENNIS_API_KEY,fixtureCount:liveApiFixtures.length,fixtureErrors:liveApiFixtureErrors,fixtureDiagnostics:typeof liveFixtureDiagnostics==='undefined'?[]:liveFixtureDiagnostics,fixturesToday:liveApiFixtures.filter(x=>doualaDateFor(x.date)===doualaDate()).length,nextFixture:liveApiFixtures.filter(x=>new Date(x.date)>now).sort((a,b)=>new Date(a.date)-new Date(b.date))[0]||null,usedAsUpcomingSource:'ESPN daily fixtures; Live Tennis API used for player identity verification'},surfaceCoverage:{hard:profileRows.filter(x=>x.surface_stats?.hard).length,clay:profileRows.filter(x=>x.surface_stats?.clay).length,grass:profileRows.filter(x=>x.surface_stats?.grass).length,unknownHistoryRows:allHistory.rows.filter(x=>!['hard','clay','grass'].includes(String(x.surface||'').toLowerCase())).length,note:'Aucune surface n’est inventée : les lignes sans surface fournie par ESPN restent unknown.'},historyFilterDiagnostics,historyRequests:historyRequestDiagnostics,failedTours,upcomingFetchStats:upcomingSettled.map((x,i)=>x.status==='fulfilled'?({tour:['ATP','WTA'][i],dateKey:x.value.dateKey,...x.value.stats}):({tour:['ATP','WTA'][i],error:x.reason.message})),upcomingFetchErrors:upcomingSettled.map((x,i)=>x.status==='rejected'?`${['ATP','WTA'][i]}: ${x.reason.message}`:null).filter(Boolean),aiReview,
+      publicationPolicy:tennisAutoPublishReady()?'Publication protégée : modèle >=65 %, probabilité finale >=65 %, historique >=8 matchs/joueur, deux bookmakers minimum, edge >=1,5 point, espérance positive et veto Gemini.':'Publication automatique suspendue tant que les trois clés requises ou l’autorisation globale ne sont pas actives.'};
     await pool.query(`INSERT INTO tennis_engine_runs(source,history_imported,upcoming_count,candidates,diagnostics)
       VALUES($5, $1,$2,$3::jsonb,$4::jsonb)`,[imported,upcoming.length,JSON.stringify(candidates),JSON.stringify(diagnostics),process.env.LIVE_TENNIS_API_KEY?'ESPN + Live Tennis API':'ESPN']);
-    Object.assign(tennisEngineState,{lastRun:new Date().toISOString(),historyImported:imported,upcoming:upcoming.length,candidates:candidates.length});
-    return {ok:true,historyImported:imported,historyAvailable:allHistory.rowCount,upcoming:upcoming.length,candidates,diagnostics};
+    Object.assign(tennisEngineState,{lastRun:new Date().toISOString(),historyImported:imported,upcoming:upcoming.length,candidates:candidates.length,publicationEnabled:tennisAutoPublishReady()});
+    return {ok:true,historyImported:imported,historyAvailable:allHistory.rowCount,upcoming:upcoming.length,candidates,tennisPublished,diagnostics};
   } catch(error) {
     tennisEngineState.lastError=String(error.message||error); throw error;
   } finally { tennisEngineState.running=false; }
@@ -2953,6 +3101,27 @@ async function getFixtureResultByMatchDetails(ticket) {
   return {home,away,sources,matchedBy:'teams_date'};
 }
 
+
+async function getTennisWinnerFromSources(ticket) {
+  try {
+    const parts=String(ticket.source_fixture_id||'').split(':');
+    const tour=String(parts[1]||'').toLowerCase();
+    if(!['atp','wta'].includes(tour)) return null;
+    const dateKey=tennisCompactDate(ticket.kickoff);
+    const result=await fetchTennisScoreboard(tour,dateKey);
+    const home=tennisNameKey(ticket.home), away=tennisNameKey(ticket.away);
+    const rows=result.matches.filter(m=>m.completed && m.winner &&
+      ((tennisNameKey(m.playerA)===home && tennisNameKey(m.playerB)===away) ||
+       (tennisNameKey(m.playerA)===away && tennisNameKey(m.playerB)===home)) &&
+      Math.abs(new Date(m.date).getTime()-new Date(ticket.kickoff).getTime())<=6*60*60*1000);
+    if(rows.length!==1) return null;
+    return rows[0].winner;
+  } catch(e) {
+    console.warn(`[Règlement tennis] Résultat non confirmé pour ${ticket.home} - ${ticket.away}: ${String(e.message||e)}`);
+    return null;
+  }
+}
+
 async function getFixtureResultFromSources(ticket) {
   const rawId = String(ticket.source_fixture_id || '');
   const split = rawId.indexOf(':');
@@ -3009,9 +3178,18 @@ async function settleAutomaticTickets() {
   autoSettlementRunning = true;
   let checked=0,settled=0;
   try {
-    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets FROM tickets WHERE result_status='pending' AND kickoff IS NOT NULL AND kickoff <= NOW()-INTERVAL '90 minutes' ORDER BY kickoff ASC LIMIT 150`);
+    const pending=await pool.query(`SELECT id,source_fixture_id,home,away,league,kickoff,prediction,markets,sport FROM tickets WHERE result_status='pending' AND kickoff IS NOT NULL AND kickoff <= NOW()-INTERVAL '90 minutes' ORDER BY kickoff ASC LIMIT 150`);
     for (const ticket of pending.rows) {
       checked++;
+      if(String(ticket.sport||'football').toLowerCase()==='tennis') {
+        const winner=await getTennisWinnerFromSources(ticket);
+        const market=findTicketMarket(ticket);
+        if(!winner || !market || market.market!=='tennis_winner' || !market.pick) continue;
+        const won=tennisNameKey(winner)===tennisNameKey(market.pick);
+        const update=await pool.query(`UPDATE tickets SET result_status=$1 WHERE id=$2 AND result_status='pending'`,[won?'won':'lost',ticket.id]);
+        if(update.rowCount) settled++;
+        continue;
+      }
       const score=await getFixtureResultFromSources(ticket);
       if(!score)continue;
       const market=findTicketMarket(ticket);
@@ -3717,7 +3895,7 @@ app.get('/api/tennis', async (req,res) => {
       .map(x => ({tour: x.tour === 'WTA' ? 'WTA' : 'ATP', league: String(x.league || '').slice(0,100), playerA: String(x.playerA || '').slice(0,100), playerB: String(x.playerB || '').slice(0,100), kickoff: x.date, surface: ['hard','clay','grass'].includes(String(x.surface||'').toLowerCase()) ? String(x.surface).toLowerCase() : 'non confirmée', status:'programmé'}))
       .filter(x => x.playerA && x.playerB).slice(0,30);
     res.set('Cache-Control','public, max-age=60');
-    res.json({ok:true,state:{running:tennisEngineState.running,lastRun:row.created_at || tennisEngineState.lastRun},historyRows:Number(counts.rows[0]?.total||0),byTour:{ATP:matches.filter(x=>x.tour==='ATP').length,WTA:matches.filter(x=>x.tour==='WTA').length},matches,publicationEnabled:false,message:'Calendrier limité aux rencontres du jour (Africa/Douala) ; publication protégée en attente de données vérifiées.'});
+    res.json({ok:true,state:{running:tennisEngineState.running,lastRun:row.created_at || tennisEngineState.lastRun},historyRows:Number(counts.rows[0]?.total||0),byTour:{ATP:matches.filter(x=>x.tour==='ATP').length,WTA:matches.filter(x=>x.tour==='WTA').length},matches,publicationEnabled:tennisAutoPublishReady(),message:tennisAutoPublishReady()?'Calendrier du jour (Africa/Douala) ; publication automatique protégée par seuil 65 %, cotes et Gemini.':'Calendrier du jour (Africa/Douala) ; publication automatique en attente des clés API requises.'});
   } catch(e) { console.error('[Tennis] Endpoint public indisponible:',e.message); res.status(500).json({error:'Rubrique Tennis temporairement indisponible.'}); }
 });
 
@@ -3728,7 +3906,7 @@ app.get('/api/admin/tennis-engine', admin, async (req,res) => {
       pool.query(`SELECT id,run_date,history_imported,upcoming_count,candidates,diagnostics,created_at FROM tennis_engine_runs ORDER BY id DESC LIMIT 1`),
       pool.query(`SELECT tour,player_name,matches_120,wins_120,losses_120,last10,surface_stats,elo,surface_elo,last_match,matches_last7 FROM (SELECT p.*,ROW_NUMBER() OVER(PARTITION BY p.tour ORDER BY p.elo DESC) AS rn FROM tennis_player_profiles p WHERE EXISTS (SELECT 1 FROM tennis_external_player_checks v WHERE LOWER(v.player_name)=LOWER(p.player_name) AND v.checked_at>NOW()-INTERVAL '30 days' AND v.response_status='verified' AND v.verified_tour=p.tour)) ranked WHERE rn<=20 ORDER BY tour,elo DESC`)
     ]);
-    res.json({state:tennisEngineState,history:history.rows,playerProfiles:profiles.rows,lastRun:latest.rows[0]||null,source:process.env.LIVE_TENNIS_API_KEY?'ESPN history + Live Tennis API fixtures/player verification':'ESPN public scoreboard',publicationEnabled:false});
+    res.json({state:{...tennisEngineState,publicationEnabled:tennisAutoPublishReady()},history:history.rows,playerProfiles:profiles.rows,lastRun:latest.rows[0]||null,source:'ESPN fixtures and history + Live Tennis API player identity verification',publicationEnabled:tennisAutoPublishReady(),requirements:{liveTennisApi:!!process.env.LIVE_TENNIS_API_KEY,oddsApi:!!process.env.THE_ODDS_API_KEY,gemini:!!process.env.GEMINI_API_KEY,globalPublishing:process.env.AUTO_PUBLISH_ENABLED!=='false',analysisEnabled:process.env.TENNIS_AUTO_ANALYSIS_ENABLED!=='false'}});
   } catch(e) { console.error('[Tennis] Statut indisponible:',e.message); res.status(500).json({error:'Impossible de charger le statut du moteur tennis.'}); }
 });
 app.post('/api/admin/tennis-engine/analyze', admin, async (req,res) => {
@@ -4917,6 +5095,12 @@ app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
       setTimeout(() => runAutomaticPredictionEngine().catch(err => console.error('Moteur classique:',err)), 15000);
       autoEngineTimer = setInterval(() => runAutomaticPredictionEngine().catch(err => console.error('Moteur classique:',err)), 15 * 60 * 1000);
       autoEngineTimer.unref?.();
+    }
+    // Moteur tennis : analyse automatique des rencontres du jour, quota séparé du football.
+    if (process.env.TENNIS_AUTO_ANALYSIS_ENABLED !== 'false') {
+      setTimeout(() => runTennisIntelligenceAnalysis().catch(err => console.error('Moteur tennis:',err)), 30000);
+      const tennisEngineTimer=setInterval(() => runTennisIntelligenceAnalysis().catch(err => console.error('Moteur tennis:',err)), 15*60*1000);
+      tennisEngineTimer.unref?.();
     }
     // La montante vérifie à nouveau les calendriers toutes les 15 minutes tant qu'elle est activée.
     setTimeout(() => runAutomaticMontanteEngine().catch(err => console.error('Montantes VIP:',err)), 20000);

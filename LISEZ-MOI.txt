@@ -14,3 +14,34 @@ Numéro WhatsApp : variable WHATSAPP_NUMBER, valeur par défaut déjà présente
 Déploiement : remplacer server.js et index.html par ceux de cette archive, puis déployer sur Render.
 Ne pas modifier les variables PostgreSQL ni les autres variables du moteur.
 Aucune table ni aucun enregistrement PostgreSQL n'est supprimé.
+
+
+MISE À JOUR TENNIS — PUBLICATION AUTOMATIQUE PROTÉGÉE
+
+Cette archive ajoute le moteur de publication automatique tennis ATP/WTA sans supprimer les fonctions existantes du site.
+- Rencontres limitées au jour local Africa/Douala.
+- Seuil minimum : 65 % pour la probabilité du modèle ET la probabilité finale.
+- Minimum 8 matchs d'historique par joueur et identité ATP/WTA vérifiée.
+- Marché unique : vainqueur du match.
+- Cotes The Odds API vérifiées sur au moins 2 bookmakers, avec retrait de marge.
+- Pondération : 80 % modèle Elo (surface seulement si l'échantillon le permet), 20 % consensus bookmakers.
+- Avantage minimum de 1,5 point, espérance mathématique positive et validation Gemini obligatoire.
+- Risque élevé ou données incomplètes : aucune publication.
+- Quota tennis séparé : maximum 5 publications par jour.
+- Le règlement du ticket tennis attend un vainqueur confirmé par le tableau ESPN ; aucun résultat incertain n'est forcé.
+
+VARIABLES RENDER À VÉRIFIER
+1. LIVE_TENNIS_API_KEY : obligatoire pour vérifier les identités ATP/WTA.
+2. THE_ODDS_API_KEY : obligatoire pour obtenir les cotes tennis.
+3. GEMINI_API_KEY : obligatoire pour le contrôle de cohérence.
+4. AUTO_PUBLISH_ENABLED : ne doit pas être réglé sur false.
+5. TENNIS_AUTO_ANALYSIS_ENABLED : ne doit pas être réglé sur false.
+
+THE_ODDS_API_REGION est facultative ; la valeur par défaut est eu.
+Le moteur analyse automatiquement toutes les 15 minutes. L'historique tennis est mis en cache 6 heures et les cotes sont mises en cache 6 heures pour préserver le budget API.
+La couverture tennis de The Odds API n'inclut pas nécessairement tous les tournois : certains ATP/WTA 250 et Challenger peuvent ne pas avoir de cotes disponibles. Dans ce cas, aucun pronostic n'est publié.
+
+DÉPLOIEMENT
+Remplacer server.js et index.html par ceux de cette archive dans le projet Render, puis redéployer.
+Ne pas supprimer PostgreSQL, ne pas réinitialiser la base et ne pas modifier les variables de paiement.
+La vérification effectuée sur cette archive est une vérification syntaxique Node.js 22 et des scripts JavaScript intégrés à index.html. Les clés API et le fonctionnement en production doivent encore être vérifiés sur Render.
